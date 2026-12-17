@@ -898,6 +898,116 @@ fn cs_flip_p2g(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ----------------------------------------------------------------------------
+// Pass 2+3 Fused: Normalize P2G grid momentum -> cell_flags, cell_density & staggered MAC faces
+// ----------------------------------------------------------------------------
+fn eval_norm_cell(gx: u32, gy: u32, gz: u32) -> vec4<f32> {
+    let idx = voxel_idx(gx, gy, gz);
+    if (u32(mac_vel_ro[idx].w + 0.5) == CELL_SOLID) {
+        return vec4<f32>(0.0, 0.0, 0.0, f32(CELL_SOLID));
+    }
+    let base = idx * 4u;
+    let m_fixed = atomicLoad(&mac_accum[base + 3u]);
+    if (m_fixed > 0) {
+        let inv_m = 1.0 / f32(m_fixed);
+        let vx = f32(atomicLoad(&mac_accum[base + 0u])) * inv_m;
+        let vy = f32(atomicLoad(&mac_accum[base + 1u])) * inv_m;
+        let vz = f32(atomicLoad(&mac_accum[base + 2u])) * inv_m;
+        let max_v = u_flip.sim_params.w;
+        let v = clamp(vec3<f32>(vx, vy, vz), vec3<f32>(-max_v), vec3<f32>(max_v));
+        return vec4<f32>(v, f32(CELL_FLUID));
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, f32(CELL_AIR));
+}
+
+var<workgroup> wg_norm_tile: array<vec4<f32>, 64>;
+
+@compute @workgroup_size(8, 4, 2)
+fn cs_flip_normalize_and_build_mac(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let nx = u_flip.dims.x;
+    let ny = u_flip.dims.y;
+    let nz = u_flip.dims.z;
+    let in_bounds = gid.x < nx && gid.y < ny && gid.z < nz;
+    let lid_flat = (lid.z * 4u + lid.y) * 8u + lid.x;
+
+    var self_val = vec4<f32>(0.0, 0.0, 0.0, f32(CELL_AIR));
+    if (in_bounds) {
+        let idx = voxel_idx(gid.x, gid.y, gid.z);
+        if (u32(mac_vel_ro[idx].w + 0.5) == CELL_SOLID) {
+            self_val = vec4<f32>(0.0, 0.0, 0.0, f32(CELL_SOLID));
+            cell_flags_rw[idx] = CELL_SOLID;
+            cell_density_rw[idx] = 0.0;
+        } else {
+            let base = idx * 4u;
+            let m_fixed = atomicLoad(&mac_accum[base + 3u]);
+            if (m_fixed > 0) {
+                let inv_m = 1.0 / f32(m_fixed);
+                let vx = f32(atomicLoad(&mac_accum[base + 0u])) * inv_m;
+                let vy = f32(atomicLoad(&mac_accum[base + 1u])) * inv_m;
+                let vz = f32(atomicLoad(&mac_accum[base + 2u])) * inv_m;
+                let max_v = u_flip.sim_params.w;
+                let v = clamp(vec3<f32>(vx, vy, vz), vec3<f32>(-max_v), vec3<f32>(max_v));
+                self_val = vec4<f32>(v, f32(CELL_FLUID));
+                cell_flags_rw[idx] = CELL_FLUID;
+                cell_density_rw[idx] = f32(m_fixed) / FIXED_SCALE;
+            } else {
+                cell_flags_rw[idx] = CELL_AIR;
+                cell_density_rw[idx] = 0.0;
+            }
+        }
+    }
+    wg_norm_tile[lid_flat] = self_val;
+    workgroupBarrier();
+
+    if (!in_bounds) {
+        return;
+    }
+
+    let idx = voxel_idx(gid.x, gid.y, gid.z);
+    let f_c = u32(self_val.w + 0.5);
+    let v_c = self_val.xyz;
+    let solid_walls = u_flip.flags_pad.x != 0u;
+
+    var u_face = 0.0;
+    if (gid.x > 0u) {
+        let nb = select(
+            eval_norm_cell(gid.x - 1u, gid.y, gid.z),
+            wg_norm_tile[lid_flat - 1u],
+            lid.x > 0u
+        );
+        u_face = face_avg(u32(nb.w + 0.5), nb.x, f_c, v_c.x);
+    } else if (!solid_walls && f_c == CELL_FLUID) {
+        u_face = v_c.x;
+    }
+
+    var v_face = 0.0;
+    if (gid.y > 0u) {
+        let nb = select(
+            eval_norm_cell(gid.x, gid.y - 1u, gid.z),
+            wg_norm_tile[lid_flat - 8u],
+            lid.y > 0u
+        );
+        v_face = face_avg(u32(nb.w + 0.5), nb.y, f_c, v_c.y);
+    }
+
+    var w_face = 0.0;
+    if (gid.z > 0u) {
+        let nb = select(
+            eval_norm_cell(gid.x, gid.y, gid.z - 1u),
+            wg_norm_tile[lid_flat - 32u],
+            lid.z > 0u
+        );
+        w_face = face_avg(u32(nb.w + 0.5), nb.z, f_c, v_c.z);
+    } else if (!solid_walls && f_c == CELL_FLUID) {
+        w_face = v_c.z;
+    }
+
+    mac_vel_rw[idx] = vec4<f32>(u_face, v_face, w_face, 0.0);
+}
+
+// ----------------------------------------------------------------------------
 // Pass 2: Normalize P2G grid momentum -> cell velocities & fluid flags
 // ----------------------------------------------------------------------------
 @compute @workgroup_size(8, 4, 2)
@@ -1019,7 +1129,6 @@ fn cs_flip_vorticity(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let idx = voxel_idx(gid.x, gid.y, gid.z);
     if (cell_flags_ro[idx] != CELL_FLUID) {
-        vorticity_rw[idx] = vec4<f32>(0.0);
         return;
     }
 
@@ -1156,29 +1265,52 @@ fn sdf_slip_corr_for_cell(gx: u32, gy: u32, gz: u32) -> vec3<f32> {
     return -vn * n_sdf * w_slip;
 }
 
+var<workgroup> wg_dv_tile: array<vec3<f32>, 64>;
+
 @compute @workgroup_size(8, 4, 2)
-fn cs_flip_apply_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cs_flip_apply_forces(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
     let nx = u_flip.dims.x;
     let ny = u_flip.dims.y;
     let nz = u_flip.dims.z;
-    if (gid.x >= nx || gid.y >= ny || gid.z >= nz) {
+    let in_bounds = gid.x < nx && gid.y < ny && gid.z < nz;
+    let lid_flat = (lid.z * 4u + lid.y) * 8u + lid.x;
+
+    var f_c = CELL_SOLID;
+    var dv_c = vec3<f32>(0.0);
+    if (in_bounds) {
+        let idx = voxel_idx(gid.x, gid.y, gid.z);
+        f_c = cell_flags_ro[idx];
+        if (f_c == CELL_FLUID) {
+            dv_c = vort_dv_for_cell(gid.x, gid.y, gid.z) + sdf_slip_corr_for_cell(gid.x, gid.y, gid.z);
+        }
+    }
+    wg_dv_tile[lid_flat] = dv_c;
+    workgroupBarrier();
+
+    if (!in_bounds) {
         return;
     }
 
     let idx = voxel_idx(gid.x, gid.y, gid.z);
-    let f_c = cell_flags_ro[idx];
     let dt = u_flip.sim_params.x;
     let gravity = u_flip.sim_params.y;
     let max_v = u_flip.sim_params.w;
 
     var v = mac_prev_ro[idx].xyz;
-    let dv_c = vort_dv_for_cell(gid.x, gid.y, gid.z) + sdf_slip_corr_for_cell(gid.x, gid.y, gid.z);
 
     if (gid.x > 0u) {
         let l_idx = voxel_idx(gid.x - 1u, gid.y, gid.z);
         let f_l = cell_flags_ro[l_idx];
         if (f_c != CELL_SOLID && f_l != CELL_SOLID && (f_c == CELL_FLUID || f_l == CELL_FLUID)) {
-            let dv_l = vort_dv_for_cell(gid.x - 1u, gid.y, gid.z) + sdf_slip_corr_for_cell(gid.x - 1u, gid.y, gid.z);
+            var dv_l = vec3<f32>(0.0);
+            if (lid.x > 0u) {
+                dv_l = wg_dv_tile[lid_flat - 1u];
+            } else if (f_l == CELL_FLUID) {
+                dv_l = vort_dv_for_cell(gid.x - 1u, gid.y, gid.z) + sdf_slip_corr_for_cell(gid.x - 1u, gid.y, gid.z);
+            }
             let dv_x = face_avg(f_l, dv_l.x, f_c, dv_c.x);
             v.x = clamp(v.x + dv_x, -max_v, max_v);
         }
@@ -1188,7 +1320,12 @@ fn cs_flip_apply_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
         let b_idx = voxel_idx(gid.x, gid.y - 1u, gid.z);
         let f_b = cell_flags_ro[b_idx];
         if (f_c != CELL_SOLID && f_b != CELL_SOLID && (f_c == CELL_FLUID || f_b == CELL_FLUID)) {
-            let dv_b = vort_dv_for_cell(gid.x, gid.y - 1u, gid.z) + sdf_slip_corr_for_cell(gid.x, gid.y - 1u, gid.z);
+            var dv_b = vec3<f32>(0.0);
+            if (lid.y > 0u) {
+                dv_b = wg_dv_tile[lid_flat - 8u];
+            } else if (f_b == CELL_FLUID) {
+                dv_b = vort_dv_for_cell(gid.x, gid.y - 1u, gid.z) + sdf_slip_corr_for_cell(gid.x, gid.y - 1u, gid.z);
+            }
             let dv_y = face_avg(f_b, dv_b.y, f_c, dv_c.y);
             v.y = clamp(v.y - gravity * dt + dv_y, -max_v, max_v);
         }
@@ -1198,7 +1335,12 @@ fn cs_flip_apply_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
         let n_idx = voxel_idx(gid.x, gid.y, gid.z - 1u);
         let f_n = cell_flags_ro[n_idx];
         if (f_c != CELL_SOLID && f_n != CELL_SOLID && (f_c == CELL_FLUID || f_n == CELL_FLUID)) {
-            let dv_n = vort_dv_for_cell(gid.x, gid.y, gid.z - 1u) + sdf_slip_corr_for_cell(gid.x, gid.y, gid.z - 1u);
+            var dv_n = vec3<f32>(0.0);
+            if (lid.z > 0u) {
+                dv_n = wg_dv_tile[lid_flat - 32u];
+            } else if (f_n == CELL_FLUID) {
+                dv_n = vort_dv_for_cell(gid.x, gid.y, gid.z - 1u) + sdf_slip_corr_for_cell(gid.x, gid.y, gid.z - 1u);
+            }
             let dv_z = face_avg(f_n, dv_n.z, f_c, dv_c.z);
             v.z = clamp(v.z + dv_z, -max_v, max_v);
         }
@@ -1337,7 +1479,6 @@ fn fine_rb_sor_pass(gid: vec3<u32>, color: u32) {
 
     let idx = voxel_idx(gx, gid.y, gid.z);
     if (cell_flags_ro[idx] != CELL_FLUID) {
-        pressure_rw[idx] = 0.0;
         return;
     }
 
@@ -1413,6 +1554,159 @@ fn cs_flip_pressure_rb_red(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(8, 4, 2)
 fn cs_flip_pressure_rb_black(@builtin(global_invocation_id) gid: vec3<u32>) {
     fine_rb_sor_pass(gid, 1u);
+}
+
+// Fused 2-sweep 8x8x8 tile-local Fine Red-Black SOR smoother in var<workgroup>
+var<workgroup> fg_p: array<f32, 1000>;
+var<workgroup> fg_flag: array<u32, 1000>;
+var<workgroup> fg_div: array<f32, 512>;
+var<workgroup> fg_has_fluid: atomic<u32>;
+
+@compute @workgroup_size(8, 8, 4)
+fn cs_flip_pressure_rb_fused(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let tid = (lid.z * 8u + lid.y) * 8u + lid.x; // 0..255
+    if (tid == 0u) {
+        atomicStore(&fg_has_fluid, 0u);
+    }
+    workgroupBarrier();
+
+    let nx = i32(u_flip.dims.x);
+    let ny = i32(u_flip.dims.y);
+    let nz = i32(u_flip.dims.z);
+    let solid_walls = u_flip.flags_pad.x != 0u;
+    let base = vec3<i32>(i32(wg_id.x) * 8, i32(wg_id.y) * 8, i32(wg_id.z) * 8);
+
+    // Load 8x8x8 interior flags first to detect empty tiles early
+    for (var j = tid; j < 512u; j = j + 256u) {
+        let ix = j & 7u;
+        let iy = (j >> 3u) & 7u;
+        let iz = j >> 6u;
+        let gx = base.x + i32(ix);
+        let gy = base.y + i32(iy);
+        let gz = base.z + i32(iz);
+        var f_val = CELL_SOLID;
+        var d_val = 0.0;
+        var p_val = 0.0;
+        if (gx < nx && gy < ny && gz < nz) {
+            let vid = voxel_idx(u32(gx), u32(gy), u32(gz));
+            f_val = cell_flags_ro[vid];
+            if (f_val == CELL_FLUID) {
+                atomicStore(&fg_has_fluid, 1u);
+                d_val = mac_prev_ro[vid].w;
+                p_val = pressure_rw[vid];
+            }
+        }
+        let tile_idx = (iz + 1u) * 100u + (iy + 1u) * 10u + (ix + 1u);
+        fg_flag[tile_idx] = f_val;
+        fg_p[tile_idx] = p_val;
+        fg_div[j] = d_val;
+    }
+
+    if (workgroupUniformLoad(&fg_has_fluid) == 0u) {
+        return;
+    }
+
+    // Load the 6 halo faces of the 10x10x10 tile (only outer shell indices where lx/ly/lz in {0, 9})
+    for (var i = tid; i < 1000u; i = i + 256u) {
+        let lx = i % 10u;
+        let ly = (i / 10u) % 10u;
+        let lz = i / 100u;
+        if (lx == 0u || lx == 9u || ly == 0u || ly == 9u || lz == 0u || lz == 9u) {
+            let gx = base.x + i32(lx) - 1;
+            let gy = base.y + i32(ly) - 1;
+            let gz = base.z + i32(lz) - 1;
+            var p_val = 0.0;
+            var f_val = CELL_SOLID;
+            if (gx >= 0 && gx < nx && gy >= 0 && gy < ny && gz >= 0 && gz < nz) {
+                let vid = voxel_idx(u32(gx), u32(gy), u32(gz));
+                f_val = cell_flags_ro[vid];
+                if (f_val == CELL_FLUID) {
+                    p_val = pressure_rw[vid];
+                }
+            } else if (!solid_walls && gy >= 0 && gy < ny && gx < nx && gz < nz && (gx < 0 || gz < 0)) {
+                f_val = CELL_AIR;
+            }
+            fg_p[i] = p_val;
+            fg_flag[i] = f_val;
+        }
+    }
+    workgroupBarrier();
+
+    let pair_x = (tid & 3u) * 2u;
+    let iy = (tid >> 2u) & 7u;
+    let iz = tid >> 5u;
+    let red_ix = pair_x + ((iy + iz) & 1u);
+    let blk_ix = pair_x + ((iy + iz + 1u) & 1u);
+
+    let r_tile = (iz + 1u) * 100u + (iy + 1u) * 10u + (red_ix + 1u);
+    let b_tile = (iz + 1u) * 100u + (iy + 1u) * 10u + (blk_ix + 1u);
+
+    let r_gx = base.x + i32(red_ix);
+    let b_gx = base.x + i32(blk_ix);
+    let gy = base.y + i32(iy);
+    let gz = base.z + i32(iz);
+
+    let r_fluid = (r_gx < nx && gy < ny && gz < nz) && (fg_flag[r_tile] == CELL_FLUID);
+    let b_fluid = (b_gx < nx && gy < ny && gz < nz) && (fg_flag[b_tile] == CELL_FLUID);
+
+    var r_inv_faces = 0.0;
+    if (r_fluid) {
+        let nf = f32(fg_flag[r_tile - 1u] != CELL_SOLID)
+               + f32(fg_flag[r_tile + 1u] != CELL_SOLID)
+               + f32(fg_flag[r_tile - 10u] != CELL_SOLID)
+               + f32(fg_flag[r_tile + 10u] != CELL_SOLID)
+               + f32(fg_flag[r_tile - 100u] != CELL_SOLID)
+               + f32(fg_flag[r_tile + 100u] != CELL_SOLID);
+        if (nf > 0.5) { r_inv_faces = 1.0 / nf; }
+    }
+    var b_inv_faces = 0.0;
+    if (b_fluid) {
+        let nf = f32(fg_flag[b_tile - 1u] != CELL_SOLID)
+               + f32(fg_flag[b_tile + 1u] != CELL_SOLID)
+               + f32(fg_flag[b_tile - 10u] != CELL_SOLID)
+               + f32(fg_flag[b_tile + 10u] != CELL_SOLID)
+               + f32(fg_flag[b_tile - 100u] != CELL_SOLID)
+               + f32(fg_flag[b_tile + 100u] != CELL_SOLID);
+        if (nf > 0.5) { b_inv_faces = 1.0 / nf; }
+    }
+
+    let dx = u_flip.grid_origin.w;
+    let dx2 = dx * dx;
+    let omega = u_flip.mg_vort_params.x;
+    let r_div_dx2 = fg_div[(iz << 6u) | (iy << 3u) | red_ix] * dx2;
+    let b_div_dx2 = fg_div[(iz << 6u) | (iy << 3u) | blk_ix] * dx2;
+
+    for (var sweep = 0u; sweep < 2u; sweep = sweep + 1u) {
+        if (r_fluid && r_inv_faces > 0.0) {
+            let p_sum = fg_p[r_tile - 1u] + fg_p[r_tile + 1u]
+                      + fg_p[r_tile - 10u] + fg_p[r_tile + 10u]
+                      + fg_p[r_tile - 100u] + fg_p[r_tile + 100u];
+            let p_gs = (p_sum - r_div_dx2) * r_inv_faces;
+            let p_old = fg_p[r_tile];
+            fg_p[r_tile] = clamp(p_old + omega * (p_gs - p_old), -100000.0, 100000.0);
+        }
+        workgroupBarrier();
+
+        if (b_fluid && b_inv_faces > 0.0) {
+            let p_sum = fg_p[b_tile - 1u] + fg_p[b_tile + 1u]
+                      + fg_p[b_tile - 10u] + fg_p[b_tile + 10u]
+                      + fg_p[b_tile - 100u] + fg_p[b_tile + 100u];
+            let p_gs = (p_sum - b_div_dx2) * b_inv_faces;
+            let p_old = fg_p[b_tile];
+            fg_p[b_tile] = clamp(p_old + omega * (p_gs - p_old), -100000.0, 100000.0);
+        }
+        workgroupBarrier();
+    }
+
+    if (r_fluid) {
+        pressure_rw[voxel_idx(u32(r_gx), u32(gy), u32(gz))] = select(0.0, fg_p[r_tile], r_inv_faces > 0.0);
+    }
+    if (b_fluid) {
+        pressure_rw[voxel_idx(u32(b_gx), u32(gy), u32(gz))] = select(0.0, fg_p[b_tile], b_inv_faces > 0.0);
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -1566,6 +1860,137 @@ fn cs_flip_mg_coarse_rb_red(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(8, 4, 2)
 fn cs_flip_mg_coarse_rb_black(@builtin(global_invocation_id) gid: vec3<u32>) {
     coarse_rb_sor_pass(gid, 1u);
+}
+
+// Fused 8x8x8 tile-local Red-Black SOR coarse-grid solver in var<workgroup> (4 sweeps/dispatch)
+var<workgroup> cg_p: array<f32, 1000>;
+var<workgroup> cg_flag: array<u32, 1000>;
+var<workgroup> cg_rhs: array<f32, 512>;
+
+@compute @workgroup_size(8, 8, 4)
+fn cs_flip_mg_coarse_rb_fused(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let cnx = i32(u_flip.coarse_dims.x);
+    let cny = i32(u_flip.coarse_dims.y);
+    let cnz = i32(u_flip.coarse_dims.z);
+    let solid_walls = u_flip.flags_pad.x != 0u;
+    let base = vec3<i32>(i32(wg_id.x) * 8, i32(wg_id.y) * 8, i32(wg_id.z) * 8);
+    let tid = (lid.z * 8u + lid.y) * 8u + lid.x; // 0..255
+
+    for (var i = tid; i < 1000u; i = i + 256u) {
+        let lx = i % 10u;
+        let ly = (i / 10u) % 10u;
+        let lz = i / 100u;
+        let gx = base.x + i32(lx) - 1;
+        let gy = base.y + i32(ly) - 1;
+        let gz = base.z + i32(lz) - 1;
+        var p_val = 0.0;
+        var f_val = CELL_SOLID;
+        if (gx >= 0 && gx < cnx && gy >= 0 && gy < cny && gz >= 0 && gz < cnz) {
+            let cid = coarse_idx(u32(gx), u32(gy), u32(gz));
+            f_val = coarse_flags_ro[cid];
+            if (f_val == CELL_FLUID) {
+                p_val = coarse_pressure_rw[cid];
+            }
+        } else if (!solid_walls && gy >= 0 && gy < cny && gx < cnx && gz < cnz && (gx < 0 || gz < 0)) {
+            f_val = CELL_AIR;
+        }
+        cg_p[i] = p_val;
+        cg_flag[i] = f_val;
+    }
+
+    for (var j = tid; j < 512u; j = j + 256u) {
+        let ix = j & 7u;
+        let iy = (j >> 3u) & 7u;
+        let iz = j >> 6u;
+        let gx = base.x + i32(ix);
+        let gy = base.y + i32(iy);
+        let gz = base.z + i32(iz);
+        var rhs_v = 0.0;
+        if (gx < cnx && gy < cny && gz < cnz) {
+            rhs_v = coarse_rhs_ro[coarse_idx(u32(gx), u32(gy), u32(gz))];
+        }
+        cg_rhs[j] = rhs_v;
+    }
+
+    workgroupBarrier();
+
+    let pair_x = (tid & 3u) * 2u;
+    let iy = (tid >> 2u) & 7u;
+    let iz = tid >> 5u;
+    let red_ix = pair_x + ((iy + iz) & 1u);
+    let blk_ix = pair_x + ((iy + iz + 1u) & 1u);
+
+    let r_tile = (iz + 1u) * 100u + (iy + 1u) * 10u + (red_ix + 1u);
+    let b_tile = (iz + 1u) * 100u + (iy + 1u) * 10u + (blk_ix + 1u);
+
+    let r_gx = base.x + i32(red_ix);
+    let b_gx = base.x + i32(blk_ix);
+    let gy = base.y + i32(iy);
+    let gz = base.z + i32(iz);
+
+    let r_in = r_gx < cnx && gy < cny && gz < cnz;
+    let b_in = b_gx < cnx && gy < cny && gz < cnz;
+    let r_fluid = r_in && (cg_flag[r_tile] == CELL_FLUID);
+    let b_fluid = b_in && (cg_flag[b_tile] == CELL_FLUID);
+
+    var r_inv_faces = 0.0;
+    if (r_fluid) {
+        let nf = f32(cg_flag[r_tile - 1u] != CELL_SOLID)
+               + f32(cg_flag[r_tile + 1u] != CELL_SOLID)
+               + f32(cg_flag[r_tile - 10u] != CELL_SOLID)
+               + f32(cg_flag[r_tile + 10u] != CELL_SOLID)
+               + f32(cg_flag[r_tile - 100u] != CELL_SOLID)
+               + f32(cg_flag[r_tile + 100u] != CELL_SOLID);
+        if (nf > 0.5) { r_inv_faces = 1.0 / nf; }
+    }
+    var b_inv_faces = 0.0;
+    if (b_fluid) {
+        let nf = f32(cg_flag[b_tile - 1u] != CELL_SOLID)
+               + f32(cg_flag[b_tile + 1u] != CELL_SOLID)
+               + f32(cg_flag[b_tile - 10u] != CELL_SOLID)
+               + f32(cg_flag[b_tile + 10u] != CELL_SOLID)
+               + f32(cg_flag[b_tile - 100u] != CELL_SOLID)
+               + f32(cg_flag[b_tile + 100u] != CELL_SOLID);
+        if (nf > 0.5) { b_inv_faces = 1.0 / nf; }
+    }
+
+    let dx = u_flip.grid_origin.w;
+    let dx_c2 = 4.0 * dx * dx;
+    let omega = u_flip.mg_vort_params.x;
+    let r_rhs_dx2 = cg_rhs[(iz << 6u) | (iy << 3u) | red_ix] * dx_c2;
+    let b_rhs_dx2 = cg_rhs[(iz << 6u) | (iy << 3u) | blk_ix] * dx_c2;
+
+    for (var sweep = 0u; sweep < 4u; sweep = sweep + 1u) {
+        if (r_fluid && r_inv_faces > 0.0) {
+            let e_sum = cg_p[r_tile - 1u] + cg_p[r_tile + 1u]
+                      + cg_p[r_tile - 10u] + cg_p[r_tile + 10u]
+                      + cg_p[r_tile - 100u] + cg_p[r_tile + 100u];
+            let e_gs = (e_sum + r_rhs_dx2) * r_inv_faces;
+            let e_old = cg_p[r_tile];
+            cg_p[r_tile] = clamp(e_old + omega * (e_gs - e_old), -100000.0, 100000.0);
+        }
+        workgroupBarrier();
+
+        if (b_fluid && b_inv_faces > 0.0) {
+            let e_sum = cg_p[b_tile - 1u] + cg_p[b_tile + 1u]
+                      + cg_p[b_tile - 10u] + cg_p[b_tile + 10u]
+                      + cg_p[b_tile - 100u] + cg_p[b_tile + 100u];
+            let e_gs = (e_sum + b_rhs_dx2) * b_inv_faces;
+            let e_old = cg_p[b_tile];
+            cg_p[b_tile] = clamp(e_old + omega * (e_gs - e_old), -100000.0, 100000.0);
+        }
+        workgroupBarrier();
+    }
+
+    if (r_in) {
+        coarse_pressure_rw[coarse_idx(u32(r_gx), u32(gy), u32(gz))] = select(0.0, cg_p[r_tile], r_fluid && r_inv_faces > 0.0);
+    }
+    if (b_in) {
+        coarse_pressure_rw[coarse_idx(u32(b_gx), u32(gy), u32(gz))] = select(0.0, cg_p[b_tile], b_fluid && b_inv_faces > 0.0);
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -2167,17 +2592,14 @@ pub struct FluidFlipGpu {
     mac_accum_buf: wgpu::Buffer,
     mac_vel_curr_buf: wgpu::Buffer,
     mac_vel_prev_buf: wgpu::Buffer,
-    pressure_buffers: [wgpu::Buffer; 2],
+    pressure_0: wgpu::Buffer,
+    pressure_1: Option<wgpu::Buffer>,
     #[allow(dead_code)] // Kept alive for pre-built G2P whitewater bind group.
     cell_density_buf: wgpu::Buffer,
     cell_flags_buf: wgpu::Buffer,
     bed_height_mask_buf: wgpu::Buffer,
     #[allow(dead_code)]
-    bed_sdf_tmp_buf: wgpu::Buffer,
-    #[allow(dead_code)]
     bed_sdf_buf: wgpu::Buffer,
-    #[allow(dead_code)]
-    vorticity_buf: wgpu::Buffer,
     #[allow(dead_code)]
     coarse_pressure_buf: wgpu::Buffer,
     #[allow(dead_code)]
@@ -2190,17 +2612,14 @@ pub struct FluidFlipGpu {
     pipe_build_sdf_grad: wgpu::ComputePipeline,
     pipe_clear_grid: wgpu::ComputePipeline,
     pipe_p2g: wgpu::ComputePipeline,
-    pipe_grid_normalize: wgpu::ComputePipeline,
-    pipe_build_mac: wgpu::ComputePipeline,
+    pipe_normalize_and_build_mac: wgpu::ComputePipeline,
     pipe_vorticity: wgpu::ComputePipeline,
     pipe_apply_forces: wgpu::ComputePipeline,
     pipe_divergence: wgpu::ComputePipeline,
     pipe_pressure_jacobi: wgpu::ComputePipeline,
-    pipe_pressure_rb_red: wgpu::ComputePipeline,
-    pipe_pressure_rb_black: wgpu::ComputePipeline,
+    pipe_pressure_rb_fused: wgpu::ComputePipeline,
     pipe_mg_restrict: wgpu::ComputePipeline,
-    pipe_mg_coarse_rb_red: wgpu::ComputePipeline,
-    pipe_mg_coarse_rb_black: wgpu::ComputePipeline,
+    pipe_mg_coarse_rb_fused: wgpu::ComputePipeline,
     pipe_mg_prolongate: wgpu::ComputePipeline,
     pipe_project_velocity: wgpu::ComputePipeline,
     pipe_g2p: wgpu::ComputePipeline,
@@ -2209,22 +2628,21 @@ pub struct FluidFlipGpu {
     bg_build_sdf_grad: wgpu::BindGroup,
     bg_clear_grid: wgpu::BindGroup,
     bg_p2g: wgpu::BindGroup,
-    bg_grid_normalize: wgpu::BindGroup,
-    bg_build_mac: wgpu::BindGroup,
+    bg_normalize_and_build_mac: wgpu::BindGroup,
     bg_vorticity: wgpu::BindGroup,
     bg_apply_forces: wgpu::BindGroup,
     bg_divergence: wgpu::BindGroup,
-    bg_pressure_jacobi: [wgpu::BindGroup; 2],
+    bg_pressure_jacobi: [Option<wgpu::BindGroup>; 2],
     bg_pressure_rb: wgpu::BindGroup,
     bg_mg_restrict: wgpu::BindGroup,
     bg_mg_coarse_rb: wgpu::BindGroup,
     bg_mg_prolongate: wgpu::BindGroup,
-    bg_project_velocity: [wgpu::BindGroup; 2],
+    bg_project_velocity: [Option<wgpu::BindGroup>; 2],
     bg_g2p: wgpu::BindGroup,
 }
 
 impl FluidFlipGpu {
-    /// Allocate narrow-band 3D MAC grid buffers and compile all 9 FLIP/APIC compute pipelines.
+    /// Allocate narrow-band 3D MAC grid buffers and compile all FLIP/APIC compute pipelines.
     ///
     /// If `initial_particles` is `Some`, its length must equal `config.sanitized_particle_count()`.
     #[must_use]
@@ -2270,6 +2688,7 @@ impl FluidFlipGpu {
                 | wgpu::BufferUsages::COPY_DST,
         });
 
+        // mac_accum_buf aliases vorticity_buf cleanly (unused after normalize_and_build_mac).
         let zero_i32_4 = vec![0_i32; v_count * 4];
         let mac_accum_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("fluid_flip_mac_accum"),
@@ -2277,6 +2696,8 @@ impl FluidFlipGpu {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
+        // mac_vel_curr_buf also aliases transient bed_sdf_tmp during sdf_dirty rebuilds
+        // immediately before cs_flip_clear_grid overwrites it.
         let zero_vec4 = vec![[0.0_f32; 4]; v_count];
         let mac_vel_curr_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("fluid_flip_mac_vel_curr"),
@@ -2301,13 +2722,18 @@ impl FluidFlipGpu {
                 | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
         });
-        let pressure_1 = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("fluid_flip_pressure_1"),
-            contents: bytemuck::cast_slice(&zero_f32),
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-        });
+        // MultigridVcycle uses in-place Red-Black SOR on pressure_0, so pressure_1 is only needed for Jacobi.
+        let pressure_1 = if config.pressure_solver == FlipPressureSolver::Jacobi {
+            Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("fluid_flip_pressure_1"),
+                contents: bytemuck::cast_slice(&zero_f32),
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+            }))
+        } else {
+            None
+        };
         let cell_density_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("fluid_flip_cell_density"),
             contents: bytemuck::cast_slice(&zero_f32),
@@ -2330,18 +2756,8 @@ impl FluidFlipGpu {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
-        let bed_sdf_tmp_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("fluid_flip_bed_sdf_tmp"),
-            contents: bytemuck::cast_slice(&zero_vec4),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
         let bed_sdf_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("fluid_flip_bed_sdf"),
-            contents: bytemuck::cast_slice(&zero_vec4),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
-        let vorticity_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("fluid_flip_vorticity"),
             contents: bytemuck::cast_slice(&zero_vec4),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
@@ -2385,7 +2801,10 @@ impl FluidFlipGpu {
                 layout: Some(&pl),
                 module: &shader,
                 entry_point: Some(label),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    zero_initialize_workgroup_memory: false,
+                    ..Default::default()
+                },
                 cache: None,
             });
             (bgl, pipe)
@@ -2420,23 +2839,15 @@ impl FluidFlipGpu {
                 bgl_storage(11, true),
             ],
         );
-        let (bgl_norm, pipe_grid_normalize) = make_pipeline(
-            "cs_flip_grid_normalize",
+        let (bgl_norm_mac, pipe_normalize_and_build_mac) = make_pipeline(
+            "cs_flip_normalize_and_build_mac",
             &[
                 bgl_uniform(0),
                 bgl_storage(2, false),
                 bgl_storage(3, false),
+                bgl_storage(4, true),
                 bgl_storage(8, false),
                 bgl_storage(10, false),
-            ],
-        );
-        let (bgl_build_mac, pipe_build_mac) = make_pipeline(
-            "cs_flip_build_mac",
-            &[
-                bgl_uniform(0),
-                bgl_storage(3, false),
-                bgl_storage(4, true),
-                bgl_storage(11, true),
             ],
         );
         let (bgl_vorticity, pipe_vorticity) = make_pipeline(
@@ -2484,8 +2895,7 @@ impl FluidFlipGpu {
             bgl_storage(6, false),
             bgl_storage(11, true),
         ];
-        let (bgl_rb, pipe_pressure_rb_red) = make_pipeline("cs_flip_pressure_rb_red", &rb_entries);
-        let (_, pipe_pressure_rb_black) = make_pipeline("cs_flip_pressure_rb_black", &rb_entries);
+        let (bgl_rb, pipe_pressure_rb_fused) = make_pipeline("cs_flip_pressure_rb_fused", &rb_entries);
         let (bgl_mg_restrict, pipe_mg_restrict) = make_pipeline(
             "cs_flip_mg_restrict",
             &[
@@ -2504,10 +2914,8 @@ impl FluidFlipGpu {
             bgl_storage(21, true),
             bgl_storage(22, true),
         ];
-        let (bgl_mg_coarse_rb, pipe_mg_coarse_rb_red) =
-            make_pipeline("cs_flip_mg_coarse_rb_red", &coarse_rb_entries);
-        let (_, pipe_mg_coarse_rb_black) =
-            make_pipeline("cs_flip_mg_coarse_rb_black", &coarse_rb_entries);
+        let (bgl_mg_coarse_rb, pipe_mg_coarse_rb_fused) =
+            make_pipeline("cs_flip_mg_coarse_rb_fused", &coarse_rb_entries);
         let (bgl_mg_prolongate, pipe_mg_prolongate) = make_pipeline(
             "cs_flip_mg_prolongate",
             &[
@@ -2547,7 +2955,7 @@ impl FluidFlipGpu {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 12, resource: bed_height_mask_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 17, resource: bed_sdf_tmp_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 17, resource: mac_vel_curr_buf.as_entire_binding() },
             ],
         });
         let bg_build_sdf_grad = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2556,7 +2964,7 @@ impl FluidFlipGpu {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 17, resource: bed_sdf_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 18, resource: bed_sdf_tmp_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 18, resource: mac_vel_curr_buf.as_entire_binding() },
             ],
         });
 
@@ -2585,26 +2993,16 @@ impl FluidFlipGpu {
             ],
         });
 
-        let bg_grid_normalize = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("flip_bg_norm"),
-            layout: &bgl_norm,
+        let bg_normalize_and_build_mac = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("flip_bg_norm_mac"),
+            layout: &bgl_norm_mac,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: mac_accum_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: mac_vel_curr_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 8, resource: cell_density_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 10, resource: cell_flags_buf.as_entire_binding() },
-            ],
-        });
-
-        let bg_build_mac = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("flip_bg_build_mac"),
-            layout: &bgl_build_mac,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: mac_vel_prev_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: mac_vel_curr_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 11, resource: cell_flags_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: cell_density_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 10, resource: cell_flags_buf.as_entire_binding() },
             ],
         });
 
@@ -2615,7 +3013,7 @@ impl FluidFlipGpu {
                 wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 5, resource: mac_vel_prev_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 11, resource: cell_flags_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 19, resource: vorticity_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 19, resource: mac_accum_buf.as_entire_binding() },
             ],
         });
 
@@ -2628,7 +3026,7 @@ impl FluidFlipGpu {
                 wgpu::BindGroupEntry { binding: 5, resource: mac_vel_prev_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 11, resource: cell_flags_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 18, resource: bed_sdf_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 20, resource: vorticity_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 20, resource: mac_accum_buf.as_entire_binding() },
             ],
         });
 
@@ -2643,28 +3041,33 @@ impl FluidFlipGpu {
             ],
         });
 
-        let pressure_buffers = [pressure_0, pressure_1];
-        let bg_pressure_jacobi = [0usize, 1usize].map(|p| {
-            let next = 1 - p;
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("flip_bg_jacobi"),
-                layout: &bgl_jacobi,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: mac_vel_prev_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 6, resource: pressure_buffers[next].as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 7, resource: pressure_buffers[p].as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 11, resource: cell_flags_buf.as_entire_binding() },
-                ],
-            })
-        });
+        let bg_pressure_jacobi = match pressure_1.as_ref() {
+            Some(p1) => {
+                let bufs = [&pressure_0, p1];
+                [0usize, 1usize].map(|p| {
+                    let next = 1 - p;
+                    Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("flip_bg_jacobi"),
+                        layout: &bgl_jacobi,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 5, resource: mac_vel_prev_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 6, resource: bufs[next].as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 7, resource: bufs[p].as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 11, resource: cell_flags_buf.as_entire_binding() },
+                        ],
+                    }))
+                })
+            }
+            None => [None, None],
+        };
         let bg_pressure_rb = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("flip_bg_pressure_rb"),
             layout: &bgl_rb,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 5, resource: mac_vel_prev_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: pressure_buffers[0].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: pressure_0.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 11, resource: cell_flags_buf.as_entire_binding() },
             ],
         });
@@ -2674,7 +3077,7 @@ impl FluidFlipGpu {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 5, resource: mac_vel_prev_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 7, resource: pressure_buffers[0].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: pressure_0.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 11, resource: cell_flags_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 13, resource: coarse_pressure_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 15, resource: coarse_rhs_buf.as_entire_binding() },
@@ -2696,25 +3099,29 @@ impl FluidFlipGpu {
             layout: &bgl_mg_prolongate,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: pressure_buffers[0].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: pressure_0.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 11, resource: cell_flags_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 14, resource: coarse_pressure_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 22, resource: coarse_flags_buf.as_entire_binding() },
             ],
         });
 
-        let bg_project_velocity = [0usize, 1usize].map(|p| {
+        let make_project_bg = |p_buf: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("flip_bg_project"),
                 layout: &bgl_project,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 3, resource: mac_vel_curr_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 7, resource: pressure_buffers[p].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 7, resource: p_buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 11, resource: cell_flags_buf.as_entire_binding() },
                 ],
             })
-        });
+        };
+        let bg_project_velocity = [
+            Some(make_project_bg(&pressure_0)),
+            pressure_1.as_ref().map(make_project_bg),
+        ];
 
         let bg_g2p = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("flip_bg_g2p"),
@@ -2738,13 +3145,12 @@ impl FluidFlipGpu {
             mac_accum_buf,
             mac_vel_curr_buf,
             mac_vel_prev_buf,
-            pressure_buffers,
+            pressure_0,
+            pressure_1,
             cell_density_buf,
             cell_flags_buf,
             bed_height_mask_buf,
-            bed_sdf_tmp_buf,
             bed_sdf_buf,
-            vorticity_buf,
             coarse_pressure_buf,
             coarse_rhs_buf,
             coarse_flags_buf,
@@ -2753,17 +3159,14 @@ impl FluidFlipGpu {
             pipe_build_sdf_grad,
             pipe_clear_grid,
             pipe_p2g,
-            pipe_grid_normalize,
-            pipe_build_mac,
+            pipe_normalize_and_build_mac,
             pipe_vorticity,
             pipe_apply_forces,
             pipe_divergence,
             pipe_pressure_jacobi,
-            pipe_pressure_rb_red,
-            pipe_pressure_rb_black,
+            pipe_pressure_rb_fused,
             pipe_mg_restrict,
-            pipe_mg_coarse_rb_red,
-            pipe_mg_coarse_rb_black,
+            pipe_mg_coarse_rb_fused,
             pipe_mg_prolongate,
             pipe_project_velocity,
             pipe_g2p,
@@ -2771,8 +3174,7 @@ impl FluidFlipGpu {
             bg_build_sdf_grad,
             bg_clear_grid,
             bg_p2g,
-            bg_grid_normalize,
-            bg_build_mac,
+            bg_normalize_and_build_mac,
             bg_vorticity,
             bg_apply_forces,
             bg_divergence,
@@ -2823,12 +3225,41 @@ impl FluidFlipGpu {
         &self.mac_vel_curr_buf
     }
 
-    /// GPU storage buffer storing solved Jacobi pressure field `p`.
+    /// GPU storage buffer storing solved pressure field `p`.
     #[inline]
     #[must_use]
     pub fn pressure_buffer(&self) -> &wgpu::Buffer {
-        let phase = (self.config.jacobi_iterations.clamp(2, 64) & 1) as usize;
-        &self.pressure_buffers[phase]
+        match self.config.pressure_solver {
+            FlipPressureSolver::MultigridVcycle => &self.pressure_0,
+            FlipPressureSolver::Jacobi => {
+                let phase = (self.config.jacobi_iterations.clamp(2, 64) & 1) as usize;
+                if phase == 1 {
+                    self.pressure_1.as_ref().unwrap_or(&self.pressure_0)
+                } else {
+                    &self.pressure_0
+                }
+            }
+        }
+    }
+
+    /// Exact total persistent GPU VRAM allocated by this [`FluidFlipGpu`] instance in bytes.
+    #[must_use]
+    pub fn allocated_vram_bytes(&self) -> usize {
+        let p1 = self.pressure_1.as_ref().map_or(0, wgpu::Buffer::size);
+        (self.uniform_buf.size()
+            + self.particle_buf.size()
+            + self.mac_accum_buf.size()
+            + self.mac_vel_curr_buf.size()
+            + self.mac_vel_prev_buf.size()
+            + self.pressure_0.size()
+            + p1
+            + self.cell_density_buf.size()
+            + self.cell_flags_buf.size()
+            + self.bed_height_mask_buf.size()
+            + self.bed_sdf_buf.size()
+            + self.coarse_pressure_buf.size()
+            + self.coarse_rhs_buf.size()
+            + self.coarse_flags_buf.size()) as usize
     }
 
     /// Upload a particle array (`particles.len() == particle_count()`) to the GPU particle buffer.
@@ -2925,8 +3356,8 @@ impl FluidFlipGpu {
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
     }
 
-    /// Encode one complete 3D APIC/FLIP step (`P2G -> MAC -> Forces -> Jacobi Pressure -> Project -> G2P`)
-    /// into an existing `wgpu::CommandEncoder` with zero allocations.
+    /// Encode one complete 3D APIC/FLIP step (`P2G -> MAC -> Forces -> Pressure -> Project -> G2P`)
+    /// into an existing `wgpu::CommandEncoder` with zero allocations inside a single `ComputePass`.
     pub fn encode_step(&mut self, encoder: &mut wgpu::CommandEncoder) {
         let [nx, ny, nz] = self.config.sanitized_dims();
         let [cnx, cny, cnz] = self.config.coarse_dims();
@@ -2935,209 +3366,120 @@ impl FluidFlipGpu {
             ny.div_ceil(GRID_WG_Y),
             nz.div_ceil(GRID_WG_Z),
         );
-        let wg_rb_x = nx.div_ceil(2).div_ceil(GRID_WG_X);
+        let (ftile_x, ftile_y, ftile_z) = (nx.div_ceil(8), ny.div_ceil(8), nz.div_ceil(8));
         let (cwg_x, cwg_y, cwg_z) = (
             cnx.div_ceil(GRID_WG_X),
             cny.div_ceil(GRID_WG_Y),
             cnz.div_ceil(GRID_WG_Z),
         );
-        let cwg_rb_x = cnx.div_ceil(2).div_ceil(GRID_WG_X);
+        let (ctile_x, ctile_y, ctile_z) = (cnx.div_ceil(8), cny.div_ceil(8), cnz.div_ceil(8));
         let wg_p = self.config.sanitized_particle_count().div_ceil(PARTICLE_WG_SIZE);
         let jacobi_iters = self.config.jacobi_iterations.clamp(2, 64);
+        let sdf_dirty = self.sdf_dirty.swap(false, Ordering::AcqRel);
+
+        // Zero mac_accum (and pressure_1 in Jacobi mode) via hardware DMA clear prior to the single ComputePass.
+        encoder.clear_buffer(&self.mac_accum_buf, 0, None);
+        if let Some(ref p1) = self.pressure_1 {
+            encoder.clear_buffer(p1, 0, None);
+        }
+
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("fluid_flip_step_fused"),
+            timestamp_writes: None,
+        });
 
         // Rebuild smooth 2.5D rock/bed SDF & gradient whenever bed heights changed
-        if self.sdf_dirty.swap(false, Ordering::AcqRel) {
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("flip_build_sdf"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.pipe_build_sdf);
-                pass.set_bind_group(0, &self.bg_build_sdf, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-            }
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("flip_build_sdf_grad"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.pipe_build_sdf_grad);
-                pass.set_bind_group(0, &self.bg_build_sdf_grad, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-            }
-        }
+        if sdf_dirty {
+            pass.set_pipeline(&self.pipe_build_sdf);
+            pass.set_bind_group(0, &self.bg_build_sdf, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, wg_z);
 
-        // Zero mac_accum and pressure_1 via hardware DMA clear so atomic P2G and pressure start clean.
-        encoder.clear_buffer(&self.mac_accum_buf, 0, None);
-        encoder.clear_buffer(&self.pressure_buffers[1], 0, None);
-
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("flip_clear_grid"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipe_clear_grid);
-            pass.set_bind_group(0, &self.bg_clear_grid, &[]);
+            pass.set_pipeline(&self.pipe_build_sdf_grad);
+            pass.set_bind_group(0, &self.bg_build_sdf_grad, &[]);
             pass.dispatch_workgroups(wg_x, wg_y, wg_z);
         }
 
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("flip_p2g"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipe_p2g);
-            pass.set_bind_group(0, &self.bg_p2g, &[]);
-            pass.dispatch_workgroups(wg_p, 1, 1);
-        }
+        pass.set_pipeline(&self.pipe_clear_grid);
+        pass.set_bind_group(0, &self.bg_clear_grid, &[]);
+        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
 
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("flip_grid_normalize"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipe_grid_normalize);
-            pass.set_bind_group(0, &self.bg_grid_normalize, &[]);
-            pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-        }
+        pass.set_pipeline(&self.pipe_p2g);
+        pass.set_bind_group(0, &self.bg_p2g, &[]);
+        pass.dispatch_workgroups(wg_p, 1, 1);
 
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("flip_build_mac"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipe_build_mac);
-            pass.set_bind_group(0, &self.bg_build_mac, &[]);
-            pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-        }
+        pass.set_pipeline(&self.pipe_normalize_and_build_mac);
+        pass.set_bind_group(0, &self.bg_normalize_and_build_mac, &[]);
+        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
 
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("flip_vorticity"),
-                timestamp_writes: None,
-            });
+        if self.config.vorticity_confinement > 1e-5 {
             pass.set_pipeline(&self.pipe_vorticity);
             pass.set_bind_group(0, &self.bg_vorticity, &[]);
             pass.dispatch_workgroups(wg_x, wg_y, wg_z);
         }
 
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("flip_apply_forces"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipe_apply_forces);
-            pass.set_bind_group(0, &self.bg_apply_forces, &[]);
-            pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-        }
+        pass.set_pipeline(&self.pipe_apply_forces);
+        pass.set_bind_group(0, &self.bg_apply_forces, &[]);
+        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
 
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("flip_divergence"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipe_divergence);
-            pass.set_bind_group(0, &self.bg_divergence, &[]);
-            pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-        }
+        pass.set_pipeline(&self.pipe_divergence);
+        pass.set_bind_group(0, &self.bg_divergence, &[]);
+        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
 
         let mut p_phase = 0usize;
         match self.config.pressure_solver {
             FlipPressureSolver::MultigridVcycle => {
                 let v_cycles = self.config.v_cycle_count();
                 for _ in 0..v_cycles {
-                    // 2 fine RB-SOR pre-smooths
-                    for _ in 0..2 {
-                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("flip_mg_pre_rb"),
-                            timestamp_writes: None,
-                        });
-                        pass.set_bind_group(0, &self.bg_pressure_rb, &[]);
-                        pass.set_pipeline(&self.pipe_pressure_rb_red);
-                        pass.dispatch_workgroups(wg_rb_x, wg_y, wg_z);
-                        pass.set_pipeline(&self.pipe_pressure_rb_black);
-                        pass.dispatch_workgroups(wg_rb_x, wg_y, wg_z);
-                    }
+                    // 2 fused fine RB-SOR pre-smooths in var<workgroup> (with empty-tile skip)
+                    pass.set_pipeline(&self.pipe_pressure_rb_fused);
+                    pass.set_bind_group(0, &self.bg_pressure_rb, &[]);
+                    pass.dispatch_workgroups(ftile_x, ftile_y, ftile_z);
+
                     // Residual restriction 2x2x2 -> coarse grid
-                    {
-                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("flip_mg_restrict"),
-                            timestamp_writes: None,
-                        });
-                        pass.set_pipeline(&self.pipe_mg_restrict);
-                        pass.set_bind_group(0, &self.bg_mg_restrict, &[]);
-                        pass.dispatch_workgroups(cwg_x, cwg_y, cwg_z);
-                    }
-                    // 8 coarse RB-SOR iterations
-                    for _ in 0..8 {
-                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("flip_mg_coarse_rb"),
-                            timestamp_writes: None,
-                        });
-                        pass.set_bind_group(0, &self.bg_mg_coarse_rb, &[]);
-                        pass.set_pipeline(&self.pipe_mg_coarse_rb_red);
-                        pass.dispatch_workgroups(cwg_rb_x, cwg_y, cwg_z);
-                        pass.set_pipeline(&self.pipe_mg_coarse_rb_black);
-                        pass.dispatch_workgroups(cwg_rb_x, cwg_y, cwg_z);
-                    }
-                    // Trilinear prolongation + correction
-                    {
-                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("flip_mg_prolongate"),
-                            timestamp_writes: None,
-                        });
-                        pass.set_pipeline(&self.pipe_mg_prolongate);
-                        pass.set_bind_group(0, &self.bg_mg_prolongate, &[]);
-                        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-                    }
-                    // 2 fine RB-SOR post-smooths
+                    pass.set_pipeline(&self.pipe_mg_restrict);
+                    pass.set_bind_group(0, &self.bg_mg_restrict, &[]);
+                    pass.dispatch_workgroups(cwg_x, cwg_y, cwg_z);
+
+                    // Fused coarse RB-SOR solve: 2 dispatches x 4 tile-local sweeps = 8 global-coupled sweeps
+                    pass.set_pipeline(&self.pipe_mg_coarse_rb_fused);
+                    pass.set_bind_group(0, &self.bg_mg_coarse_rb, &[]);
                     for _ in 0..2 {
-                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("flip_mg_post_rb"),
-                            timestamp_writes: None,
-                        });
-                        pass.set_bind_group(0, &self.bg_pressure_rb, &[]);
-                        pass.set_pipeline(&self.pipe_pressure_rb_red);
-                        pass.dispatch_workgroups(wg_rb_x, wg_y, wg_z);
-                        pass.set_pipeline(&self.pipe_pressure_rb_black);
-                        pass.dispatch_workgroups(wg_rb_x, wg_y, wg_z);
+                        pass.dispatch_workgroups(ctile_x, ctile_y, ctile_z);
                     }
+
+                    // Trilinear prolongation + correction
+                    pass.set_pipeline(&self.pipe_mg_prolongate);
+                    pass.set_bind_group(0, &self.bg_mg_prolongate, &[]);
+                    pass.dispatch_workgroups(wg_x, wg_y, wg_z);
+
+                    // 2 fused fine RB-SOR post-smooths in var<workgroup> (with empty-tile skip)
+                    pass.set_pipeline(&self.pipe_pressure_rb_fused);
+                    pass.set_bind_group(0, &self.bg_pressure_rb, &[]);
+                    pass.dispatch_workgroups(ftile_x, ftile_y, ftile_z);
                 }
                 p_phase = 0;
             }
             FlipPressureSolver::Jacobi => {
                 for _ in 0..jacobi_iters {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("flip_pressure_jacobi"),
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(&self.pipe_pressure_jacobi);
-                    pass.set_bind_group(0, &self.bg_pressure_jacobi[p_phase], &[]);
-                    pass.dispatch_workgroups(wg_x, wg_y, wg_z);
+                    if let Some(ref bg) = self.bg_pressure_jacobi[p_phase] {
+                        pass.set_pipeline(&self.pipe_pressure_jacobi);
+                        pass.set_bind_group(0, bg, &[]);
+                        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
+                    }
                     p_phase = 1 - p_phase;
                 }
             }
         }
 
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("flip_project_velocity"),
-                timestamp_writes: None,
-            });
+        if let Some(ref bg_proj) = self.bg_project_velocity[p_phase] {
             pass.set_pipeline(&self.pipe_project_velocity);
-            pass.set_bind_group(0, &self.bg_project_velocity[p_phase], &[]);
+            pass.set_bind_group(0, bg_proj, &[]);
             pass.dispatch_workgroups(wg_x, wg_y, wg_z);
         }
 
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("flip_g2p"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipe_g2p);
-            pass.set_bind_group(0, &self.bg_g2p, &[]);
-            pass.dispatch_workgroups(wg_p, 1, 1);
-        }
+        pass.set_pipeline(&self.pipe_g2p);
+        pass.set_bind_group(0, &self.bg_g2p, &[]);
+        pass.dispatch_workgroups(wg_p, 1, 1);
     }
 
     /// Execute one 3D FLIP/APIC step of duration `dt` on the GPU.
@@ -3338,9 +3680,12 @@ mod tests {
             "cs_flip_p2g",
             "cs_flip_grid_normalize",
             "cs_flip_build_mac",
+            "cs_flip_normalize_and_build_mac",
             "cs_flip_apply_forces",
             "cs_flip_divergence",
             "cs_flip_pressure_jacobi",
+            "cs_flip_pressure_rb_fused",
+            "cs_flip_mg_coarse_rb_fused",
             "cs_flip_project_velocity",
             "cs_flip_g2p",
         ] {
@@ -3416,6 +3761,12 @@ mod tests {
         }
 
         let mut flip = FluidFlipGpu::new(device, config, Some(&init_particles));
+        let vram_bytes = flip.allocated_vram_bytes();
+        // 22.06 MiB - 6.75 MiB = 15.31 MiB (16,056,448 B)
+        assert!(
+            vram_bytes <= 16_060_000,
+            "expected <=15.32 MiB after -6.75 MiB VRAM diet, got {vram_bytes} B"
+        );
         let initial_stats = flip
             .readback_stats(device, queue)
             .expect("initial FLIP readback must succeed");
@@ -3453,7 +3804,8 @@ mod tests {
             final_stats.spray_count + final_stats.foam_count + final_stats.bubble_count;
 
         println!(
-            "FluidFlip GPU 64x48x64 (8192 particles): {ms_per_step:.3} ms/step | spread_xz={initial_spread_xz:.2}->{final_spread_xz:.2}m | max_radial_v={max_radial_outflow:.2} m/s | splashed={} | phases(L={}, S={}, F={}, B={}) | mean_foam={:.3} | post_max_div={post_div:.3}",
+            "FluidFlip GPU 64x48x64 (8192 particles): {ms_per_step:.3} ms/step | vram={:.2} MiB ({vram_bytes} B) | spread_xz={initial_spread_xz:.2}->{final_spread_xz:.2}m | max_radial_v={max_radial_outflow:.2} m/s | splashed={} | phases(L={}, S={}, F={}, B={}) | mean_foam={:.3} | post_max_div={post_div:.3}",
+            vram_bytes as f64 / (1024.0 * 1024.0),
             final_stats.splashed_count,
             final_stats.liquid_count,
             final_stats.spray_count,

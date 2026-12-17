@@ -53,12 +53,45 @@ pub struct FeelSpecKnob {
     pub default_value: f64,
 }
 
+/// Hardware compute capability flags & limits probed from a `wgpu::Adapter`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NeptuneCapabilities {
+    /// Whether the adapter supports `wgpu::Features::SHADER_F16` (`enable f16;` in WGSL).
+    pub has_f16: bool,
+    /// Whether the adapter supports `wgpu::Features::SUBGROUP` (wave/simdgroup intrinsics).
+    pub has_subgroups: bool,
+    /// Minimum subgroup/simdgroup lane count reported by the adapter.
+    pub subgroup_min_size: u32,
+    /// Maximum subgroup/simdgroup lane count reported by the adapter.
+    pub subgroup_max_size: u32,
+    /// Maximum workgroup (`var<workgroup>`) shared memory per compute workgroup in bytes.
+    pub max_compute_workgroup_storage_size: u32,
+}
+
+impl NeptuneCapabilities {
+    /// Probe hardware compute capabilities and limits from a `wgpu::Adapter`.
+    #[must_use]
+    pub fn detect(adapter: &wgpu::Adapter) -> Self {
+        let features = adapter.features();
+        let info = adapter.get_info();
+        let limits = adapter.limits();
+        Self {
+            has_f16: features.contains(wgpu::Features::SHADER_F16),
+            has_subgroups: features.contains(wgpu::Features::SUBGROUP),
+            subgroup_min_size: info.subgroup_min_size,
+            subgroup_max_size: info.subgroup_max_size,
+            max_compute_workgroup_storage_size: limits.max_compute_workgroup_storage_size,
+        }
+    }
+}
+
 /// Lightweight headless `wgpu 30` hardware GPU device + queue wrapper for standalone Neptune runs and tests.
 pub struct NeptuneDevice {
     device: wgpu::Device,
     queue: wgpu::Queue,
     adapter_name: String,
     backend: wgpu::Backend,
+    capabilities: NeptuneCapabilities,
 }
 
 impl NeptuneDevice {
@@ -80,20 +113,64 @@ impl NeptuneDevice {
             .await
             .map_err(|e| NeptuneError::Execution(format!("no wgpu adapter available: {e}")))?;
         let info = adapter.get_info();
-        let (device, queue) = adapter
+        let mut capabilities = NeptuneCapabilities::detect(&adapter);
+        let adapter_features = adapter.features();
+        let limits = adapter.limits();
+
+        let preferred_features = adapter_features
+            & (wgpu::Features::SHADER_F16
+                | wgpu::Features::SUBGROUP
+                | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+        let core_optional_features =
+            adapter_features & (wgpu::Features::SHADER_F16 | wgpu::Features::SUBGROUP);
+
+        let (device, queue) = match adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("Neptune GPU Device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: adapter.limits(),
+                required_features: preferred_features,
+                required_limits: limits.clone(),
+                memory_hints: wgpu::MemoryHints::Performance,
                 ..Default::default()
             })
             .await
-            .map_err(|e| NeptuneError::Execution(format!("failed to open wgpu device: {e}")))?;
+        {
+            Ok(pair) => pair,
+            Err(_) => match adapter
+                .request_device(&wgpu::DeviceDescriptor {
+                    label: Some("Neptune GPU Device"),
+                    required_features: core_optional_features,
+                    required_limits: limits.clone(),
+                    memory_hints: wgpu::MemoryHints::Performance,
+                    ..Default::default()
+                })
+                .await
+            {
+                Ok(pair) => pair,
+                Err(_) => adapter
+                    .request_device(&wgpu::DeviceDescriptor {
+                        label: Some("Neptune GPU Device"),
+                        required_features: wgpu::Features::empty(),
+                        required_limits: limits,
+                        memory_hints: wgpu::MemoryHints::Performance,
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(|e| {
+                        NeptuneError::Execution(format!("failed to open wgpu device: {e}"))
+                    })?,
+            },
+        };
+
+        let enabled_features = device.features();
+        capabilities.has_f16 = enabled_features.contains(wgpu::Features::SHADER_F16);
+        capabilities.has_subgroups = enabled_features.contains(wgpu::Features::SUBGROUP);
+
         Ok(Self {
             device,
             queue,
             adapter_name: info.name,
             backend: info.backend,
+            capabilities,
         })
     }
 
@@ -119,6 +196,12 @@ impl NeptuneDevice {
     #[must_use]
     pub fn backend(&self) -> wgpu::Backend {
         self.backend
+    }
+
+    /// Hardware compute capabilities probed from the active GPU adapter & device.
+    #[must_use]
+    pub const fn capabilities(&self) -> NeptuneCapabilities {
+        self.capabilities
     }
 }
 

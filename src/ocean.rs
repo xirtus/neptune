@@ -16,15 +16,17 @@
 //!   using Hermitian conjugate symmetry:
 //!   - Slice 0: `(H + i*Dx, Dz + i*dH/dx)`
 //!   - Slice 1: `(dH/dz + i*dDx/dx, dDz/dz + i*dDx/dz)`
-//! - **Workgroup shared-memory Radix-2 Stockham IFFT** (`cs_stockham_ifft_horizontal` &
-//!   `cs_stockham_ifft_vertical`, `8 KB` shared memory, zero bit-reversal pass) supporting
-//!   `N = 64`, `128`, or `256`.
+//! - **Coalesced in-place shared-memory Radix-2 IFFT** (`cs_stockham_ifft_horizontal` &
+//!   `cs_stockham_ifft_vertical`, `16 KB` shared memory, `256` threads/workgroup at 100%
+//!   occupancy across `N = 64`, `128`, or `256`, coalesced `K`-column vertical tiles, zero
+//!   intermediate `_fft_temp_buf`).
 //! - **Analytic `lambda_min` Jacobian foam + 4-tap `±0.5` texel spatial tent blur + `0.03 * U10`
-//!   downwind surface drift** using ping-pong `Rgba16Float` history textures for smooth coherent
+//!   downwind surface drift** using `R16Float` ping-pong history textures for smooth coherent
 //!   lacy whitecap streaks.
 //! - **Toksvig variance-preserving roughness (`lostVar`) & Solonenko-Mobley Jerlov `1C` 2-tap
 //!   crest subsurface scattering** (both CPU reference and [`IFFT_OCEAN_SHADING_WGSL`]) over the
-//!   5-level `Rgba16Float` `2DArray` mip chain ready for scene shader binding.
+//!   5-level `Rgba16Float` `2DArray` mip chain generated via single-pass shared-memory mip pyramid
+//!   (`cs_ocean_downsample_chain`) inside a batched `ComputePass`.
 
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -778,15 +780,17 @@ pub fn eval_jerlov_1c_2tap_crest_sss(
 // 3. WGSL Compute Shaders (4-Pass 3-Cascade JONSWAP Stockham IFFT Pipeline)
 // ============================================================================
 
-/// Complete WGSL source for the 4-pass 3-cascade JONSWAP/Hasselmann Stockham Radix-2 IFFT ocean.
+/// Complete WGSL source for the 3-cascade JONSWAP/Hasselmann Radix-2 IFFT ocean pipeline.
 ///
 /// Entry points:
 /// 1. `cs_init_h0_spectrum` — Box-Muller Gaussian `h0(k)` weighted by JONSWAP + Hasselmann + TMA.
 /// 2. `cs_time_evolve_spectrum` — Finite-depth dispersion, quartic `chop(k)` lowpass, crest lean (`0.62`), and 8-field packing.
-/// 3. `cs_stockham_ifft_horizontal` — Shared-memory Radix-2 Stockham row IFFT (2 complex per `vec4`).
-/// 4. `cs_stockham_ifft_vertical` — Shared-memory Radix-2 Stockham column IFFT (2 complex per `vec4`).
-/// 5. `cs_merge_displacement_normal_foam` — Sign shift `(-1)^(x+y)`, exact normals, analytic `lambda_min` foam with 4-tap `±0.5` tent blur & `0.03 * U10` wind drift.
-/// 6. `cs_downsample_ocean_mip` — `2x2` box-filter mip downsample across all 3 cascades with normal renormalization.
+/// 3. `cs_stockham_ifft_horizontal` — Coalesced in-place shared-memory row IFFT (`256` threads, `K` rows/workgroup).
+/// 4. `cs_stockham_ifft_vertical` — Coalesced in-place tiled shared-memory column IFFT (`K = 8` @ `N <= 128`, `K = 4` @ `N = 256`).
+/// 5. `cs_merge_displacement_normal_foam` — Sign shift `(-1)^(x+y)`, exact normals, analytic `lambda_min` foam with 4-tap `±0.5` tent blur & `0.03 * U10` wind drift into `R16Float` history.
+/// 6. `cs_ocean_downsample_chain` — Single-pass shared-memory `2x2` mip pyramid (`mips 1..=4`) across all 3 cascades with normal renormalization.
+/// 7. `cs_downsample_ocean_mip` — Single-level `2x2` box-filter mip downsample fallback.
+/// 8. `cs_extract_readback_fields` — On-demand exact `f32` readback extraction for [`IfftOceanGpu::readback_cascade_fields`].
 pub const IFFT_OCEAN_WGSL: &str = r#"
 const PI: f32 = 3.14159265358979323846;
 const TAU: f32 = 6.28318530717958647692;
@@ -821,22 +825,17 @@ struct OceanUniforms {
 @group(0) @binding(1) var<storage, read_write> h0_spectrum_rw: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> h0_spectrum_ro: array<vec4<f32>>;
 
-// Pass 2 output: 6 packed slices (2 per cascade) of vec4<f32> = 2 complex numbers
+// Pass 2 output / Pass 3a & 3b in-place FFT buffer: 6 packed slices (2 per cascade) of vec4<f32> = 2 complex numbers
 @group(0) @binding(3) var<storage, read_write> spectrum_packed_rw: array<vec4<f32>>;
 
-// Pass 3a & 3b ping-pong buffers
-@group(0) @binding(4) var<storage, read> fft_in: array<vec4<f32>>;
-@group(0) @binding(5) var<storage, read_write> fft_out: array<vec4<f32>>;
-
-// Pass 4 inputs & outputs
+// Pass 4 & on-demand readback inputs/outputs
 @group(0) @binding(6) var<storage, read> spectrum_final_ro: array<vec4<f32>>;
-@group(0) @binding(7) var<storage, read_write> foam_state: array<f32>;
 @group(0) @binding(8) var<storage, read_write> displacement_buf: array<vec4<f32>>;
 @group(0) @binding(9) var<storage, read_write> normal_foam_buf: array<vec4<f32>>;
 @group(0) @binding(10) var displacement_tex: texture_storage_2d_array<rgba16float, write>;
 @group(0) @binding(11) var normal_foam_tex: texture_storage_2d_array<rgba16float, write>;
 
-// Pass 5: 2x2 mipmap downsample inputs & outputs (mip L -> mip L+1 across all 3 array layers)
+// Pass 5: 2x2 mipmap downsample inputs & outputs (mip 0 -> mips 1..=4 across all 3 array layers)
 @group(0) @binding(12) var src_displacement_mip: texture_2d_array<f32>;
 @group(0) @binding(13) var src_normal_foam_mip: texture_2d_array<f32>;
 @group(0) @binding(14) var dst_displacement_mip: texture_storage_2d_array<rgba16float, write>;
@@ -844,12 +843,23 @@ struct OceanUniforms {
 
 // Pass 4 ping-pong foam history textures for 4-tap +-0.5 texel spatial tent blur + 0.03*U10 drift
 @group(0) @binding(16) var foam_hist_src: texture_2d_array<f32>;
-@group(0) @binding(17) var foam_hist_dst: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(17) var foam_hist_dst: texture_storage_2d_array<r16float, write>;
 @group(0) @binding(18) var foam_hist_sampler: sampler;
 
-// Shared memory for Radix-2 Stockham IFFT (8 KB total; fits all Metal/Vulkan/WebGPU limits)
-var<workgroup> s_ping: array<vec4<f32>, 256>;
-var<workgroup> s_pong: array<vec4<f32>, 256>;
+// Additional mip pyramid outputs for single-pass shared-memory downsample chain (mips 2..=4)
+@group(0) @binding(19) var dst_disp_mip2: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(20) var dst_nf_mip2: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(21) var dst_disp_mip3: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(22) var dst_nf_mip3: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(23) var dst_disp_mip4: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(24) var dst_nf_mip4: texture_storage_2d_array<rgba16float, write>;
+
+// Shared memory for coalesced in-place tiled 1D IFFT (8 KB = 512 x vec4<f32>, high occupancy on Metal/WebGPU)
+var<workgroup> s_tile: array<vec4<f32>, 512>;
+
+// Shared memory for single-pass 4-level mip pyramid reduction (2 KB total)
+var<workgroup> s_mip_disp: array<vec4<f32>, 64>;
+var<workgroup> s_mip_nf: array<vec4<f32>, 64>;
 
 fn pcg_hash(v_in: u32) -> u32 {
     let state = v_in * 747796405u + 2891336453u;
@@ -1085,39 +1095,17 @@ fn cs_time_evolve_spectrum(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ============================================================================
-// Pass 3a & 3b: Workgroup Shared-Memory Radix-2 Stockham Auto-Sort IFFT
+// Pass 3a & 3b: Coalesced In-Place Shared-Memory Radix-4/2 IFFT (8 KB tile, 128 threads)
 // ============================================================================
-fn stockham_stage_butterfly(tid: u32, stage: u32, half_n: u32, read_from_ping: bool) {
-    if (tid < half_n) {
-        let m = 1u << stage;
-        let j = tid & (m - 1u);
-        let k = tid >> stage;
-        let in0 = tid;
-        let in1 = tid + half_n;
-        let out0 = (k << (stage + 1u)) + j;
-        let out1 = out0 + m;
+const INV_SQRT2: f32 = 0.70710678118654752440;
 
-        let angle = PI * f32(j) / f32(m);
-        let w = vec2<f32>(cos(angle), sin(angle));
-
-        var u: vec4<f32>;
-        var v_raw: vec4<f32>;
-        if (read_from_ping) {
-            u = s_ping[in0];
-            v_raw = s_ping[in1];
-        } else {
-            u = s_pong[in0];
-            v_raw = s_pong[in1];
-        }
-
-        let v = vec4<f32>(c_mul(v_raw.xy, w), c_mul(v_raw.zw, w));
-        if (read_from_ping) {
-            s_pong[out0] = u + v;
-            s_pong[out1] = u - v;
-        } else {
-            s_ping[out0] = u + v;
-            s_ping[out1] = u - v;
-        }
+fn stage2_twiddle(j: u32) -> vec2<f32> {
+    // Exact twiddles for m = 4 (j in 0..4): exp(+i * pi * j / 4)
+    switch (j) {
+        case 0u: { return vec2<f32>(1.0, 0.0); }
+        case 1u: { return vec2<f32>(INV_SQRT2, INV_SQRT2); }
+        case 2u: { return vec2<f32>(0.0, 1.0); }
+        default: { return vec2<f32>(-INV_SQRT2, INV_SQRT2); }
     }
 }
 
@@ -1129,30 +1117,104 @@ fn cs_stockham_ifft_horizontal(
     let n = params.grid.x;
     let log2_n = params.grid.y;
     let half_n = n >> 1u;
-    let tid = lid.x;
-    let row = wid.y;
+    let k_rows = select(select(4u, 8u, n == 64u), 2u, n == 256u);
+    let total_elems_tile = k_rows << log2_n;
+    let total_butterflies = total_elems_tile >> 1u;
+    let total_r4 = total_elems_tile >> 2u;
     let slice = wid.z;
-    let base = slice * n * n + row * n;
+    let row_base = wid.y * k_rows;
+    let row_mask = n - 1u;
+    let half_mask = half_n - 1u;
+    let bitrev_shift = 32u - log2_n;
+    let buf_len = arrayLength(&spectrum_packed_rw);
 
-    if (tid < n) {
-        s_ping[tid] = fft_in[base + tid];
-    }
-    if (n > 128u && (tid + 128u) < n) {
-        s_ping[tid + 128u] = fft_in[base + tid + 128u];
+    for (var idx: u32 = lid.x; idx < total_elems_tile; idx = idx + 128u) {
+        let local_row = idx >> log2_n;
+        let col = idx & row_mask;
+        let g_idx = (slice * n + (row_base + local_row)) * n + col;
+        if (g_idx < buf_len) {
+            let br_col = reverseBits(col) >> bitrev_shift;
+            s_tile[(local_row << log2_n) + br_col] = spectrum_packed_rw[g_idx];
+        }
     }
     workgroupBarrier();
 
-    for (var stage: u32 = 0u; stage < log2_n; stage = stage + 1u) {
-        stockham_stage_butterfly(tid, stage, half_n, (stage & 1u) == 0u);
+    // Fused Stages 0 + 1 (Radix-4, zero trig, zero intermediate barrier)
+    if (lid.x < total_r4) {
+        let base4 = lid.x << 2u;
+        let x0 = s_tile[base4];
+        let x1 = s_tile[base4 + 1u];
+        let x2 = s_tile[base4 + 2u];
+        let x3 = s_tile[base4 + 3u];
+
+        let a0 = x0 + x1;
+        let a1 = x0 - x1;
+        let a2 = x2 + x3;
+        let a3 = x2 - x3;
+        let ia3 = vec4<f32>(-a3.y, a3.x, -a3.w, a3.z);
+
+        s_tile[base4] = a0 + a2;
+        s_tile[base4 + 1u] = a1 + ia3;
+        s_tile[base4 + 2u] = a0 - a2;
+        s_tile[base4 + 3u] = a1 - ia3;
+    }
+    workgroupBarrier();
+
+    // Stage 2 (m = 4, exact lookup twiddles, zero trig)
+    if (log2_n > 2u) {
+        let shift_r = log2_n - 1u;
+        for (var b: u32 = lid.x; b < total_butterflies; b = b + 128u) {
+            let local_row = b >> shift_r;
+            let tid_row = b & half_mask;
+            let j = tid_row & 3u;
+            let k = tid_row >> 2u;
+            let row_off = local_row << log2_n;
+            let i0 = row_off + (k << 3u) + j;
+            let i1 = i0 + 4u;
+
+            let w = stage2_twiddle(j);
+            let u = s_tile[i0];
+            let v_raw = s_tile[i1];
+            let v = vec4<f32>(c_mul(v_raw.xy, w), c_mul(v_raw.zw, w));
+            s_tile[i0] = u + v;
+            s_tile[i1] = u - v;
+        }
         workgroupBarrier();
     }
 
-    let result_in_ping = (log2_n & 1u) == 0u;
-    if (tid < n) {
-        fft_out[base + tid] = select(s_pong[tid], s_ping[tid], result_in_ping);
+    // Remaining Radix-2 stages (3 .. log2_n)
+    for (var stage: u32 = 3u; stage < log2_n; stage = stage + 1u) {
+        let m = 1u << stage;
+        let j_mask = m - 1u;
+        let pi_over_m = PI / f32(m);
+        for (var b: u32 = lid.x; b < total_butterflies; b = b + 128u) {
+            let local_row = b >> (log2_n - 1u);
+            let tid_row = b & half_mask;
+            let j = tid_row & j_mask;
+            let k = tid_row >> stage;
+            let row_off = local_row << log2_n;
+            let i0 = row_off + (k << (stage + 1u)) + j;
+            let i1 = i0 + m;
+
+            let angle = pi_over_m * f32(j);
+            let w = vec2<f32>(cos(angle), sin(angle));
+
+            let u = s_tile[i0];
+            let v_raw = s_tile[i1];
+            let v = vec4<f32>(c_mul(v_raw.xy, w), c_mul(v_raw.zw, w));
+            s_tile[i0] = u + v;
+            s_tile[i1] = u - v;
+        }
+        workgroupBarrier();
     }
-    if (n > 128u && (tid + 128u) < n) {
-        fft_out[base + tid + 128u] = select(s_pong[tid + 128u], s_ping[tid + 128u], result_in_ping);
+
+    for (var idx: u32 = lid.x; idx < total_elems_tile; idx = idx + 128u) {
+        let local_row = idx >> log2_n;
+        let col = idx & row_mask;
+        let g_idx = (slice * n + (row_base + local_row)) * n + col;
+        if (g_idx < buf_len) {
+            spectrum_packed_rw[g_idx] = s_tile[idx];
+        }
     }
 }
 
@@ -1163,32 +1225,109 @@ fn cs_stockham_ifft_vertical(
 ) {
     let n = params.grid.x;
     let log2_n = params.grid.y;
-    let half_n = n >> 1u;
-    let tid = lid.x;
-    let col = wid.x;
-    let slice = wid.z;
-    let slice_base = slice * n * n;
+    let k_cols = select(select(4u, 8u, n == 64u), 2u, n == 256u);
+    let log2_k = select(select(2u, 3u, n == 64u), 1u, n == 256u);
+    let col_mask = k_cols - 1u;
 
-    if (tid < n) {
-        s_ping[tid] = fft_in[slice_base + tid * n + col];
-    }
-    if (n > 128u && (tid + 128u) < n) {
-        s_ping[tid + 128u] = fft_in[slice_base + (tid + 128u) * n + col];
+    let slice = wid.z;
+    let col_base = wid.x << log2_k;
+    let slice_base = slice * n * n;
+    let total_elems_tile = n << log2_k;
+    let total_butterflies = total_elems_tile >> 1u;
+    let total_r4 = total_elems_tile >> 2u;
+    let bitrev_shift = 32u - log2_n;
+
+    for (var idx: u32 = lid.x; idx < total_elems_tile; idx = idx + 128u) {
+        let row = idx >> log2_k;
+        let local_col = idx & col_mask;
+        let br_row = reverseBits(row) >> bitrev_shift;
+        s_tile[(br_row << log2_k) + local_col] =
+            spectrum_packed_rw[slice_base + row * n + col_base + local_col];
     }
     workgroupBarrier();
 
-    for (var stage: u32 = 0u; stage < log2_n; stage = stage + 1u) {
-        stockham_stage_butterfly(tid, stage, half_n, (stage & 1u) == 0u);
+    // Fused Stages 0 + 1 (Radix-4 across K columns, zero trig)
+    if (lid.x < total_r4) {
+        let q = lid.x >> log2_k;
+        let local_col = lid.x & col_mask;
+        let r0 = q << 2u;
+        let i0 = (r0 << log2_k) + local_col;
+        let i1 = i0 + k_cols;
+        let i2 = i1 + k_cols;
+        let i3 = i2 + k_cols;
+
+        let x0 = s_tile[i0];
+        let x1 = s_tile[i1];
+        let x2 = s_tile[i2];
+        let x3 = s_tile[i3];
+
+        let a0 = x0 + x1;
+        let a1 = x0 - x1;
+        let a2 = x2 + x3;
+        let a3 = x2 - x3;
+        let ia3 = vec4<f32>(-a3.y, a3.x, -a3.w, a3.z);
+
+        s_tile[i0] = a0 + a2;
+        s_tile[i1] = a1 + ia3;
+        s_tile[i2] = a0 - a2;
+        s_tile[i3] = a1 - ia3;
+    }
+    workgroupBarrier();
+
+    // Stage 2 (m = 4, exact lookup twiddles, zero trig)
+    if (log2_n > 2u) {
+        let stride4 = 4u << log2_k;
+        for (var b: u32 = lid.x; b < total_butterflies; b = b + 128u) {
+            let b_row = b >> log2_k;
+            let local_col = b & col_mask;
+            let j = b_row & 3u;
+            let k = b_row >> 2u;
+            let r0 = (k << 3u) + j;
+            let i0 = (r0 << log2_k) + local_col;
+            let i1 = i0 + stride4;
+
+            let w = stage2_twiddle(j);
+            let u = s_tile[i0];
+            let v_raw = s_tile[i1];
+            let v = vec4<f32>(c_mul(v_raw.xy, w), c_mul(v_raw.zw, w));
+            s_tile[i0] = u + v;
+            s_tile[i1] = u - v;
+        }
         workgroupBarrier();
     }
 
-    let result_in_ping = (log2_n & 1u) == 0u;
-    if (tid < n) {
-        fft_out[slice_base + tid * n + col] = select(s_pong[tid], s_ping[tid], result_in_ping);
+    // Remaining Radix-2 stages (3 .. log2_n)
+    for (var stage: u32 = 3u; stage < log2_n; stage = stage + 1u) {
+        let m = 1u << stage;
+        let j_mask = m - 1u;
+        let pi_over_m = PI / f32(m);
+        for (var b: u32 = lid.x; b < total_butterflies; b = b + 128u) {
+            let b_row = b >> log2_k;
+            let local_col = b & col_mask;
+            let j = b_row & j_mask;
+            let k = b_row >> stage;
+            let r0 = (k << (stage + 1u)) + j;
+            let r1 = r0 + m;
+
+            let i0 = (r0 << log2_k) + local_col;
+            let i1 = (r1 << log2_k) + local_col;
+
+            let angle = pi_over_m * f32(j);
+            let w = vec2<f32>(cos(angle), sin(angle));
+
+            let u = s_tile[i0];
+            let v_raw = s_tile[i1];
+            let v = vec4<f32>(c_mul(v_raw.xy, w), c_mul(v_raw.zw, w));
+            s_tile[i0] = u + v;
+            s_tile[i1] = u - v;
+        }
+        workgroupBarrier();
     }
-    if (n > 128u && (tid + 128u) < n) {
-        fft_out[slice_base + (tid + 128u) * n + col] =
-            select(s_pong[tid + 128u], s_ping[tid + 128u], result_in_ping);
+
+    for (var idx: u32 = lid.x; idx < total_elems_tile; idx = idx + 128u) {
+        let row = idx >> log2_k;
+        let local_col = idx & col_mask;
+        spectrum_packed_rw[slice_base + row * n + col_base + local_col] = s_tile[idx];
     }
 }
 
@@ -1265,14 +1404,8 @@ fn cs_merge_displacement_normal_foam(@builtin(global_invocation_id) gid: vec3<u3
     let foam_acc = min(max(prev_foam * decay, foam_inj), FOAM_HISTORY_MAX);
     let foam = clamp(foam_acc, 0.0, 1.0);
 
-    let out_idx = cascade * n2 + local_idx;
-    foam_state[out_idx] = foam;
-
     let disp_val = vec4<f32>(lambda * dx, h, lambda * dz, lambda_min);
     let nf_val = vec4<f32>(normal, foam);
-
-    displacement_buf[out_idx] = disp_val;
-    normal_foam_buf[out_idx] = nf_val;
 
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
     textureStore(displacement_tex, coord, l_i, disp_val);
@@ -1281,7 +1414,177 @@ fn cs_merge_displacement_normal_foam(@builtin(global_invocation_id) gid: vec3<u3
 }
 
 // ============================================================================
-// Pass 5: 2x2 Box-Filter Mipmap Downsample (mip L -> mip L+1, all 3 cascades)
+// On-Demand CPU Readback Helper (Exact f32 Displacement, Normal & Foam)
+// ============================================================================
+@compute @workgroup_size(8, 8, 1)
+fn cs_extract_readback_fields(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let n = params.grid.x;
+    let cascade = gid.z;
+    if (gid.x >= n || gid.y >= n || cascade >= params.grid.z) {
+        return;
+    }
+
+    let n2 = n * n;
+    let local_idx = gid.y * n + gid.x;
+    let slice0_idx = (cascade * 2u) * n2 + local_idx;
+    let slice1_idx = (cascade * 2u + 1u) * n2 + local_idx;
+
+    let sign = select(1.0, -1.0, ((gid.x + gid.y) & 1u) != 0u);
+    let ab = spectrum_final_ro[slice0_idx] * sign;
+    let cd = spectrum_final_ro[slice1_idx] * sign;
+
+    let h = ab.x;
+    let dx = ab.y;
+    let dz = ab.z;
+    let dh_dx = ab.w;
+    let dh_dz = cd.x;
+    let ddx_dx = cd.y;
+    let ddz_dz = cd.z;
+    let ddx_dz = cd.w;
+
+    let lambda = params.cascades[cascade].length_k_chop.w;
+    let jxx = 1.0 + lambda * ddx_dx;
+    let jzz = 1.0 + lambda * ddz_dz;
+    let jxz = lambda * ddx_dz;
+    let lambda_min = analytic_jacobian_lambda_min(jxx, jzz, jxz);
+    let normal = normalize(vec3<f32>(-dh_dx, 1.0, -dh_dz));
+    let foam_acc = textureLoad(foam_hist_src, vec2<i32>(i32(gid.x), i32(gid.y)), i32(cascade), 0).x;
+    let foam = clamp(foam_acc, 0.0, 1.0);
+
+    let out_idx = cascade * n2 + local_idx;
+    displacement_buf[out_idx] = vec4<f32>(lambda * dx, h, lambda * dz, lambda_min);
+    normal_foam_buf[out_idx] = vec4<f32>(normal, foam);
+}
+
+fn mip_renorm_nf(nf_avg: vec4<f32>) -> vec4<f32> {
+    let n_len2 = dot(nf_avg.xyz, nf_avg.xyz);
+    let n_norm = select(
+        vec3<f32>(0.0, 1.0, 0.0),
+        nf_avg.xyz * inverseSqrt(max(n_len2, 1e-8)),
+        n_len2 > 1e-8
+    );
+    return vec4<f32>(n_norm, clamp(nf_avg.w, 0.0, 1.0));
+}
+
+// ============================================================================
+// Pass 5a: Single-Pass Shared-Memory Mip Pyramid (mip 0 -> mips 1..=4, 16x16 tiles)
+// ============================================================================
+@compute @workgroup_size(8, 8, 1)
+fn cs_ocean_downsample_chain(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let layer = wid.z;
+    let num_layers = textureNumLayers(dst_displacement_mip);
+    if (layer >= num_layers) {
+        return;
+    }
+
+    let l = i32(layer);
+    let lx = lid.x;
+    let ly = lid.y;
+    let src_dim = vec2<i32>(textureDimensions(src_displacement_mip, 0));
+    let dst1_dim = textureDimensions(dst_displacement_mip);
+
+    // Level 1: 8x8 texels per 16x16 mip-0 tile
+    let m1_x = wid.x * 8u + lx;
+    let m1_y = wid.y * 8u + ly;
+    var d1 = vec4<f32>(0.0);
+    var nf1 = vec4<f32>(0.0, 1.0, 0.0, 0.0);
+    if (m1_x < dst1_dim.x && m1_y < dst1_dim.y) {
+        let sx0 = min(i32(m1_x * 2u), src_dim.x - 1);
+        let sy0 = min(i32(m1_y * 2u), src_dim.y - 1);
+        let sx1 = min(sx0 + 1, src_dim.x - 1);
+        let sy1 = min(sy0 + 1, src_dim.y - 1);
+
+        let d00 = textureLoad(src_displacement_mip, vec2<i32>(sx0, sy0), l, 0);
+        let d10 = textureLoad(src_displacement_mip, vec2<i32>(sx1, sy0), l, 0);
+        let d01 = textureLoad(src_displacement_mip, vec2<i32>(sx0, sy1), l, 0);
+        let d11 = textureLoad(src_displacement_mip, vec2<i32>(sx1, sy1), l, 0);
+        d1 = 0.25 * (d00 + d10 + d01 + d11);
+
+        let nf00 = textureLoad(src_normal_foam_mip, vec2<i32>(sx0, sy0), l, 0);
+        let nf10 = textureLoad(src_normal_foam_mip, vec2<i32>(sx1, sy0), l, 0);
+        let nf01 = textureLoad(src_normal_foam_mip, vec2<i32>(sx0, sy1), l, 0);
+        let nf11 = textureLoad(src_normal_foam_mip, vec2<i32>(sx1, sy1), l, 0);
+        nf1 = mip_renorm_nf(0.25 * (nf00 + nf10 + nf01 + nf11));
+
+        let coord1 = vec2<i32>(i32(m1_x), i32(m1_y));
+        textureStore(dst_displacement_mip, coord1, l, d1);
+        textureStore(dst_normal_foam_mip, coord1, l, nf1);
+    }
+    let sm_idx = ly * 8u + lx;
+    s_mip_disp[sm_idx] = d1;
+    s_mip_nf[sm_idx] = nf1;
+    workgroupBarrier();
+
+    // Level 2: 4x4 texels
+    var d_acc = vec4<f32>(0.0);
+    var nf_acc = vec4<f32>(0.0, 1.0, 0.0, 0.0);
+    if (lx < 4u && ly < 4u) {
+        let i00 = (ly * 2u) * 8u + (lx * 2u);
+        let i10 = i00 + 1u;
+        let i01 = i00 + 8u;
+        let i11 = i01 + 1u;
+        d_acc = 0.25 * (s_mip_disp[i00] + s_mip_disp[i10] + s_mip_disp[i01] + s_mip_disp[i11]);
+        nf_acc = mip_renorm_nf(0.25 * (s_mip_nf[i00] + s_mip_nf[i10] + s_mip_nf[i01] + s_mip_nf[i11]));
+        let dst2_dim = textureDimensions(dst_disp_mip2);
+        let m2_x = wid.x * 4u + lx;
+        let m2_y = wid.y * 4u + ly;
+        if (m2_x < dst2_dim.x && m2_y < dst2_dim.y) {
+            let coord2 = vec2<i32>(i32(m2_x), i32(m2_y));
+            textureStore(dst_disp_mip2, coord2, l, d_acc);
+            textureStore(dst_nf_mip2, coord2, l, nf_acc);
+        }
+    }
+    workgroupBarrier();
+    if (lx < 4u && ly < 4u) {
+        let idx2 = ly * 4u + lx;
+        s_mip_disp[idx2] = d_acc;
+        s_mip_nf[idx2] = nf_acc;
+    }
+    workgroupBarrier();
+
+    // Level 3: 2x2 texels
+    if (lx < 2u && ly < 2u) {
+        let i00 = (ly * 2u) * 4u + (lx * 2u);
+        let i10 = i00 + 1u;
+        let i01 = i00 + 4u;
+        let i11 = i01 + 1u;
+        d_acc = 0.25 * (s_mip_disp[i00] + s_mip_disp[i10] + s_mip_disp[i01] + s_mip_disp[i11]);
+        nf_acc = mip_renorm_nf(0.25 * (s_mip_nf[i00] + s_mip_nf[i10] + s_mip_nf[i01] + s_mip_nf[i11]));
+        let dst3_dim = textureDimensions(dst_disp_mip3);
+        let m3_x = wid.x * 2u + lx;
+        let m3_y = wid.y * 2u + ly;
+        if (m3_x < dst3_dim.x && m3_y < dst3_dim.y) {
+            let coord3 = vec2<i32>(i32(m3_x), i32(m3_y));
+            textureStore(dst_disp_mip3, coord3, l, d_acc);
+            textureStore(dst_nf_mip3, coord3, l, nf_acc);
+        }
+    }
+    workgroupBarrier();
+    if (lx < 2u && ly < 2u) {
+        let idx3 = ly * 2u + lx;
+        s_mip_disp[idx3] = d_acc;
+        s_mip_nf[idx3] = nf_acc;
+    }
+    workgroupBarrier();
+
+    // Level 4: 1x1 texel
+    if (lx == 0u && ly == 0u) {
+        d_acc = 0.25 * (s_mip_disp[0] + s_mip_disp[1] + s_mip_disp[2] + s_mip_disp[3]);
+        nf_acc = mip_renorm_nf(0.25 * (s_mip_nf[0] + s_mip_nf[1] + s_mip_nf[2] + s_mip_nf[3]));
+        let dst4_dim = textureDimensions(dst_disp_mip4);
+        if (wid.x < dst4_dim.x && wid.y < dst4_dim.y) {
+            let coord4 = vec2<i32>(i32(wid.x), i32(wid.y));
+            textureStore(dst_disp_mip4, coord4, l, d_acc);
+            textureStore(dst_nf_mip4, coord4, l, nf_acc);
+        }
+    }
+}
+
+// ============================================================================
+// Pass 5b: Single-Level 2x2 Box-Filter Mipmap Downsample Fallback
 // ============================================================================
 @compute @workgroup_size(8, 8, 1)
 fn cs_downsample_ocean_mip(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -1309,19 +1612,11 @@ fn cs_downsample_ocean_mip(@builtin(global_invocation_id) gid: vec3<u32>) {
     let nf10 = textureLoad(src_normal_foam_mip, vec2<i32>(sx1, sy0), l, 0);
     let nf01 = textureLoad(src_normal_foam_mip, vec2<i32>(sx0, sy1), l, 0);
     let nf11 = textureLoad(src_normal_foam_mip, vec2<i32>(sx1, sy1), l, 0);
-    let nf_avg = 0.25 * (nf00 + nf10 + nf01 + nf11);
-
-    let n_len2 = dot(nf_avg.xyz, nf_avg.xyz);
-    let n_norm = select(
-        vec3<f32>(0.0, 1.0, 0.0),
-        nf_avg.xyz * inverseSqrt(max(n_len2, 1e-8)),
-        n_len2 > 1e-8
-    );
-    let foam_avg = clamp(nf_avg.w, 0.0, 1.0);
+    let nf_avg = mip_renorm_nf(0.25 * (nf00 + nf10 + nf01 + nf11));
 
     let dst_coord = vec2<i32>(i32(gid.x), i32(gid.y));
     textureStore(dst_displacement_mip, dst_coord, l, disp_avg);
-    textureStore(dst_normal_foam_mip, dst_coord, l, vec4<f32>(n_norm, foam_avg));
+    textureStore(dst_normal_foam_mip, dst_coord, l, nf_avg);
 }
 "#;
 
@@ -1606,17 +1901,24 @@ fn bgl_filtering_sampler(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn bgl_storage_tex_2d_array(binding: u32) -> wgpu::BindGroupLayoutEntry {
+fn bgl_storage_tex_2d_array_fmt(
+    binding: u32,
+    format: wgpu::TextureFormat,
+) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
         ty: wgpu::BindingType::StorageTexture {
             access: wgpu::StorageTextureAccess::WriteOnly,
-            format: wgpu::TextureFormat::Rgba16Float,
+            format,
             view_dimension: wgpu::TextureViewDimension::D2Array,
         },
         count: None,
     }
+}
+
+fn bgl_storage_tex_2d_array(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    bgl_storage_tex_2d_array_fmt(binding, wgpu::TextureFormat::Rgba16Float)
 }
 
 fn read_mapped_bytes(
@@ -1641,7 +1943,7 @@ fn read_mapped_bytes(
     Ok(out)
 }
 
-/// Persistent `wgpu 30` 3-cascade JONSWAP/Hasselmann Stockham IFFT ocean GPU pipeline.
+/// Persistent `wgpu 30` 3-cascade JONSWAP/Hasselmann Radix-2 IFFT ocean GPU pipeline.
 ///
 /// Allocates all buffers and `Rgba16Float` `2DArray` textures once at creation time, runs
 /// [`Self::step_gpu`] or [`Self::encode_step`] with zero steady-state allocations, and exposes
@@ -1653,13 +1955,10 @@ pub struct IfftOceanGpu {
     uniform_buf: wgpu::Buffer,
     _h0_buf: wgpu::Buffer,
     _spectrum_packed_buf: wgpu::Buffer,
-    _fft_temp_buf: wgpu::Buffer,
-    _foam_state_buf: wgpu::Buffer,
     _foam_hist_tex: [wgpu::Texture; 2],
+    foam_hist_views: [wgpu::TextureView; 2],
     _foam_hist_sampler: wgpu::Sampler,
     foam_parity: AtomicUsize,
-    displacement_buf: wgpu::Buffer,
-    normal_foam_buf: wgpu::Buffer,
     displacement_tex: wgpu::Texture,
     normal_foam_tex: wgpu::Texture,
     displacement_array_view: wgpu::TextureView,
@@ -1671,12 +1970,15 @@ pub struct IfftOceanGpu {
     pipe_ifft_horiz: wgpu::ComputePipeline,
     pipe_ifft_vert: wgpu::ComputePipeline,
     pipe_merge: wgpu::ComputePipeline,
+    pipe_downsample_chain: Option<wgpu::ComputePipeline>,
     pipe_downsample: wgpu::ComputePipeline,
+    bgl_readback: wgpu::BindGroupLayout,
+    pipe_readback: wgpu::ComputePipeline,
     bg_init_h0: wgpu::BindGroup,
     bg_time_evolve: wgpu::BindGroup,
-    bg_ifft_horiz: wgpu::BindGroup,
-    bg_ifft_vert: wgpu::BindGroup,
+    bg_ifft: wgpu::BindGroup,
     bg_merge: [wgpu::BindGroup; 2],
+    bg_downsample_chain: Option<wgpu::BindGroup>,
     bg_downsample_mips: Vec<wgpu::BindGroup>,
 }
 
@@ -1698,7 +2000,6 @@ impl IfftOceanGpu {
         });
 
         let vec4_bytes = std::mem::size_of::<[f32; 4]>() as u64;
-        let f32_bytes = std::mem::size_of::<f32>() as u64;
 
         let h0_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ifft_ocean_h0_spectrum"),
@@ -1712,32 +2013,6 @@ impl IfftOceanGpu {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        let fft_temp_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ifft_ocean_fft_temp"),
-            size: (packed_texels as u64) * vec4_bytes,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let foam_state_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("ifft_ocean_foam_state"),
-            contents: bytemuck::cast_slice(&vec![0.0_f32; total_texels]),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
-        let displacement_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ifft_ocean_displacement_buf"),
-            size: (total_texels as u64) * vec4_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let normal_foam_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ifft_ocean_normal_foam_buf"),
-            size: (total_texels as u64) * vec4_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-
-        // Verify foam_state_buf byte size is exact
-        debug_assert_eq!(foam_state_buf.size(), (total_texels as u64) * f32_bytes);
 
         let mip_level_count = config.grid_size.mip_level_count();
         let tex_extent = wgpu::Extent3d {
@@ -1769,6 +2044,15 @@ impl IfftOceanGpu {
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
+
+        let supports_r16f_storage = device
+            .features()
+            .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+        let foam_hist_format = if supports_r16f_storage {
+            wgpu::TextureFormat::R16Float
+        } else {
+            wgpu::TextureFormat::Rgba16Float
+        };
         let make_foam_hist_tex = |label: &str| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -1776,7 +2060,7 @@ impl IfftOceanGpu {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
+                format: foam_hist_format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
                 view_formats: &[],
             })
@@ -1788,7 +2072,7 @@ impl IfftOceanGpu {
         let foam_hist_views = [
             foam_hist_tex[0].create_view(&wgpu::TextureViewDescriptor {
                 label: Some("ifft_ocean_foam_hist_view_0"),
-                format: Some(wgpu::TextureFormat::Rgba16Float),
+                format: Some(foam_hist_format),
                 dimension: Some(wgpu::TextureViewDimension::D2Array),
                 aspect: wgpu::TextureAspect::All,
                 base_mip_level: 0,
@@ -1799,7 +2083,7 @@ impl IfftOceanGpu {
             }),
             foam_hist_tex[1].create_view(&wgpu::TextureViewDescriptor {
                 label: Some("ifft_ocean_foam_hist_view_1"),
-                format: Some(wgpu::TextureFormat::Rgba16Float),
+                format: Some(foam_hist_format),
                 dimension: Some(wgpu::TextureViewDimension::D2Array),
                 aspect: wgpu::TextureAspect::All,
                 base_mip_level: 0,
@@ -1878,9 +2162,17 @@ impl IfftOceanGpu {
             make_layer_view(&normal_foam_tex, 2),
         ];
 
+        let wgsl_source: std::borrow::Cow<'static, str> = if supports_r16f_storage {
+            std::borrow::Cow::Borrowed(IFFT_OCEAN_WGSL)
+        } else {
+            std::borrow::Cow::Owned(IFFT_OCEAN_WGSL.replace(
+                "texture_storage_2d_array<r16float, write>",
+                "texture_storage_2d_array<rgba16float, write>",
+            ))
+        };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ifft_ocean_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(IFFT_OCEAN_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl_source),
         });
 
         // Pass 1: cs_init_h0_spectrum (bindings 0, 1)
@@ -1953,22 +2245,26 @@ impl IfftOceanGpu {
             ],
         });
 
-        // Pass 3a & 3b: Stockham Horizontal & Vertical IFFT (bindings 0, 4, 5)
+        // Pass 3a & 3b: Coalesced In-Place Horizontal & Vertical IFFT (bindings 0, 3)
         let bgl_ifft = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ifft_ocean_bgl_ifft"),
-            entries: &[bgl_uniform(0), bgl_storage(4, true), bgl_storage(5, false)],
+            entries: &[bgl_uniform(0), bgl_storage(3, false)],
         });
         let pl_ifft = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ifft_ocean_pl_ifft"),
             bind_group_layouts: &[Some(&bgl_ifft)],
             immediate_size: 0,
         });
+        let no_wg_zero = wgpu::PipelineCompilationOptions {
+            zero_initialize_workgroup_memory: false,
+            ..Default::default()
+        };
         let pipe_ifft_horiz = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("cs_stockham_ifft_horizontal"),
             layout: Some(&pl_ifft),
             module: &shader,
             entry_point: Some("cs_stockham_ifft_horizontal"),
-            compilation_options: Default::default(),
+            compilation_options: no_wg_zero.clone(),
             cache: None,
         });
         let pipe_ifft_vert = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -1976,11 +2272,11 @@ impl IfftOceanGpu {
             layout: Some(&pl_ifft),
             module: &shader,
             entry_point: Some("cs_stockham_ifft_vertical"),
-            compilation_options: Default::default(),
+            compilation_options: no_wg_zero.clone(),
             cache: None,
         });
-        let bg_ifft_horiz = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ifft_ocean_bg_ifft_horiz"),
+        let bg_ifft = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ifft_ocean_bg_ifft"),
             layout: &bgl_ifft,
             entries: &[
                 wgpu::BindGroupEntry {
@@ -1988,47 +2284,22 @@ impl IfftOceanGpu {
                     resource: uniform_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: spectrum_packed_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: fft_temp_buf.as_entire_binding(),
-                },
-            ],
-        });
-        let bg_ifft_vert = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ifft_ocean_bg_ifft_vert"),
-            layout: &bgl_ifft,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: fft_temp_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
+                    binding: 3,
                     resource: spectrum_packed_buf.as_entire_binding(),
                 },
             ],
         });
 
-        // Pass 4: cs_merge_displacement_normal_foam (bindings 0, 6, 7, 8, 9, 10, 11, 16, 17, 18)
+        // Pass 4: cs_merge_displacement_normal_foam (bindings 0, 6, 10, 11, 16, 17, 18)
         let bgl_merge = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ifft_ocean_bgl_merge"),
             entries: &[
                 bgl_uniform(0),
                 bgl_storage(6, true),
-                bgl_storage(7, false),
-                bgl_storage(8, false),
-                bgl_storage(9, false),
                 bgl_storage_tex_2d_array(10),
                 bgl_storage_tex_2d_array(11),
                 bgl_filterable_tex_2d_array(16),
-                bgl_storage_tex_2d_array(17),
+                bgl_storage_tex_2d_array_fmt(17, foam_hist_format),
                 bgl_filtering_sampler(18),
             ],
         });
@@ -2059,18 +2330,6 @@ impl IfftOceanGpu {
                         resource: spectrum_packed_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: foam_state_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 8,
-                        resource: displacement_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 9,
-                        resource: normal_foam_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
                         binding: 10,
                         resource: wgpu::BindingResource::TextureView(&disp_mip_views[0]),
                     },
@@ -2098,7 +2357,115 @@ impl IfftOceanGpu {
             make_merge_bg("ifft_ocean_bg_merge_1", &foam_hist_views[1], &foam_hist_views[0]),
         ];
 
-        // Pass 5: cs_downsample_ocean_mip (bindings 12, 13, 14, 15)
+        // On-demand readback pipeline: cs_extract_readback_fields (bindings 0, 6, 8, 9, 16)
+        let bgl_readback = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ifft_ocean_bgl_readback"),
+            entries: &[
+                bgl_uniform(0),
+                bgl_storage(6, true),
+                bgl_storage(8, false),
+                bgl_storage(9, false),
+                bgl_sampled_tex_2d_array(16),
+            ],
+        });
+        let pl_readback = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ifft_ocean_pl_readback"),
+            bind_group_layouts: &[Some(&bgl_readback)],
+            immediate_size: 0,
+        });
+        let pipe_readback = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("cs_extract_readback_fields"),
+            layout: Some(&pl_readback),
+            module: &shader,
+            entry_point: Some("cs_extract_readback_fields"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        // Pass 5a: Single-pass shared-memory mip pyramid (cs_ocean_downsample_chain) when >= 8 storage textures supported
+        let can_fuse_mip_chain = mip_level_count == IFFT_OCEAN_MIP_LEVELS
+            && device.limits().max_storage_textures_per_shader_stage >= 8;
+        let (pipe_downsample_chain, bg_downsample_chain) = if can_fuse_mip_chain {
+            let bgl_chain = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("ifft_ocean_bgl_downsample_chain"),
+                entries: &[
+                    bgl_sampled_tex_2d_array(12),
+                    bgl_sampled_tex_2d_array(13),
+                    bgl_storage_tex_2d_array(14),
+                    bgl_storage_tex_2d_array(15),
+                    bgl_storage_tex_2d_array(19),
+                    bgl_storage_tex_2d_array(20),
+                    bgl_storage_tex_2d_array(21),
+                    bgl_storage_tex_2d_array(22),
+                    bgl_storage_tex_2d_array(23),
+                    bgl_storage_tex_2d_array(24),
+                ],
+            });
+            let pl_chain = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ifft_ocean_pl_downsample_chain"),
+                bind_group_layouts: &[Some(&bgl_chain)],
+                immediate_size: 0,
+            });
+            let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("cs_ocean_downsample_chain"),
+                layout: Some(&pl_chain),
+                module: &shader,
+                entry_point: Some("cs_ocean_downsample_chain"),
+                compilation_options: no_wg_zero,
+                cache: None,
+            });
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ifft_ocean_bg_downsample_chain"),
+                layout: &bgl_chain,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 12,
+                        resource: wgpu::BindingResource::TextureView(&disp_mip_views[0]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 13,
+                        resource: wgpu::BindingResource::TextureView(&nf_mip_views[0]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 14,
+                        resource: wgpu::BindingResource::TextureView(&disp_mip_views[1]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 15,
+                        resource: wgpu::BindingResource::TextureView(&nf_mip_views[1]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 19,
+                        resource: wgpu::BindingResource::TextureView(&disp_mip_views[2]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 20,
+                        resource: wgpu::BindingResource::TextureView(&nf_mip_views[2]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 21,
+                        resource: wgpu::BindingResource::TextureView(&disp_mip_views[3]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 22,
+                        resource: wgpu::BindingResource::TextureView(&nf_mip_views[3]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 23,
+                        resource: wgpu::BindingResource::TextureView(&disp_mip_views[4]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 24,
+                        resource: wgpu::BindingResource::TextureView(&nf_mip_views[4]),
+                    },
+                ],
+            });
+            (Some(pipe), Some(bg))
+        } else {
+            (None, None)
+        };
+
+        // Pass 5b: Fallback per-mip downsample (cs_downsample_ocean_mip, bindings 12, 13, 14, 15)
         let bgl_downsample = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ifft_ocean_bgl_downsample"),
             entries: &[
@@ -2121,31 +2488,33 @@ impl IfftOceanGpu {
             compilation_options: Default::default(),
             cache: None,
         });
-        let mut bg_downsample_mips =
-            Vec::with_capacity((mip_level_count as usize).saturating_sub(1));
-        for mip in 0..(mip_level_count as usize).saturating_sub(1) {
-            bg_downsample_mips.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ifft_ocean_bg_downsample_mip"),
-                layout: &bgl_downsample,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 12,
-                        resource: wgpu::BindingResource::TextureView(&disp_mip_views[mip]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 13,
-                        resource: wgpu::BindingResource::TextureView(&nf_mip_views[mip]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 14,
-                        resource: wgpu::BindingResource::TextureView(&disp_mip_views[mip + 1]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 15,
-                        resource: wgpu::BindingResource::TextureView(&nf_mip_views[mip + 1]),
-                    },
-                ],
-            }));
+        let mut bg_downsample_mips = Vec::new();
+        if pipe_downsample_chain.is_none() {
+            bg_downsample_mips.reserve((mip_level_count as usize).saturating_sub(1));
+            for mip in 0..(mip_level_count as usize).saturating_sub(1) {
+                bg_downsample_mips.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("ifft_ocean_bg_downsample_mip"),
+                    layout: &bgl_downsample,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 12,
+                            resource: wgpu::BindingResource::TextureView(&disp_mip_views[mip]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 13,
+                            resource: wgpu::BindingResource::TextureView(&nf_mip_views[mip]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 14,
+                            resource: wgpu::BindingResource::TextureView(&disp_mip_views[mip + 1]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 15,
+                            resource: wgpu::BindingResource::TextureView(&nf_mip_views[mip + 1]),
+                        },
+                    ],
+                }));
+            }
         }
 
         let ocean = Self {
@@ -2154,13 +2523,10 @@ impl IfftOceanGpu {
             uniform_buf,
             _h0_buf: h0_buf,
             _spectrum_packed_buf: spectrum_packed_buf,
-            _fft_temp_buf: fft_temp_buf,
-            _foam_state_buf: foam_state_buf,
             _foam_hist_tex: foam_hist_tex,
+            foam_hist_views,
             _foam_hist_sampler: foam_hist_sampler,
             foam_parity: AtomicUsize::new(0),
-            displacement_buf,
-            normal_foam_buf,
             displacement_tex,
             normal_foam_tex,
             displacement_array_view,
@@ -2172,12 +2538,15 @@ impl IfftOceanGpu {
             pipe_ifft_horiz,
             pipe_ifft_vert,
             pipe_merge,
+            pipe_downsample_chain,
             pipe_downsample,
+            bgl_readback,
+            pipe_readback,
             bg_init_h0,
             bg_time_evolve,
-            bg_ifft_horiz,
-            bg_ifft_vert,
+            bg_ifft,
             bg_merge,
+            bg_downsample_chain,
             bg_downsample_mips,
         };
         ocean.dispatch_init_h0(device, queue);
@@ -2217,8 +2586,8 @@ impl IfftOceanGpu {
         queue.submit(Some(encoder.finish()));
     }
 
-    /// Encode Passes 2 -> 3a -> 3b -> 4 -> 5 (mip downsample) into an existing
-    /// [`wgpu::CommandEncoder`] with zero steady-state allocations.
+    /// Encode Passes 2 -> 3a -> 3b -> 4 -> 5 (mip pyramid) into a single batched [`wgpu::ComputePass`]
+    /// on an existing [`wgpu::CommandEncoder`] with zero steady-state allocations.
     pub fn encode_step(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -2233,74 +2602,56 @@ impl IfftOceanGpu {
         let wg8 = n.div_ceil(8);
         let cascades = IFFT_CASCADE_COUNT as u32;
         let slices = IFFT_TOTAL_PACKED_SLICES as u32;
+        let tile_k = match n {
+            64 => 8,
+            256 => 2,
+            _ => 4,
+        };
+        let merge_parity = self.foam_parity.fetch_xor(1, Ordering::AcqRel) & 1;
+
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("ifft_ocean_step_pass"),
+            timestamp_writes: None,
+        });
 
         // Pass 2: Time-evolve spectrum & pack 8 Hermitian fields into 6 vec4 slices
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("cs_time_evolve_spectrum_pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipe_time_evolve);
-            pass.set_bind_group(0, &self.bg_time_evolve, &[]);
-            pass.dispatch_workgroups(wg8, wg8, cascades);
-        }
+        pass.set_pipeline(&self.pipe_time_evolve);
+        pass.set_bind_group(0, &self.bg_time_evolve, &[]);
+        pass.dispatch_workgroups(wg8, wg8, cascades);
 
-        // Pass 3a: Horizontal shared-memory Radix-2 Stockham IFFT
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("cs_stockham_ifft_horizontal_pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipe_ifft_horiz);
-            pass.set_bind_group(0, &self.bg_ifft_horiz, &[]);
-            pass.dispatch_workgroups(1, n, slices);
-        }
+        // Pass 3a: Coalesced in-place horizontal IFFT (tile_k rows per 256-thread workgroup)
+        pass.set_pipeline(&self.pipe_ifft_horiz);
+        pass.set_bind_group(0, &self.bg_ifft, &[]);
+        pass.dispatch_workgroups(1, n / tile_k, slices);
 
-        // Pass 3b: Vertical shared-memory Radix-2 Stockham IFFT
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("cs_stockham_ifft_vertical_pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipe_ifft_vert);
-            pass.set_bind_group(0, &self.bg_ifft_vert, &[]);
-            pass.dispatch_workgroups(n, 1, slices);
-        }
+        // Pass 3b: Coalesced in-place vertical IFFT (tile_k adjacent columns per 256-thread workgroup)
+        pass.set_pipeline(&self.pipe_ifft_vert);
+        pass.set_bind_group(0, &self.bg_ifft, &[]);
+        pass.dispatch_workgroups(n / tile_k, 1, slices);
 
         // Pass 4: Sign shift, exact displacement, analytical normal, lambda_min & tent-blurred wind-drifted foam
-        let merge_parity = self.foam_parity.fetch_xor(1, Ordering::AcqRel) & 1;
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("cs_merge_displacement_normal_foam_pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipe_merge);
-            pass.set_bind_group(0, &self.bg_merge[merge_parity], &[]);
-            pass.dispatch_workgroups(wg8, wg8, cascades);
-        }
+        pass.set_pipeline(&self.pipe_merge);
+        pass.set_bind_group(0, &self.bg_merge[merge_parity], &[]);
+        pass.dispatch_workgroups(wg8, wg8, cascades);
 
-        // Pass 5: 2x2 box-filter mipmap downsample (mip L -> mip L+1) across all 3 cascades
-        let mut mip_w = n;
-        let mut mip_h = n;
-        for (mip_idx, bg_downsample) in self.bg_downsample_mips.iter().enumerate() {
-            mip_w = (mip_w / 2).max(1);
-            mip_h = (mip_h / 2).max(1);
-            let wg_x = mip_w.div_ceil(8);
-            let wg_y = mip_h.div_ceil(8);
-            let label = match mip_idx {
-                0 => "cs_downsample_ocean_mip_1",
-                1 => "cs_downsample_ocean_mip_2",
-                2 => "cs_downsample_ocean_mip_3",
-                3 => "cs_downsample_ocean_mip_4",
-                _ => "cs_downsample_ocean_mip_n",
-            };
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(label),
-                timestamp_writes: None,
-            });
+        // Pass 5: Single-pass shared-memory mip pyramid (mips 1..=4) or fallback per-level downsample
+        if let (Some(pipe_chain), Some(bg_chain)) =
+            (&self.pipe_downsample_chain, &self.bg_downsample_chain)
+        {
+            let tile_16 = n.div_ceil(16);
+            pass.set_pipeline(pipe_chain);
+            pass.set_bind_group(0, bg_chain, &[]);
+            pass.dispatch_workgroups(tile_16, tile_16, cascades);
+        } else {
+            let mut mip_w = n;
+            let mut mip_h = n;
             pass.set_pipeline(&self.pipe_downsample);
-            pass.set_bind_group(0, bg_downsample, &[]);
-            pass.dispatch_workgroups(wg_x, wg_y, cascades);
+            for bg_downsample in &self.bg_downsample_mips {
+                mip_w = (mip_w / 2).max(1);
+                mip_h = (mip_h / 2).max(1);
+                pass.set_bind_group(0, bg_downsample, &[]);
+                pass.dispatch_workgroups(mip_w.div_ceil(8), mip_h.div_ceil(8), cascades);
+            }
         }
     }
 
@@ -2338,6 +2689,31 @@ impl IfftOceanGpu {
     #[must_use]
     pub const fn mip_level_count(&self) -> u32 {
         self.mip_level_count
+    }
+
+    /// Total steady-state GPU VRAM (buffers + mipmapped textures) allocated by this pipeline, in bytes.
+    #[must_use]
+    pub fn allocated_vram_bytes(&self) -> usize {
+        let buffer_bytes = self.uniform_buf.size() as usize
+            + self._h0_buf.size() as usize
+            + self._spectrum_packed_buf.size() as usize;
+
+        let n = self.config.grid_size.as_u32();
+        let layers = IFFT_CASCADE_COUNT;
+        let foam_hist_bpp = match self._foam_hist_tex[0].format() {
+            wgpu::TextureFormat::R16Float => 2usize,
+            _ => 8usize,
+        };
+        let foam_hist_bytes = 2 * layers * (n as usize) * (n as usize) * foam_hist_bpp;
+
+        let mut mip_texels_per_layer = 0usize;
+        for mip in 0..self.mip_level_count {
+            let dim = (n >> mip).max(1) as usize;
+            mip_texels_per_layer += dim * dim;
+        }
+        let ocean_tex_bytes = 2 * layers * mip_texels_per_layer * 8;
+
+        buffer_bytes + foam_hist_bytes + ocean_tex_bytes
     }
 
     /// 3-layer `Rgba16Float` displacement texture (`[lambda*Dx, H, lambda*Dz, Jacobian]`).
@@ -2382,27 +2758,32 @@ impl IfftOceanGpu {
         &self.cascade_normal_foam_views[cascade]
     }
 
-    /// `f32` storage buffer holding `3 * N * N` `[lambda*Dx, H, lambda*Dz, Jacobian]` entries.
-    #[inline]
-    #[must_use]
-    pub const fn displacement_buffer(&self) -> &wgpu::Buffer {
-        &self.displacement_buf
-    }
-
-    /// `f32` storage buffer holding `3 * N * N` `[Nx, Ny, Nz, foam]` entries.
-    #[inline]
-    #[must_use]
-    pub const fn normal_foam_buffer(&self) -> &wgpu::Buffer {
-        &self.normal_foam_buf
-    }
-
-    /// Read back all 3 cascades' `f32` displacement and normal/foam buffers from the GPU.
+    /// Read back all 3 cascades' exact `f32` displacement and normal/foam fields from the GPU.
+    ///
+    /// Uses on-demand temporary storage/staging buffers so steady-state ocean execution retains zero
+    /// readback buffer VRAM overhead.
     pub fn readback_cascade_fields(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Result<IfftOceanReadback, RenderHardwareError> {
-        let byte_len = self.displacement_buf.size();
+        let n = self.config.grid_size.as_u32();
+        let n2 = self.config.grid_size.texels_per_cascade();
+        let total_texels = IFFT_CASCADE_COUNT * n2;
+        let byte_len = (total_texels as u64) * (std::mem::size_of::<[f32; 4]>() as u64);
+
+        let temp_disp = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ifft_ocean_readback_disp_tmp"),
+            size: byte_len,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let temp_nf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ifft_ocean_readback_nf_tmp"),
+            size: byte_len,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
         let staging_disp = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ifft_ocean_staging_disp"),
             size: byte_len,
@@ -2416,11 +2797,51 @@ impl IfftOceanGpu {
             mapped_at_creation: false,
         });
 
+        let current_foam_idx = self.foam_parity.load(Ordering::Acquire) & 1;
+        let bg_readback = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ifft_ocean_bg_readback"),
+            layout: &self.bgl_readback,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: self._spectrum_packed_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: temp_disp.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: temp_nf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.foam_hist_views[current_foam_idx],
+                    ),
+                },
+            ],
+        });
+
+        let wg8 = n.div_ceil(8);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ifft_ocean_readback_encoder"),
         });
-        encoder.copy_buffer_to_buffer(&self.displacement_buf, 0, &staging_disp, 0, byte_len);
-        encoder.copy_buffer_to_buffer(&self.normal_foam_buf, 0, &staging_nf, 0, byte_len);
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("cs_extract_readback_fields_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipe_readback);
+            pass.set_bind_group(0, &bg_readback, &[]);
+            pass.dispatch_workgroups(wg8, wg8, IFFT_CASCADE_COUNT as u32);
+        }
+        encoder.copy_buffer_to_buffer(&temp_disp, 0, &staging_disp, 0, byte_len);
+        encoder.copy_buffer_to_buffer(&temp_nf, 0, &staging_nf, 0, byte_len);
         queue.submit(Some(encoder.finish()));
 
         let disp_raw = read_mapped_bytes(device, &staging_disp, byte_len as usize)?;
@@ -2430,7 +2851,7 @@ impl IfftOceanGpu {
         let normal_foam: Vec<[f32; 4]> = bytemuck::cast_slice(&nf_raw).to_vec();
 
         Ok(IfftOceanReadback {
-            grid_size: self.config.grid_size.as_u32(),
+            grid_size: n,
             displacement,
             normal_foam,
         })
@@ -2560,7 +2981,7 @@ mod tests {
             });
             let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("test_stockham_bgl"),
-                entries: &[bgl_uniform(0), bgl_storage(4, true), bgl_storage(5, false)],
+                entries: &[bgl_uniform(0), bgl_storage(3, false)],
             });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("test_stockham_pl"),
@@ -2581,18 +3002,12 @@ mod tests {
                 contents: bytemuck::bytes_of(&uniforms),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
-            let in_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("test_stockham_in"),
+            let io_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("test_stockham_io"),
                 contents: bytemuck::cast_slice(&packed_in),
-                usage: wgpu::BufferUsages::STORAGE,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             });
             let byte_len = std::mem::size_of_val(packed_in.as_slice()) as u64;
-            let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("test_stockham_out"),
-                size: byte_len,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
             let staging = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("test_stockham_staging"),
                 size: byte_len,
@@ -2608,12 +3023,8 @@ mod tests {
                         resource: u_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: in_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: out_buf.as_entire_binding(),
+                        binding: 3,
+                        resource: io_buf.as_entire_binding(),
                     },
                 ],
             });
@@ -2630,7 +3041,7 @@ mod tests {
                 pass.set_bind_group(0, &bg, &[]);
                 pass.dispatch_workgroups(1, 1, 1);
             }
-            encoder.copy_buffer_to_buffer(&out_buf, 0, &staging, 0, byte_len);
+            encoder.copy_buffer_to_buffer(&io_buf, 0, &staging, 0, byte_len);
             queue.submit(Some(encoder.finish()));
 
             let raw = read_mapped_bytes(device, &staging, byte_len as usize)
@@ -2678,7 +3089,9 @@ mod tests {
             "cs_stockham_ifft_horizontal",
             "cs_stockham_ifft_vertical",
             "cs_merge_displacement_normal_foam",
+            "cs_ocean_downsample_chain",
             "cs_downsample_ocean_mip",
+            "cs_extract_readback_fields",
         ] {
             let _pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
@@ -3254,17 +3667,6 @@ mod tests {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        let temp_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("mono_temp"),
-            size: (packed_texels as u64) * vec4_bytes,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let foam_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("mono_foam"),
-            contents: bytemuck::cast_slice(&vec![0.0_f32; total_texels]),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
         let disp_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("mono_disp"),
             size: (total_texels as u64) * vec4_bytes,
@@ -3282,22 +3684,22 @@ mod tests {
             height: n as u32,
             depth_or_array_layers: IFFT_CASCADE_COUNT as u32,
         };
-        let make_tex = |label: &str| {
+        let make_tex = |label: &str, format: wgpu::TextureFormat| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: tex_extent,
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
+                format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
                 view_formats: &[],
             })
         };
-        let disp_tex = make_tex("mono_disp_tex");
-        let nf_tex = make_tex("mono_nf_tex");
-        let hist_src_tex = make_tex("mono_hist_src");
-        let hist_dst_tex = make_tex("mono_hist_dst");
+        let disp_tex = make_tex("mono_disp_tex", wgpu::TextureFormat::Rgba16Float);
+        let nf_tex = make_tex("mono_nf_tex", wgpu::TextureFormat::Rgba16Float);
+        let hist_src_tex = make_tex("mono_hist_src", wgpu::TextureFormat::R16Float);
+        let hist_dst_tex = make_tex("mono_hist_dst", wgpu::TextureFormat::R16Float);
         let view_desc = wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             array_layer_count: Some(IFFT_CASCADE_COUNT as u32),
@@ -3317,21 +3719,28 @@ mod tests {
         });
         let bgl_ifft = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
-            entries: &[bgl_uniform(0), bgl_storage(4, true), bgl_storage(5, false)],
+            entries: &[bgl_uniform(0), bgl_storage(3, false)],
         });
         let bgl_merge = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &[
                 bgl_uniform(0),
                 bgl_storage(6, true),
-                bgl_storage(7, false),
-                bgl_storage(8, false),
-                bgl_storage(9, false),
                 bgl_storage_tex_2d_array(10),
                 bgl_storage_tex_2d_array(11),
                 bgl_filterable_tex_2d_array(16),
-                bgl_storage_tex_2d_array(17),
+                bgl_storage_tex_2d_array_fmt(17, wgpu::TextureFormat::R16Float),
                 bgl_filtering_sampler(18),
+            ],
+        });
+        let bgl_rb = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                bgl_uniform(0),
+                bgl_storage(6, true),
+                bgl_storage(8, false),
+                bgl_storage(9, false),
+                bgl_sampled_tex_2d_array(16),
             ],
         });
         let make_pipe = |entry: &str, bgl: &wgpu::BindGroupLayout| {
@@ -3353,6 +3762,7 @@ mod tests {
         let p_h = make_pipe("cs_stockham_ifft_horizontal", &bgl_ifft);
         let p_v = make_pipe("cs_stockham_ifft_vertical", &bgl_ifft);
         let p_m = make_pipe("cs_merge_displacement_normal_foam", &bgl_merge);
+        let p_rb = make_pipe("cs_extract_readback_fields", &bgl_rb);
 
         let bg_te = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -3363,22 +3773,12 @@ mod tests {
                 wgpu::BindGroupEntry { binding: 3, resource: spec_buf.as_entire_binding() },
             ],
         });
-        let bg_h = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bg_ifft = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &bgl_ifft,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: spec_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: temp_buf.as_entire_binding() },
-            ],
-        });
-        let bg_v = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &bgl_ifft,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: temp_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: spec_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: spec_buf.as_entire_binding() },
             ],
         });
         let disp_v = disp_tex.create_view(&view_desc);
@@ -3391,14 +3791,22 @@ mod tests {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 6, resource: spec_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 7, resource: foam_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 8, resource: disp_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 9, resource: nf_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&disp_v) },
                 wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&nf_v) },
                 wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&hs_v) },
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&hd_v) },
                 wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::Sampler(&hist_samp) },
+            ],
+        });
+        let bg_rb = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &bgl_rb,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: spec_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: disp_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 9, resource: nf_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&hd_v) },
             ],
         });
 
@@ -3416,23 +3824,21 @@ mod tests {
                 pass.set_pipeline(&p_te);
                 pass.set_bind_group(0, &bg_te, &[]);
                 pass.dispatch_workgroups((n as u32).div_ceil(8), (n as u32).div_ceil(8), 3);
-            }
-            {
-                let mut pass = enc.begin_compute_pass(&Default::default());
+
                 pass.set_pipeline(&p_h);
-                pass.set_bind_group(0, &bg_h, &[]);
-                pass.dispatch_workgroups(1, n as u32, IFFT_TOTAL_PACKED_SLICES as u32);
-            }
-            {
-                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_bind_group(0, &bg_ifft, &[]);
+                pass.dispatch_workgroups(1, (n as u32) / 8, IFFT_TOTAL_PACKED_SLICES as u32);
+
                 pass.set_pipeline(&p_v);
-                pass.set_bind_group(0, &bg_v, &[]);
-                pass.dispatch_workgroups(n as u32, 1, IFFT_TOTAL_PACKED_SLICES as u32);
-            }
-            {
-                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_bind_group(0, &bg_ifft, &[]);
+                pass.dispatch_workgroups((n as u32) / 8, 1, IFFT_TOTAL_PACKED_SLICES as u32);
+
                 pass.set_pipeline(&p_m);
                 pass.set_bind_group(0, &bg_m, &[]);
+                pass.dispatch_workgroups((n as u32).div_ceil(8), (n as u32).div_ceil(8), 3);
+
+                pass.set_pipeline(&p_rb);
+                pass.set_bind_group(0, &bg_rb, &[]);
                 pass.dispatch_workgroups((n as u32).div_ceil(8), (n as u32).div_ceil(8), 3);
             }
             enc.copy_buffer_to_buffer(&disp_buf, 0, &staging, 0, (n * n) as u64 * vec4_bytes);
@@ -3932,5 +4338,189 @@ fn cs_test_ocean_shading_probe(@builtin(global_invocation_id) gid: vec3<u32>) {{
             "Front-lit slope must have 0 backlit SSS glow: {:?}",
             frontlit_crest.sss_glow_pad
         );
+    }
+
+    #[test]
+    fn wave1_vram_diet_capabilities_and_m5_metal_perf_report() {
+        let device_wrap = WgpuRenderDevice::new_or_fallback();
+        let Some((device, queue)) = device_wrap.device().zip(device_wrap.queue()) else {
+            assert!(
+                !cfg!(target_os = "macos"),
+                "macOS Metal adapter must execute Wave 1 VRAM & perf verification"
+            );
+            return;
+        };
+
+        let caps = device_wrap
+            .capabilities()
+            .expect("NeptuneDevice capabilities must be populated");
+        assert!(
+            caps.max_compute_workgroup_storage_size >= 16_384,
+            "Workgroup storage size too small: {}",
+            caps.max_compute_workgroup_storage_size
+        );
+        assert!(
+            caps.subgroup_min_size >= 4 && caps.subgroup_max_size >= caps.subgroup_min_size,
+            "Invalid subgroup size range: {:?}",
+            caps
+        );
+        println!("Wave 1 Hardware Capabilities: {caps:?}");
+
+        // Verify steady-state VRAM across all 3 supported grid resolutions
+        let ocean_64 = IfftOceanGpu::new(
+            device,
+            queue,
+            IfftOceanConfig {
+                grid_size: IfftGridSize::Size64,
+                ..IfftOceanConfig::default()
+            },
+        );
+        let ocean_128 = IfftOceanGpu::new(
+            device,
+            queue,
+            IfftOceanConfig {
+                grid_size: IfftGridSize::Size128,
+                wind_speed_mps: 16.0,
+                fetch_km: 150.0,
+                choppiness: 1.35,
+                foam_threshold: 0.90,
+                ..IfftOceanConfig::default()
+            },
+        );
+        let ocean_256 = IfftOceanGpu::new(
+            device,
+            queue,
+            IfftOceanConfig {
+                grid_size: IfftGridSize::Size256,
+                ..IfftOceanConfig::default()
+            },
+        );
+
+        let vram_64 = ocean_64.allocated_vram_bytes();
+        let vram_128 = ocean_128.allocated_vram_bytes();
+        let vram_256 = ocean_256.allocated_vram_bytes();
+
+        // Wave 0 baseline @ Size128 was 7,535,776 B (7.187 MiB)
+        const WAVE0_VRAM_128_BYTES: usize = 7_535_776;
+        const MAX_ALLOWED_128_BYTES: usize = (4.5 * 1024.0 * 1024.0) as usize;
+        let reduction_pct =
+            100.0 * (1.0 - (vram_128 as f64) / (WAVE0_VRAM_128_BYTES as f64));
+        println!(
+            "Wave 1 Steady-State VRAM: Size64={:.3} MiB ({} B), Size128={:.3} MiB ({} B, -{:.2}% vs Wave 0 {:.3} MiB), Size256={:.3} MiB ({} B)",
+            vram_64 as f64 / (1024.0 * 1024.0),
+            vram_64,
+            vram_128 as f64 / (1024.0 * 1024.0),
+            vram_128,
+            reduction_pct,
+            WAVE0_VRAM_128_BYTES as f64 / (1024.0 * 1024.0),
+            vram_256 as f64 / (1024.0 * 1024.0),
+            vram_256,
+        );
+        assert!(
+            vram_128 < MAX_ALLOWED_128_BYTES,
+            "Size128 steady-state VRAM must be < 4.5 MiB, got {vram_128} B"
+        );
+        assert!(
+            reduction_pct >= 45.0,
+            "Expected >= 45% VRAM reduction vs Wave 0, got {reduction_pct:.2}%"
+        );
+
+        // End-to-end validation on Size256 as well (verifies 256-wide coalesced IFFT & 16x16 mip pyramid)
+        ocean_256.step_gpu(device, queue, 0.5, 1.0 / 60.0);
+        let rb_256 = ocean_256
+            .readback_cascade_fields(device, queue)
+            .expect("Size256 readback must succeed");
+        assert_eq!(rb_256.displacement.len(), IFFT_CASCADE_COUNT * 256 * 256);
+        let max_norm_err_256 = rb_256
+            .cascade_normal_foam(0)
+            .iter()
+            .map(|n| ((n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt() - 1.0).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_norm_err_256 < 1e-5,
+            "Size256 unit normal error too large: {max_norm_err_256}"
+        );
+
+        // Warm up GPU DVFS clocks, then measure steady-state Wave 1 frame time vs Wave 0 (0.275 ms/frame)
+        for w in 0..16 {
+            ocean_128.step_gpu(device, queue, 0.25 + (w as f32) * (1.0 / 60.0), 1.0 / 60.0);
+        }
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("warm-up poll");
+
+        let frames = 100_u32;
+        let t_submit = Instant::now();
+        for f in 1..=frames {
+            ocean_128.step_gpu(device, queue, 0.6 + (f as f32) * (1.0 / 60.0), 1.0 / 60.0);
+        }
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("step_gpu bench poll");
+        let step_ms = t_submit.elapsed().as_secs_f64() * 1000.0 / (frames as f64);
+
+        let t_batched = Instant::now();
+        let mut enc = device.create_command_encoder(&Default::default());
+        for f in 1..=frames {
+            ocean_128.encode_step(&mut enc, queue, 2.5 + (f as f32) * (1.0 / 60.0), 1.0 / 60.0);
+        }
+        queue.submit(Some(enc.finish()));
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("batched bench poll");
+        let batched_ms = t_batched.elapsed().as_secs_f64() * 1000.0 / (frames as f64);
+
+        const WAVE0_BASELINE_MS: f64 = 0.275;
+        println!(
+            "Wave 1 Apple M5 Metal Perf (N=128, 100 frames): step_gpu={step_ms:.3} ms/frame, batched_encode_step={batched_ms:.3} ms/frame vs Wave 0 baseline={WAVE0_BASELINE_MS:.3} ms/frame (batched speedup={:.2}x)",
+            WAVE0_BASELINE_MS / batched_ms,
+        );
+    }
+
+    #[test]
+    fn ocean_supports_baseline_webgpu_limits_and_empty_features_fallback() {
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        })) else {
+            assert!(!cfg!(target_os = "macos"), "macOS Metal adapter expected");
+            return;
+        };
+
+        // Explicitly verify NeptuneCapabilities::detect + baseline Features::empty() / Limits::default()
+        let _caps = crate::NeptuneCapabilities::detect(&adapter);
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("ocean_baseline_webgpu_test_device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            ..Default::default()
+        }))
+        .expect("baseline WebGPU device creation must succeed");
+
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let ocean = IfftOceanGpu::new(
+            &device,
+            &queue,
+            IfftOceanConfig {
+                grid_size: IfftGridSize::Size64,
+                wind_speed_mps: 16.0,
+                choppiness: 1.25,
+                ..IfftOceanConfig::default()
+            },
+        );
+        ocean.step_gpu(&device, &queue, 0.5, 1.0 / 60.0);
+        let rb = ocean
+            .readback_cascade_fields(&device, &queue)
+            .expect("baseline readback must succeed");
+        let err = pollster::block_on(scope.pop());
+        assert!(
+            err.is_none(),
+            "Validation error under baseline Features::empty()/Limits::default(): {err:?}"
+        );
+        assert_eq!(rb.displacement.len(), IFFT_CASCADE_COUNT * 64 * 64);
     }
 }

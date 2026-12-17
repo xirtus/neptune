@@ -1459,6 +1459,9 @@ const AIR_FIELD_UNIFORM_BYTES: u64 =
     (2 + (AIR_FIELD_GRID_DIM as u64) * (AIR_FIELD_GRID_DIM as u64)) * 16;
 const AIR_STORAGE_VEC4_LEN: usize =
     2 + (AIR_FIELD_GRID_DIM as usize) * (AIR_FIELD_GRID_DIM as usize) + 128;
+const SWE_SPAWN_TABLE_CAP: usize = 256;
+// 16-byte atomic header + 256 steep candidates (32 B each) + 256 rapids candidates (32 B each) = 16,400 B.
+const SWE_SPAWN_TABLE_BYTES: u64 = 16 + 2 * (SWE_SPAWN_TABLE_CAP as u64) * 32;
 
 /// Standalone Metal-safe WGSL compute shader populating the `32×32` 2D entrained-air downdraft
 /// and plunge-pool radial flare field (`cs_prepare_air_field` + `cs_update_air_field`).
@@ -1520,83 +1523,148 @@ fn active_lip_count_air() -> u32 {
     return min(gpu_cnt, min(lip_air_u.dims.y, buf_cap));
 }
 
-@compute @workgroup_size(1, 1, 1)
-fn cs_prepare_air_field() {
+var<workgroup> wg_em_valid: array<u32, 64>;
+var<workgroup> wg_em_prefix: array<u32, 64>;
+var<workgroup> wg_pair_scan: array<u32, 32>;
+var<workgroup> wg_min_x: array<f32, 32>;
+var<workgroup> wg_min_z: array<f32, 32>;
+var<workgroup> wg_max_x: array<f32, 32>;
+var<workgroup> wg_max_z: array<f32, 32>;
+var<workgroup> wg_max_q: array<f32, 32>;
+var<workgroup> wg_total_valid_em: u32;
+
+@compute @workgroup_size(32, 1, 1)
+fn cs_prepare_air_field(@builtin(local_invocation_index) tid: u32) {
     if (arrayLength(&air_rw) < 1122u) {
         return;
     }
     let water_y = u.sim_params.w;
     let g = max(abs(u.sim_params.z), 0.1);
     let n_lips = active_lip_count_air();
+    let lip_sample_n = min(n_lips, 32u);
 
-    var min_xz = vec2<f32>(1e9, 1e9);
-    var max_xz = vec2<f32>(-1e9, -1e9);
-    var src_count = 0u;
-    var max_q = 0.0;
+    var local_min = vec2<f32>(1e9, 1e9);
+    var local_max = vec2<f32>(-1e9, -1e9);
+    var local_max_q = 0.0;
 
-    if (n_lips > 0u) {
-        let sample_n = min(n_lips, 32u);
-        for (var i = 0u; i < sample_n; i = i + 1u) {
-            let si = (i * n_lips) / sample_n;
-            let seg = lip_segments[si];
-            let lip_xz = seg.pos_q.xz;
-            let tau = clamp(seg.vel_tau.w, 0.15, 4.0);
-            let imp_xz = lip_xz + seg.vel_tau.xz * tau;
-            let out_xz = safe_normalize_2d_air(seg.outward_meta.xy, vec2<f32>(1.0, 0.0));
-            let q = max(seg.pos_q.w, 0.01);
-            max_q = max(max_q, q);
-            min_xz = min(min_xz, min(lip_xz, imp_xz));
-            max_xz = max(max_xz, max(lip_xz, imp_xz));
-            if (src_count < 48u) {
-                air_rw[1026u + src_count * 2u] = vec4<f32>(lip_xz.x, lip_xz.y, imp_xz.x, imp_xz.y);
-                air_rw[1027u + src_count * 2u] = vec4<f32>(out_xz.x, out_xz.y, q, max(seg.outward_meta.z, 1.0));
-                src_count = src_count + 1u;
-            }
-        }
+    if (tid < lip_sample_n) {
+        let si = (tid * n_lips) / lip_sample_n;
+        let seg = lip_segments[si];
+        let lip_xz = seg.pos_q.xz;
+        let tau = clamp(seg.vel_tau.w, 0.15, 4.0);
+        let imp_xz = lip_xz + seg.vel_tau.xz * tau;
+        let out_xz = safe_normalize_2d_air(seg.outward_meta.xy, vec2<f32>(1.0, 0.0));
+        let q = max(seg.pos_q.w, 0.01);
+        local_max_q = max(local_max_q, q);
+        local_min = min(local_min, min(lip_xz, imp_xz));
+        local_max = max(local_max, max(lip_xz, imp_xz));
+        air_rw[1026u + tid * 2u] = vec4<f32>(lip_xz.x, lip_xz.y, imp_xz.x, imp_xz.y);
+        air_rw[1027u + tid * 2u] = vec4<f32>(out_xz.x, out_xz.y, q, max(seg.outward_meta.z, 1.0));
     }
 
     let e_count = min(u.counts.y, 64u);
-    for (var ei = 0u; ei < e_count; ei = ei + 1u) {
-        let em = emitters[ei];
-        if (em.flags.w == 0u) {
-            continue;
+    let ei0 = tid * 2u;
+    let ei1 = ei0 + 1u;
+    var v0 = 0u;
+    if (ei0 < e_count) {
+        let em0 = emitters[ei0];
+        let ek0 = em0.flags.x;
+        if (em0.flags.w != 0u && (ek0 == EMIT_WATERFALL_CREST || ek0 == EMIT_WATERFALL_SHEET_STREAM)) {
+            v0 = 1u;
         }
-        let ek = em.flags.x;
-        if (ek != EMIT_WATERFALL_CREST && ek != EMIT_WATERFALL_SHEET_STREAM) {
-            continue;
+    }
+    var v1 = 0u;
+    if (ei1 < e_count) {
+        let em1 = emitters[ei1];
+        let ek1 = em1.flags.x;
+        if (em1.flags.w != 0u && (ek1 == EMIT_WATERFALL_CREST || ek1 == EMIT_WATERFALL_SHEET_STREAM)) {
+            v1 = 1u;
         }
-        let drop_h = max(em.origin_radius.y - water_y, 0.5);
-        let spd = max(em.dir_speed.w, 1.0);
-        let v_down0 = max(-em.dir_speed.y * spd, 0.0);
-        let tau = (-v_down0 + sqrt(v_down0 * v_down0 + 2.0 * g * drop_h)) / g;
-        let out_xz = safe_normalize_2d_air(em.dir_speed.xz, vec2<f32>(1.0, 0.0));
-        let q_est = clamp(spd * 0.14, 0.25, 2.2);
-        max_q = max(max_q, q_est);
+    }
+    wg_em_valid[ei0] = v0;
+    wg_em_valid[ei1] = v1;
+    wg_pair_scan[tid] = v0 + v1;
+    workgroupBarrier();
 
-        for (var k = 0u; k < 5u; k = k + 1u) {
-            if (src_count >= 48u) {
-                break;
+    for (var offset = 1u; offset < 32u; offset = offset * 2u) {
+        var add_val = 0u;
+        if (tid >= offset) {
+            add_val = wg_pair_scan[tid - offset];
+        }
+        workgroupBarrier();
+        wg_pair_scan[tid] = wg_pair_scan[tid] + add_val;
+        workgroupBarrier();
+    }
+
+    let base_pair = select(0u, wg_pair_scan[tid - 1u], tid > 0u);
+    wg_em_prefix[ei0] = base_pair;
+    wg_em_prefix[ei1] = base_pair + v0;
+    if (tid == 31u) {
+        wg_total_valid_em = wg_pair_scan[31u];
+    }
+    workgroupBarrier();
+
+    for (var pass_i = 0u; pass_i < 2u; pass_i = pass_i + 1u) {
+        let ei = ei0 + pass_i;
+        if (ei < e_count && wg_em_valid[ei] != 0u) {
+            let slot_base = lip_sample_n + wg_em_prefix[ei] * 5u;
+            if (slot_base < 48u) {
+                let em = emitters[ei];
+                let drop_h = max(em.origin_radius.y - water_y, 0.5);
+                let spd = max(em.dir_speed.w, 1.0);
+                let v_down0 = max(-em.dir_speed.y * spd, 0.0);
+                let tau = (-v_down0 + sqrt(v_down0 * v_down0 + 2.0 * g * drop_h)) / g;
+                let out_xz = safe_normalize_2d_air(em.dir_speed.xz, vec2<f32>(1.0, 0.0));
+                let q_est = clamp(spd * 0.14, 0.25, 2.2);
+                let max_k = min(5u, 48u - slot_base);
+                local_max_q = max(local_max_q, q_est);
+                for (var k = 0u; k < max_k; k = k + 1u) {
+                    let lt = f32(k) * 0.5 - 1.0;
+                    let lip_xz = em.origin_radius.xz + em.extent_spread.xz * lt;
+                    let imp_xz = lip_xz + em.dir_speed.xz * spd * tau;
+                    local_min = min(local_min, min(lip_xz, imp_xz));
+                    local_max = max(local_max, max(lip_xz, imp_xz));
+                    let s_idx = slot_base + k;
+                    air_rw[1026u + s_idx * 2u] = vec4<f32>(lip_xz.x, lip_xz.y, imp_xz.x, imp_xz.y);
+                    air_rw[1027u + s_idx * 2u] = vec4<f32>(out_xz.x, out_xz.y, q_est, 1.8);
+                }
             }
-            let lt = f32(k) * 0.5 - 1.0;
-            let lip_xz = em.origin_radius.xz + em.extent_spread.xz * lt;
-            let imp_xz = lip_xz + em.dir_speed.xz * spd * tau;
-            min_xz = min(min_xz, min(lip_xz, imp_xz));
-            max_xz = max(max_xz, max(lip_xz, imp_xz));
-            air_rw[1026u + src_count * 2u] = vec4<f32>(lip_xz.x, lip_xz.y, imp_xz.x, imp_xz.y);
-            air_rw[1027u + src_count * 2u] = vec4<f32>(out_xz.x, out_xz.y, q_est, 1.8);
-            src_count = src_count + 1u;
         }
     }
 
-    if (src_count == 0u) {
-        air_rw[0u] = vec4<f32>(-16.0, -16.0, 32.0, 32.0);
-        air_rw[1u] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    } else {
-        let center = 0.5 * (min_xz + max_xz);
-        let span = max((max_xz - min_xz) + vec2<f32>(26.0, 26.0), vec2<f32>(32.0, 32.0));
-        let origin = center - 0.5 * span;
-        air_rw[0u] = vec4<f32>(origin.x, origin.y, span.x, span.y);
-        air_rw[1u] = vec4<f32>(1.0, f32(src_count), max(max_q, 0.25), 0.0);
+    wg_min_x[tid] = local_min.x;
+    wg_min_z[tid] = local_min.y;
+    wg_max_x[tid] = local_max.x;
+    wg_max_z[tid] = local_max.y;
+    wg_max_q[tid] = local_max_q;
+    workgroupBarrier();
+
+    for (var stride = 16u; stride >= 1u; stride = stride >> 1u) {
+        if (tid < stride) {
+            let other = tid + stride;
+            wg_min_x[tid] = min(wg_min_x[tid], wg_min_x[other]);
+            wg_min_z[tid] = min(wg_min_z[tid], wg_min_z[other]);
+            wg_max_x[tid] = max(wg_max_x[tid], wg_max_x[other]);
+            wg_max_z[tid] = max(wg_max_z[tid], wg_max_z[other]);
+            wg_max_q[tid] = max(wg_max_q[tid], wg_max_q[other]);
+        }
+        workgroupBarrier();
+    }
+
+    if (tid == 0u) {
+        let src_count = min(lip_sample_n + wg_total_valid_em * 5u, 48u);
+        if (src_count == 0u) {
+            air_rw[0u] = vec4<f32>(-16.0, -16.0, 32.0, 32.0);
+            air_rw[1u] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        } else {
+            let min_xz = vec2<f32>(wg_min_x[0u], wg_min_z[0u]);
+            let max_xz = vec2<f32>(wg_max_x[0u], wg_max_z[0u]);
+            let center = 0.5 * (min_xz + max_xz);
+            let span = max((max_xz - min_xz) + vec2<f32>(26.0, 26.0), vec2<f32>(32.0, 32.0));
+            let origin = center - 0.5 * span;
+            air_rw[0u] = vec4<f32>(origin.x, origin.y, span.x, span.y);
+            air_rw[1u] = vec4<f32>(1.0, f32(src_count), max(wg_max_q[0u], 0.25), 0.0);
+        }
     }
 }
 
@@ -1658,6 +1726,148 @@ fn cs_update_air_field(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// Standalone Metal-safe WGSL compute shader populating a compact 256-entry SWE spawn candidate
+/// table over a `64×16` stratified importance grid (`cs_build_swe_spawn_table`) so dead particles
+/// respawn in O(1) without scanning `128` strata per particle.
+pub const FLUID_SWE_SPAWN_TABLE_WGSL: &str = r#"
+struct SweSplashUniforms {
+    dims_flags: vec4<u32>,  // [width, height, swe_enabled, u_along_neg_z]
+    origin_size: vec4<f32>, // [origin_x, origin_z, size_x, size_z]
+    params: vec4<f32>,      // [top_y_m, slope_threshold, speed_threshold, 0.0]
+};
+
+struct FluidParticlesUniforms {
+    counts: vec4<u32>,
+    sim_params: vec4<f32>,
+    wind_curl: vec4<f32>,
+    physics_params: vec4<f32>,
+    mist_params: vec4<f32>,
+    ledge_centers_radius: array<vec4<f32>, 3>,
+    ledge_normals_half_w: array<vec4<f32>, 3>,
+};
+
+struct SweSpawnCandidate {
+    coords_flags: vec4<u32>, // [ix, iy, ic, is_steep_chute]
+    grad_slope: vec4<f32>,   // [grad_u, grad_v, slope, jump_mag]
+};
+
+struct SweSpawnTableRw {
+    steep_count: atomic<u32>,
+    rapids_count: atomic<u32>,
+    pad0: u32,
+    pad1: u32,
+    steep: array<SweSpawnCandidate, 256>,
+    rapids: array<SweSpawnCandidate, 256>,
+};
+
+@group(0) @binding(0) var<uniform> swe_u: SweSplashUniforms;
+@group(0) @binding(1) var<storage, read> swe_vel_state: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> swe_ground_cm: array<f32>;
+@group(0) @binding(3) var<storage, read_write> swe_spawn_table: SweSpawnTableRw;
+@group(0) @binding(4) var<uniform> u: FluidParticlesUniforms;
+
+fn wang_hash_tbl(seed_in: u32) -> u32 {
+    var s = (seed_in ^ 61u) ^ (seed_in >> 16u);
+    s = s * 9u;
+    s = s ^ (s >> 4u);
+    s = s * 668265261u;
+    s = s ^ (s >> 15u);
+    return s;
+}
+
+fn swe_cell_idx_tbl(ix: i32, iy: i32, w: u32, h: u32) -> u32 {
+    let cx = u32(clamp(ix, 0, i32(w) - 1));
+    let cy = u32(clamp(iy, 0, i32(h) - 1));
+    let safe_max = max(min(arrayLength(&swe_vel_state), arrayLength(&swe_ground_cm)), 1u) - 1u;
+    return min(cy * w + cx, safe_max);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_build_swe_spawn_table(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let tid = gid.y * 64u + gid.x;
+    if (tid >= 1024u || swe_u.dims_flags.z == 0u || swe_u.dims_flags.x == 0u || swe_u.dims_flags.y == 0u) {
+        return;
+    }
+
+    let swe_w = max(swe_u.dims_flags.x, 1u);
+    let swe_h = max(swe_u.dims_flags.y, 1u);
+    let u_along_neg_z = swe_u.dims_flags.w != 0u;
+    let size_x = max(swe_u.origin_size.z, 0.01);
+    let size_z = max(swe_u.origin_size.w, 0.01);
+    let slope_thresh = swe_u.params.y;
+    let speed_thresh = swe_u.params.z;
+    let chute_slope_min = min(slope_thresh, 0.25);
+    let chute_speed_min = min(speed_thresh, 1.8);
+
+    let du_m = select(size_x / f32(swe_w), size_z / f32(swe_w), u_along_neg_z);
+    let dv_m = select(size_z / f32(swe_h), size_x / f32(swe_h), u_along_neg_z);
+    let inv_2du = 0.01 / max(2.0 * du_m, 1e-4);
+    let inv_2dv = 0.01 / max(2.0 * dv_m, 1e-4);
+
+    // Bijective coprime permutation (gcd(397, 1024) == 1) over the 64x16 importance grid
+    // ensures spatially uniform coverage even when >256 strata match.
+    let stratum = (tid * 397u + u.counts.z * 73u) & 1023u;
+    let sx = stratum & 63u;
+    let sy = stratum >> 6u;
+    let h = wang_hash_tbl(stratum ^ (u.counts.z * 2654435761u + 374761393u));
+    let u_r = f32(h & 4095u) * (1.0 / 4096.0);
+    let v_r = f32((h >> 12u) & 4095u) * (1.0 / 4096.0);
+
+    let ix = i32(min(u32((f32(sx) + u_r) * (f32(swe_w) * (1.0 / 64.0))), swe_w - 1u));
+    let iy = i32(min(u32((f32(sy) + v_r) * (f32(swe_h) * (1.0 / 16.0))), swe_h - 1u));
+    let ic = swe_cell_idx_tbl(ix, iy, swe_w, swe_h);
+    let st = swe_vel_state[ic];
+    if (st.z <= 0.8) {
+        return;
+    }
+
+    let g_c = swe_ground_cm[ic];
+    let il = swe_cell_idx_tbl(ix - 1, iy, swe_w, swe_h);
+    let ir = swe_cell_idx_tbl(ix + 1, iy, swe_w, swe_h);
+    let it = swe_cell_idx_tbl(ix, iy - 1, swe_w, swe_h);
+    let ib = swe_cell_idx_tbl(ix, iy + 1, swe_w, swe_h);
+    let hl = swe_vel_state[il].z;
+    let hr = swe_vel_state[ir].z;
+    let ht = swe_vel_state[it].z;
+    let hb = swe_vel_state[ib].z;
+    let s_c = st.z - g_c;
+    let s_l = select(s_c, hl - swe_ground_cm[il], hl > 0.8);
+    let s_r = select(s_c, hr - swe_ground_cm[ir], hr > 0.8);
+    let s_t = select(s_c, ht - swe_ground_cm[it], ht > 0.8);
+    let s_b = select(s_c, hb - swe_ground_cm[ib], hb > 0.8);
+    let grad_u = (s_l - s_r) * inv_2du;
+    let grad_v = (s_t - s_b) * inv_2dv;
+    let slope = length(vec2<f32>(grad_u, grad_v));
+    let jump_mag = length(vec2<f32>((hl - hr) * inv_2du, (ht - hb) * inv_2dv));
+    let speed = length(st.xy);
+
+    let is_steep_chute = (slope > chute_slope_min && speed > chute_speed_min) || (slope > slope_thresh);
+    let is_hydraulic_jump = (speed > speed_thresh) && (st.w > 0.55) && (jump_mag > 0.18);
+    if (is_steep_chute || is_hydraulic_jump) {
+        let slot = atomicAdd(&swe_spawn_table.steep_count, 1u);
+        if (slot < 256u) {
+            swe_spawn_table.steep[slot] = SweSpawnCandidate(
+                vec4<u32>(u32(ix), u32(iy), ic, 1u),
+                vec4<f32>(grad_u, grad_v, slope, jump_mag),
+            );
+        }
+        return;
+    }
+
+    let is_fast_rapids = (speed > speed_thresh)
+        || (speed > min(speed_thresh, 2.2) && slope > 0.08 && st.w > 0.22);
+    if (is_fast_rapids) {
+        let slot = atomicAdd(&swe_spawn_table.rapids_count, 1u);
+        if (slot < 256u) {
+            swe_spawn_table.rapids[slot] = SweSpawnCandidate(
+                vec4<u32>(u32(ix), u32(iy), ic, 0u),
+                vec4<f32>(grad_u, grad_v, slope, jump_mag),
+            );
+        }
+    }
+}
+"#;
+
 /// Complete Metal-safe WGSL compute shader for [`FluidParticlesGpu`].
 ///
 /// Entry points: `cs_step_fluid_particles` (`@workgroup_size(64, 1, 1)`) and
@@ -1701,6 +1911,20 @@ struct SweSplashUniforms {
     params: vec4<f32>,      // [top_y_m, slope_threshold, speed_threshold, 0.0]
 };
 
+struct SweSpawnCandidate {
+    coords_flags: vec4<u32>, // [ix, iy, ic, is_steep_chute]
+    grad_slope: vec4<f32>,   // [grad_u, grad_v, slope, jump_mag]
+};
+
+struct SweSpawnTable {
+    steep_count: u32,
+    rapids_count: u32,
+    pad0: u32,
+    pad1: u32,
+    steep: array<SweSpawnCandidate, 256>,
+    rapids: array<SweSpawnCandidate, 256>,
+};
+
 struct GpuLipSegment {
     pos_q: vec4<f32>,
     vel_tau: vec4<f32>,
@@ -1727,6 +1951,7 @@ struct AirFieldUniforms {
 @group(1) @binding(0) var<uniform> swe_u: SweSplashUniforms;
 @group(1) @binding(1) var<storage, read> swe_vel_state: array<vec4<f32>>;
 @group(1) @binding(2) var<storage, read> swe_ground_cm: array<f32>;
+@group(1) @binding(3) var<storage, read> swe_spawn_table: SweSpawnTable;
 @group(2) @binding(0) var<uniform> lip_air_u: LipAirUniforms;
 @group(2) @binding(1) var<storage, read> lip_segments: array<GpuLipSegment>;
 @group(2) @binding(2) var<storage, read> lip_count_buf: array<u32>;
@@ -2182,146 +2407,39 @@ fn spawn_swe_cell_particle(
     );
 }
 
-fn eval_swe_cell_grad_jump(
-    ix: i32,
-    iy: i32,
-    ic: u32,
-    h_cm: f32,
-    swe_w: u32,
-    swe_h: u32,
-    inv_2du: f32,
-    inv_2dv: f32,
-) -> vec4<f32> {
-    let g_c = swe_ground_cm[ic];
-    let il = swe_cell_idx(ix - 1, iy, swe_w, swe_h);
-    let ir = swe_cell_idx(ix + 1, iy, swe_w, swe_h);
-    let it = swe_cell_idx(ix, iy - 1, swe_w, swe_h);
-    let ib = swe_cell_idx(ix, iy + 1, swe_w, swe_h);
-    // Compute WATER SURFACE slope (h - g), NOT underwater seabed slope!
-    let hl = swe_vel_state[il].z;
-    let hr = swe_vel_state[ir].z;
-    let ht = swe_vel_state[it].z;
-    let hb = swe_vel_state[ib].z;
-    let s_c = h_cm - g_c;
-    let s_l = select(s_c, hl - swe_ground_cm[il], hl > 0.8);
-    let s_r = select(s_c, hr - swe_ground_cm[ir], hr > 0.8);
-    let s_t = select(s_c, ht - swe_ground_cm[it], ht > 0.8);
-    let s_b = select(s_c, hb - swe_ground_cm[ib], hb > 0.8);
-    let grad_u = (s_l - s_r) * inv_2du;
-    let grad_v = (s_t - s_b) * inv_2dv;
-    let slope = length(vec2<f32>(grad_u, grad_v));
-    let jump_mag = length(vec2<f32>((hl - hr) * inv_2du, (ht - hb) * inv_2dv));
-    return vec4<f32>(grad_u, grad_v, slope, jump_mag);
-}
-
 fn try_respawn_from_swe(idx: u32, old_seed: u32) -> SweRespawnResult {
-    let swe_w = max(swe_u.dims_flags.x, 1u);
-    let swe_h = max(swe_u.dims_flags.y, 1u);
-    let u_along_neg_z = swe_u.dims_flags.w != 0u;
-    let size_x = max(swe_u.origin_size.z, 0.01);
-    let size_z = max(swe_u.origin_size.w, 0.01);
-    let slope_thresh = swe_u.params.y;
-    let speed_thresh = swe_u.params.z;
-    let chute_slope_min = min(slope_thresh, 0.25);
-    let chute_speed_min = min(speed_thresh, 1.8);
-
-    let du_m = select(size_x / f32(swe_w), size_z / f32(swe_w), u_along_neg_z);
-    let dv_m = select(size_z / f32(swe_h), size_x / f32(swe_h), u_along_neg_z);
-    let inv_2du = 0.01 / max(2.0 * du_m, 1e-4);
-    let inv_2dv = 0.01 / max(2.0 * dv_m, 1e-4);
-    let tile_w_f = f32(swe_w) * 0.0625;
-    let tile_h_f = f32(swe_h) * 0.125;
-
-    // 16x8 = 128-stratum active-zone importance probing across the entire SWE domain
-    // using a bijective coprime permutation (gcd(73, 128) == 1) + weighted reservoir sampling.
     var s = wang_hash(old_seed ^ (idx * 1664525u + u.counts.z * 1013904223u));
-    let start_stratum = s & 127u;
-
-    var flags_hits = 0u; // bit 0: has_cand, bit 1: cand_is_steep, bits 8..: steep_hits
-    var best_xy = 0u;    // packed (ix & 0xFFFF) | ((iy & 0xFFFF) << 16)
-    var best_w_sum = 0.0;
-
-    for (var attempt = 0u; attempt < 128u; attempt = attempt + 1u) {
-        s = wang_hash(s ^ (attempt * 2654435761u + 374761393u));
-        let stratum = (start_stratum + attempt * 73u) & 127u;
-        let sx = stratum & 15u;
-        let sy = stratum >> 4u;
-        let u_r = f32(s & 4095u) * (1.0 / 4096.0);
-        let v_r = f32((s >> 12u) & 4095u) * (1.0 / 4096.0);
-
-        let ix = i32(min(u32((f32(sx) + u_r) * tile_w_f), swe_w - 1u));
-        let iy = i32(min(u32((f32(sy) + v_r) * tile_h_f), swe_h - 1u));
-        let ic = swe_cell_idx(ix, iy, swe_w, swe_h);
-        let st = swe_vel_state[ic];
-        if (st.z <= 0.8) {
-            continue;
-        }
-
-        let gj = eval_swe_cell_grad_jump(ix, iy, ic, st.z, swe_w, swe_h, inv_2du, inv_2dv);
-        let slope = gj.z;
-        let jump_mag = gj.w;
-        let speed = length(st.xy);
-
-        let is_steep_chute = (slope > chute_slope_min && speed > chute_speed_min) || (slope > slope_thresh);
-        let is_hydraulic_jump = (speed > speed_thresh) && (st.w > 0.55) && (jump_mag > 0.18);
-        if (is_steep_chute || is_hydraulic_jump) {
-            let cand_w = max(slope * (1.0 + 0.35 * min(speed, 16.0)) + jump_mag * 2.5 + st.w * 2.0, 0.1);
-            s = wang_hash(s ^ 2246822519u);
-            var take = false;
-            if ((flags_hits & 2u) == 0u) {
-                best_w_sum = cand_w;
-                flags_hits = flags_hits | 3u;
-                take = true;
-            } else {
-                best_w_sum = best_w_sum + cand_w;
-                take = rand01(s) * best_w_sum < cand_w;
-            }
-            if (take) {
-                best_xy = u32(ix) | (u32(iy) << 16u);
-            }
-            flags_hits = flags_hits + 256u;
-            if ((flags_hits >> 8u) >= 4u) {
-                break;
-            }
-            continue;
-        }
-
-        let is_fast_rapids = (speed > speed_thresh)
-            || (speed > min(speed_thresh, 2.2) && slope > 0.08 && st.w > 0.22);
-        if (is_fast_rapids && ((flags_hits & 2u) == 0u)) {
-            let fb_w = max(speed + st.w * 3.0 + slope * 4.0, 0.1);
-            best_w_sum = best_w_sum + fb_w;
-            s = wang_hash(s ^ 3266489917u);
-            if (((flags_hits & 1u) == 0u) || (rand01(s) * best_w_sum < fb_w)) {
-                flags_hits = flags_hits | 1u;
-                best_xy = u32(ix) | (u32(iy) << 16u);
-            }
-        }
+    let n_steep = min(swe_spawn_table.steep_count, 256u);
+    if (n_steep > 0u) {
+        let slot = s % n_steep;
+        let cand = swe_spawn_table.steep[slot];
+        let ic = cand.coords_flags.z;
+        return spawn_swe_cell_particle(
+            i32(cand.coords_flags.x),
+            i32(cand.coords_flags.y),
+            ic,
+            wang_hash(s ^ (ic + slot * 2654435761u)),
+            cand.grad_slope.x,
+            cand.grad_slope.y,
+            cand.grad_slope.z,
+            true,
+        );
     }
 
-    if ((flags_hits & 1u) != 0u) {
-        let b_ix = i32(best_xy & 65535u);
-        let b_iy = i32(best_xy >> 16u);
-        let b_ic = swe_cell_idx(b_ix, b_iy, swe_w, swe_h);
-        let b_gj = eval_swe_cell_grad_jump(
-            b_ix,
-            b_iy,
-            b_ic,
-            swe_vel_state[b_ic].z,
-            swe_w,
-            swe_h,
-            inv_2du,
-            inv_2dv,
-        );
+    let n_rapids = min(swe_spawn_table.rapids_count, 256u);
+    if (n_rapids > 0u) {
+        let slot = s % n_rapids;
+        let cand = swe_spawn_table.rapids[slot];
+        let ic = cand.coords_flags.z;
         return spawn_swe_cell_particle(
-            b_ix,
-            b_iy,
-            b_ic,
-            wang_hash(s ^ best_xy),
-            b_gj.x,
-            b_gj.y,
-            b_gj.z,
-            (flags_hits & 2u) != 0u,
+            i32(cand.coords_flags.x),
+            i32(cand.coords_flags.y),
+            ic,
+            wang_hash(s ^ (ic + slot * 2654435761u)),
+            cand.grad_slope.x,
+            cand.grad_slope.y,
+            cand.grad_slope.z,
+            false,
         );
     }
 
@@ -4685,10 +4803,15 @@ pub struct FluidParticlesGpu {
     compute_pipeline_fast: wgpu::ComputePipeline,
     bind_group: wgpu::BindGroup,
     swe_bgl: wgpu::BindGroupLayout,
+    swe_table_bgl: wgpu::BindGroupLayout,
     swe_uniform_buf: wgpu::Buffer,
     dummy_swe_vel_buf: wgpu::Buffer,
     dummy_swe_ground_buf: wgpu::Buffer,
+    swe_spawn_table_buf: wgpu::Buffer,
+    swe_table_clear_buf: wgpu::Buffer,
     swe_bind_group: wgpu::BindGroup,
+    swe_table_bind_group: wgpu::BindGroup,
+    swe_table_pipeline: wgpu::ComputePipeline,
     swe_field_desc: Option<SweSplashFieldDesc>,
     lip_step_bgl: wgpu::BindGroupLayout,
     air_bgl: wgpu::BindGroupLayout,
@@ -4788,6 +4911,10 @@ impl FluidParticlesGpu {
             label: Some("fluid_air_field_wgsl"),
             source: wgpu::ShaderSource::Wgsl(FLUID_AIR_FIELD_WGSL.into()),
         });
+        let swe_table_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fluid_swe_spawn_table_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(FLUID_SWE_SPAWN_TABLE_WGSL.into()),
+        });
 
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("fluid_particles_bgl"),
@@ -4802,7 +4929,23 @@ impl FluidParticlesGpu {
 
         let swe_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("fluid_particles_swe_bgl"),
-            entries: &[bgl_uniform(0), bgl_storage(1, true), bgl_storage(2, true)],
+            entries: &[
+                bgl_uniform(0),
+                bgl_storage(1, true),
+                bgl_storage(2, true),
+                bgl_storage(3, true),
+            ],
+        });
+
+        let swe_table_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fluid_particles_swe_table_bgl"),
+            entries: &[
+                bgl_uniform(0),
+                bgl_storage(1, true),
+                bgl_storage(2, true),
+                bgl_storage(3, false),
+                bgl_uniform(4),
+            ],
         });
 
         let lip_step_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -4837,6 +4980,12 @@ impl FluidParticlesGpu {
             bind_group_layouts: &[Some(&air_bgl)],
             immediate_size: 0,
         });
+        let swe_table_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("fluid_particles_swe_table_pl"),
+                bind_group_layouts: &[Some(&swe_table_bgl)],
+                immediate_size: 0,
+            });
 
         let compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("cs_step_fluid_particles"),
@@ -4867,6 +5016,14 @@ impl FluidParticlesGpu {
             layout: Some(&air_pipeline_layout),
             module: &air_shader,
             entry_point: Some("cs_update_air_field"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let swe_table_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("cs_build_swe_spawn_table"),
+            layout: Some(&swe_table_pipeline_layout),
+            module: &swe_table_shader,
+            entry_point: Some("cs_build_swe_spawn_table"),
             compilation_options: Default::default(),
             cache: None,
         });
@@ -4916,6 +5073,17 @@ impl FluidParticlesGpu {
             contents: bytemuck::cast_slice(&dummy_swe_ground),
             usage: wgpu::BufferUsages::STORAGE,
         });
+        let swe_spawn_table_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fluid_particles_swe_spawn_table"),
+            size: SWE_SPAWN_TABLE_BYTES,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let swe_table_clear_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fluid_particles_swe_table_clear"),
+            contents: bytemuck::cast_slice(&[0_u32; 4]),
+            usage: wgpu::BufferUsages::COPY_SRC,
+        });
         let swe_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("fluid_particles_swe_bg"),
             layout: &swe_bgl,
@@ -4931,6 +5099,36 @@ impl FluidParticlesGpu {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: dummy_swe_ground_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: swe_spawn_table_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let swe_table_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fluid_particles_swe_table_bg"),
+            layout: &swe_table_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: swe_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: dummy_swe_vel_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: dummy_swe_ground_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: swe_spawn_table_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: uniform_buf.as_entire_binding(),
                 },
             ],
         });
@@ -5040,10 +5238,15 @@ impl FluidParticlesGpu {
             compute_pipeline_fast,
             bind_group,
             swe_bgl,
+            swe_table_bgl,
             swe_uniform_buf,
             dummy_swe_vel_buf,
             dummy_swe_ground_buf,
+            swe_spawn_table_buf,
+            swe_table_clear_buf,
             swe_bind_group,
+            swe_table_bind_group,
+            swe_table_pipeline,
             swe_field_desc: None,
             lip_step_bgl,
             air_bgl,
@@ -5148,6 +5351,36 @@ impl FluidParticlesGpu {
                     binding: 2,
                     resource: ground_cm_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.swe_spawn_table_buf.as_entire_binding(),
+                },
+            ],
+        });
+        self.swe_table_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fluid_particles_swe_table_bg"),
+            layout: &self.swe_table_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.swe_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: vel_state_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: ground_cm_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.swe_spawn_table_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.uniform_buf.as_entire_binding(),
+                },
             ],
         });
         self.swe_field_desc = Some(desc);
@@ -5172,6 +5405,36 @@ impl FluidParticlesGpu {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: self.dummy_swe_ground_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.swe_spawn_table_buf.as_entire_binding(),
+                },
+            ],
+        });
+        self.swe_table_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fluid_particles_swe_table_bg"),
+            layout: &self.swe_table_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.swe_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.dummy_swe_vel_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.dummy_swe_ground_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.swe_spawn_table_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.uniform_buf.as_entire_binding(),
                 },
             ],
         });
@@ -5662,6 +5925,22 @@ impl FluidParticlesGpu {
             );
             self.air_field_dirty = false;
         }
+        if self.swe_field_desc.is_some() {
+            encoder.copy_buffer_to_buffer(
+                &self.swe_table_clear_buf,
+                0,
+                &self.swe_spawn_table_buf,
+                0,
+                16,
+            );
+            let mut table_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("fluid_particles_swe_spawn_table_pass"),
+                timestamp_writes: None,
+            });
+            table_pass.set_pipeline(&self.swe_table_pipeline);
+            table_pass.set_bind_group(0, &self.swe_table_bind_group, &[]);
+            table_pass.dispatch_workgroups(4, 1, 1);
+        }
         encoder.copy_buffer_to_buffer(&self.indirect_clear_buf, 0, &self.indirect_buf, 0, 16);
         let wg_x = self
             .config
@@ -5992,6 +6271,18 @@ mod tests {
             layout: None,
             module: &air_sm,
             entry_point: Some("cs_update_air_field"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let swe_tbl_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("validate_fluid_swe_spawn_table_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(FLUID_SWE_SPAWN_TABLE_WGSL.into()),
+        });
+        let _swe_tbl = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("cs_build_swe_spawn_table"),
+            layout: None,
+            module: &swe_tbl_sm,
+            entry_point: Some("cs_build_swe_spawn_table"),
             compilation_options: Default::default(),
             cache: None,
         });

@@ -41,7 +41,7 @@ pub mod water;
 pub mod waterfall;
 
 pub use buoyancy::FloatingRigidBody;
-pub use error::{f16_bits_to_f32, FeelSpecKnob, NeptuneDevice, NeptuneError};
+pub use error::{f16_bits_to_f32, FeelSpecKnob, NeptuneCapabilities, NeptuneDevice, NeptuneError};
 
 #[cfg(test)]
 pub(crate) struct WgpuRenderDevice {
@@ -62,6 +62,10 @@ impl WgpuRenderDevice {
 
     pub(crate) fn queue(&self) -> Option<&wgpu::Queue> {
         self.inner.as_ref().map(NeptuneDevice::queue)
+    }
+
+    pub(crate) fn capabilities(&self) -> Option<NeptuneCapabilities> {
+        self.inner.as_ref().map(NeptuneDevice::capabilities)
     }
 }
 

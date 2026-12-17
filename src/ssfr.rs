@@ -26,6 +26,8 @@
 //!      `exp(-absorption * thickness)`, refracted scene color, and sky/sun specular reflections,
 //!      then alpha-blending seamlessly over the 2D `FluidFluxExactGpu` water sheet (`Rgba16Float`).
 
+use std::sync::Mutex;
+
 use bevy_math::Mat4;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
@@ -45,9 +47,11 @@ pub const SSFR_THICKNESS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16F
 /// Hardware Z-test depth format (`Depth32Float`).
 pub const SSFR_HARDWARE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
-/// Compute workgroup dimensions for separable narrow-range bilateral depth blur (`16×8 = 128`).
-const BLUR_WG_X: u32 = 16;
-const BLUR_WG_Y: u32 = 8;
+/// Compute workgroup dimensions for separable narrow-range bilateral depth blur (`128` threads/WG).
+const BLUR_H_WG_X: u32 = 16;
+const BLUR_H_WG_Y: u32 = 8;
+const BLUR_V_WG_X: u32 = 8;
+const BLUR_V_WG_Y: u32 = 16;
 
 const _: () = assert!(std::mem::size_of::<GpuFlipParticle>() == FLIP_PARTICLE_STRIDE_BYTES);
 
@@ -405,7 +409,8 @@ fn fs_ssfr_sphere_thickness(vin: SphereVertexOut) -> @location(0) f32 {
 "#;
 
 /// Pass 2 WGSL: separable Horizontal + Vertical Narrow-Range Bilateral Depth Smoothing
-/// (Truong & Yuksel 2018), rejecting background pixels and depth jumps exceeding the narrow range.
+/// (Truong & Yuksel 2018) with `var<workgroup>` 1D strip tile caching & empty-tile early-out,
+/// rejecting background pixels and depth jumps exceeding the narrow range.
 pub const FLUID_SSFR_BLUR_WGSL: &str = r#"
 struct SsfrBlurUniforms {
     dims: vec4<u32>,        // [width, height, max_radius_px, 0]
@@ -417,14 +422,53 @@ struct SsfrBlurUniforms {
 @group(0) @binding(1) var depth_in_tex: texture_2d<f32>;
 @group(0) @binding(2) var depth_out_tex: texture_storage_2d<r32float, write>;
 
+// Horizontal strip tile: (16 + 2 * 16) x 8 = 48 x 8 = 384 f32s (1.5 KB)
+var<workgroup> tile_h: array<f32, 384>;
+var<workgroup> tile_has_fluid_h: atomic<u32>;
+
 @compute @workgroup_size(16, 8, 1)
-fn cs_ssfr_narrow_range_blur(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= u.dims.x || gid.y >= u.dims.y) {
+fn cs_ssfr_narrow_range_blur_h(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+) {
+    let lid_flat = lid.y * 16u + lid.x;
+    if (lid_flat == 0u) {
+        atomicStore(&tile_has_fluid_h, 0u);
+    }
+    workgroupBarrier();
+
+    let max_coord = vec2<i32>(i32(u.dims.x) - 1, i32(u.dims.y) - 1);
+    let in_bounds = gid.x < u.dims.x && gid.y < u.dims.y;
+    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+    let clamped_c = clamp(coord, vec2<i32>(0, 0), max_coord);
+    let z_raw = textureLoad(depth_in_tex, clamped_c, 0).r;
+    tile_h[lid.y * 48u + (lid.x + 16u)] = z_raw;
+
+    let z_c = select(0.0, z_raw, in_bounds);
+    if (z_c > 0.0) {
+        atomicStore(&tile_has_fluid_h, 1u);
+    }
+    workgroupBarrier();
+
+    let has_fluid = atomicLoad(&tile_has_fluid_h) != 0u;
+    let max_r = i32(min(u.dims.z, 16u));
+    if (has_fluid && i32(lid.x) < max_r) {
+        let base_x = i32(wg_id.x) * 16;
+        let gy_c = clamp(i32(wg_id.y) * 8 + i32(lid.y), 0, max_coord.y);
+        let gx_l = clamp(base_x - max_r + i32(lid.x), 0, max_coord.x);
+        let gx_r = clamp(base_x + 16 + i32(lid.x), 0, max_coord.x);
+        let lx_l = u32(16 - max_r + i32(lid.x));
+        let lx_r = 32u + lid.x;
+        tile_h[lid.y * 48u + lx_l] = textureLoad(depth_in_tex, vec2<i32>(gx_l, gy_c), 0).r;
+        tile_h[lid.y * 48u + lx_r] = textureLoad(depth_in_tex, vec2<i32>(gx_r, gy_c), 0).r;
+    }
+    workgroupBarrier();
+
+    if (!in_bounds) {
         return;
     }
-    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
-    let z_c = textureLoad(depth_in_tex, coord, 0).r;
-    if (z_c <= 0.0) {
+    if (!has_fluid || z_c <= 0.0) {
         textureStore(depth_out_tex, coord, vec4<f32>(0.0, 0.0, 0.0, 0.0));
         return;
     }
@@ -435,25 +479,22 @@ fn cs_ssfr_narrow_range_blur(@builtin(global_invocation_id) gid: vec3<u32>) {
     let inv_2sigma_r2 = u.blur_params.w;
 
     let proj_r = i32(round(world_radius * focal_px / max(z_c, 0.1)));
-    let radius_px = clamp(proj_r, 1, i32(u.dims.z));
+    let radius_px = clamp(proj_r, 1, max_r);
     let sigma_s = max(f32(radius_px) * 0.5, 0.75);
     let inv_2sigma_s2 = 0.5 / (sigma_s * sigma_s);
 
-    let max_coord = vec2<i32>(i32(u.dims.x) - 1, i32(u.dims.y) - 1);
-    let step_xy = u.axis.xy;
-
-    // Narrow-range bounds initialized symmetrically around center pixel depth.
     var lower = z_c - threshold;
     var upper = z_c + threshold;
     var sum_z = z_c;
     var sum_w = 1.0;
 
+    let row_base = lid.y * 48u;
+    let center_lx = i32(lid.x) + 16;
+
     for (var k: i32 = 1; k <= radius_px; k = k + 1) {
         let spatial_e = f32(k * k) * inv_2sigma_s2;
 
-        // Positive direction tap (+k) — fast rational Gaussian (zero transcendental exp() in loop)
-        let c_pos = clamp(coord + step_xy * k, vec2<i32>(0, 0), max_coord);
-        let z_pos = textureLoad(depth_in_tex, c_pos, 0).r;
+        let z_pos = tile_h[row_base + u32(center_lx + k)];
         if (z_pos > 0.0 && z_pos >= lower && z_pos <= upper) {
             let dz = z_pos - z_c;
             let ex = spatial_e + dz * dz * inv_2sigma_r2;
@@ -464,9 +505,102 @@ fn cs_ssfr_narrow_range_blur(@builtin(global_invocation_id) gid: vec3<u32>) {
             upper = min(upper, z_pos + threshold);
         }
 
-        // Negative direction tap (-k)
-        let c_neg = clamp(coord - step_xy * k, vec2<i32>(0, 0), max_coord);
-        let z_neg = textureLoad(depth_in_tex, c_neg, 0).r;
+        let z_neg = tile_h[row_base + u32(center_lx - k)];
+        if (z_neg > 0.0 && z_neg >= lower && z_neg <= upper) {
+            let dz = z_neg - z_c;
+            let ex = spatial_e + dz * dz * inv_2sigma_r2;
+            let w = 1.0 / (1.0 + ex + 0.5 * ex * ex);
+            sum_z = sum_z + z_neg * w;
+            sum_w = sum_w + w;
+            lower = max(lower, z_neg - threshold);
+            upper = min(upper, z_neg + threshold);
+        }
+    }
+
+    let z_smooth = sum_z / max(sum_w, 1e-6);
+    textureStore(depth_out_tex, coord, vec4<f32>(z_smooth, 0.0, 0.0, 1.0));
+}
+
+// Vertical strip tile: 8 x (16 + 2 * 16) = 8 x 48 = 384 f32s (1.5 KB)
+var<workgroup> tile_v: array<f32, 384>;
+var<workgroup> tile_has_fluid_v: atomic<u32>;
+
+@compute @workgroup_size(8, 16, 1)
+fn cs_ssfr_narrow_range_blur_v(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+) {
+    let lid_flat = lid.y * 8u + lid.x;
+    if (lid_flat == 0u) {
+        atomicStore(&tile_has_fluid_v, 0u);
+    }
+    workgroupBarrier();
+
+    let max_coord = vec2<i32>(i32(u.dims.x) - 1, i32(u.dims.y) - 1);
+    let in_bounds = gid.x < u.dims.x && gid.y < u.dims.y;
+    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+    let clamped_c = clamp(coord, vec2<i32>(0, 0), max_coord);
+    let z_raw = textureLoad(depth_in_tex, clamped_c, 0).r;
+    tile_v[(lid.y + 16u) * 8u + lid.x] = z_raw;
+
+    let z_c = select(0.0, z_raw, in_bounds);
+    if (z_c > 0.0) {
+        atomicStore(&tile_has_fluid_v, 1u);
+    }
+    workgroupBarrier();
+
+    let has_fluid = atomicLoad(&tile_has_fluid_v) != 0u;
+    let max_r = i32(min(u.dims.z, 16u));
+    if (has_fluid && i32(lid.y) < max_r) {
+        let base_y = i32(wg_id.y) * 16;
+        let gx_c = clamp(i32(wg_id.x) * 8 + i32(lid.x), 0, max_coord.x);
+        let gy_t = clamp(base_y - max_r + i32(lid.y), 0, max_coord.y);
+        let gy_b = clamp(base_y + 16 + i32(lid.y), 0, max_coord.y);
+        let ly_t = u32(16 - max_r + i32(lid.y));
+        let ly_b = 32u + lid.y;
+        tile_v[ly_t * 8u + lid.x] = textureLoad(depth_in_tex, vec2<i32>(gx_c, gy_t), 0).r;
+        tile_v[ly_b * 8u + lid.x] = textureLoad(depth_in_tex, vec2<i32>(gx_c, gy_b), 0).r;
+    }
+    workgroupBarrier();
+
+    if (!in_bounds || !has_fluid || z_c <= 0.0) {
+        // raw_depth_tex is already 0.0 at background pixels from Pass 1a Clear + Pass 2a.
+        return;
+    }
+
+    let threshold = u.blur_params.x;
+    let world_radius = u.blur_params.y;
+    let focal_px = u.blur_params.z;
+    let inv_2sigma_r2 = u.blur_params.w;
+
+    let proj_r = i32(round(world_radius * focal_px / max(z_c, 0.1)));
+    let radius_px = clamp(proj_r, 1, max_r);
+    let sigma_s = max(f32(radius_px) * 0.5, 0.75);
+    let inv_2sigma_s2 = 0.5 / (sigma_s * sigma_s);
+
+    var lower = z_c - threshold;
+    var upper = z_c + threshold;
+    var sum_z = z_c;
+    var sum_w = 1.0;
+
+    let center_ly = i32(lid.y) + 16;
+
+    for (var k: i32 = 1; k <= radius_px; k = k + 1) {
+        let spatial_e = f32(k * k) * inv_2sigma_s2;
+
+        let z_pos = tile_v[u32(center_ly + k) * 8u + lid.x];
+        if (z_pos > 0.0 && z_pos >= lower && z_pos <= upper) {
+            let dz = z_pos - z_c;
+            let ex = spatial_e + dz * dz * inv_2sigma_r2;
+            let w = 1.0 / (1.0 + ex + 0.5 * ex * ex);
+            sum_z = sum_z + z_pos * w;
+            sum_w = sum_w + w;
+            lower = max(lower, z_pos - threshold);
+            upper = min(upper, z_pos + threshold);
+        }
+
+        let z_neg = tile_v[u32(center_ly - k) * 8u + lid.x];
         if (z_neg > 0.0 && z_neg >= lower && z_neg <= upper) {
             let dz = z_neg - z_c;
             let ex = spatial_e + dz * dz * inv_2sigma_r2;
@@ -541,7 +675,7 @@ fn load_depth_clamped(coord: vec2<i32>) -> f32 {
 @fragment
 fn fs_ssfr_composite(fin: FullscreenOut) -> @location(0) vec4<f32> {
     let coord = vec2<i32>(i32(fin.clip_pos.x), i32(fin.clip_pos.y));
-    let z_c = load_depth_clamped(coord);
+    let z_c = textureLoad(smooth_depth_tex, coord, 0).r;
     if (z_c <= 0.0) {
         discard;
     }
@@ -661,15 +795,18 @@ struct SsfrViewportTargets {
     raw_depth_view: wgpu::TextureView,
     _temp_depth_tex: wgpu::Texture,
     _temp_depth_view: wgpu::TextureView,
-    smooth_depth_tex: wgpu::Texture,
-    smooth_depth_view: wgpu::TextureView,
     thickness_tex: wgpu::Texture,
     thickness_view: wgpu::TextureView,
     _hw_depth_tex: wgpu::Texture,
     hw_depth_view: wgpu::TextureView,
-    bg_blur_h_from_raw: wgpu::BindGroup,
-    bg_blur_h_from_smooth: wgpu::BindGroup,
-    bg_blur_v_to_smooth: wgpu::BindGroup,
+    bg_blur_h: wgpu::BindGroup,
+    bg_blur_v: wgpu::BindGroup,
+}
+
+#[derive(Debug, Default)]
+struct SsfrBindGroupCache {
+    splat: Vec<(wgpu::Buffer, wgpu::TextureView, wgpu::BindGroup)>,
+    composite: Vec<(wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup)>,
 }
 
 /// Hardware `wgpu 30` 3-pass Narrow-Range Bilateral Screen-Space Fluid Renderer.
@@ -687,7 +824,8 @@ pub struct FluidSsfrGpu {
 
     depth_splat_pipeline: wgpu::RenderPipeline,
     thickness_splat_pipeline: wgpu::RenderPipeline,
-    blur_pipeline: wgpu::ComputePipeline,
+    blur_h_pipeline: wgpu::ComputePipeline,
+    blur_v_pipeline: wgpu::ComputePipeline,
     composite_pipeline: wgpu::RenderPipeline,
 
     linear_sampler: wgpu::Sampler,
@@ -695,6 +833,7 @@ pub struct FluidSsfrGpu {
     fallback_scene_depth_view: wgpu::TextureView,
 
     targets: SsfrViewportTargets,
+    bg_cache: Mutex<SsfrBindGroupCache>,
 }
 
 impl FluidSsfrGpu {
@@ -904,12 +1043,24 @@ impl FluidSsfrGpu {
             bind_group_layouts: &[Some(&blur_bgl)],
             immediate_size: 0,
         });
-        let blur_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("fluid_ssfr_cs_narrow_range_blur"),
+        let blur_opts = wgpu::PipelineCompilationOptions {
+            zero_initialize_workgroup_memory: false,
+            ..Default::default()
+        };
+        let blur_h_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("fluid_ssfr_cs_narrow_range_blur_h"),
             layout: Some(&blur_pl),
             module: &blur_shader,
-            entry_point: Some("cs_ssfr_narrow_range_blur"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            entry_point: Some("cs_ssfr_narrow_range_blur_h"),
+            compilation_options: blur_opts.clone(),
+            cache: None,
+        });
+        let blur_v_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("fluid_ssfr_cs_narrow_range_blur_v"),
+            layout: Some(&blur_pl),
+            module: &blur_shader,
+            entry_point: Some("cs_ssfr_narrow_range_blur_v"),
+            compilation_options: blur_opts,
             cache: None,
         });
 
@@ -1048,12 +1199,14 @@ impl FluidSsfrGpu {
             composite_bgl,
             depth_splat_pipeline,
             thickness_splat_pipeline,
-            blur_pipeline,
+            blur_h_pipeline,
+            blur_v_pipeline,
             composite_pipeline,
             linear_sampler,
             _fallback_scene_depth_tex: fallback_scene_depth_tex,
             fallback_scene_depth_view,
             targets,
+            bg_cache: Mutex::new(SsfrBindGroupCache::default()),
         })
     }
 
@@ -1100,21 +1253,6 @@ impl FluidSsfrGpu {
             view_formats: &[],
         });
         let temp_depth_view = temp_depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let smooth_depth_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("fluid_ssfr_smooth_depth_r32f"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: SSFR_LINEAR_DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let smooth_depth_view =
-            smooth_depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         // Half-resolution optical thickness target (linearly filtered in Pass 3: 4x less overdraw
         // with smoother Beer-Lambert absorption and zero silhouette loss).
@@ -1173,23 +1311,18 @@ impl FluidSsfrGpu {
             })
         };
 
-        let bg_blur_h_from_raw = make_blur_bg(
-            "fluid_ssfr_bg_blur_h_raw",
+        // Ping-pong blur: H reads raw_depth -> writes temp_depth; V reads temp_depth -> writes back into raw_depth.
+        let bg_blur_h = make_blur_bg(
+            "fluid_ssfr_bg_blur_h",
             blur_h_uniform_buf,
             &raw_depth_view,
             &temp_depth_view,
         );
-        let bg_blur_h_from_smooth = make_blur_bg(
-            "fluid_ssfr_bg_blur_h_smooth",
-            blur_h_uniform_buf,
-            &smooth_depth_view,
-            &temp_depth_view,
-        );
-        let bg_blur_v_to_smooth = make_blur_bg(
-            "fluid_ssfr_bg_blur_v_smooth",
+        let bg_blur_v = make_blur_bg(
+            "fluid_ssfr_bg_blur_v",
             blur_v_uniform_buf,
             &temp_depth_view,
-            &smooth_depth_view,
+            &raw_depth_view,
         );
 
         SsfrViewportTargets {
@@ -1199,15 +1332,12 @@ impl FluidSsfrGpu {
             raw_depth_view,
             _temp_depth_tex: temp_depth_tex,
             _temp_depth_view: temp_depth_view,
-            smooth_depth_tex,
-            smooth_depth_view,
             thickness_tex,
             thickness_view,
             _hw_depth_tex: hw_depth_tex,
             hw_depth_view,
-            bg_blur_h_from_raw,
-            bg_blur_h_from_smooth,
-            bg_blur_v_to_smooth,
+            bg_blur_h,
+            bg_blur_v,
         }
     }
 
@@ -1254,10 +1384,31 @@ impl FluidSsfrGpu {
             &self.blur_h_uniform_buf,
             &self.blur_v_uniform_buf,
         );
+        if let Ok(mut cache) = self.bg_cache.lock() {
+            cache.composite.clear();
+        }
         Ok(())
     }
 
-    /// Raw pre-blur linear sphere depth texture (`R32Float`, `0.0` = background).
+    /// Exact total GPU VRAM allocated by this [`FluidSsfrGpu`] instance in bytes.
+    #[must_use]
+    pub fn allocated_vram_bytes(&self) -> usize {
+        let w = self.targets.width as usize;
+        let h = self.targets.height as usize;
+        let half_w = (self.targets.width / 2).max(1) as usize;
+        let half_h = (self.targets.height / 2).max(1) as usize;
+        let tex_bytes = (w * h * 4) * 3 // raw_depth (R32F) + temp_depth (R32F) + hw_depth (Depth32F)
+            + (half_w * half_h * 2)     // thickness (R16F half-res)
+            + 4;                        // 1x1 fallback scene depth (Depth32F)
+        let buf_bytes = (self.splat_uniform_buf.size()
+            + self.blur_h_uniform_buf.size()
+            + self.blur_v_uniform_buf.size()
+            + self.composite_uniform_buf.size()) as usize;
+        tex_bytes + buf_bytes
+    }
+
+    /// Linear depth texture (`R32Float`, `0.0` = background; populated with raw depth in Pass 1a
+    /// and updated in-place with bilateral smoothed depth in Pass 2).
     #[inline]
     #[must_use]
     pub fn raw_depth_texture(&self) -> &wgpu::Texture {
@@ -1268,7 +1419,7 @@ impl FluidSsfrGpu {
     #[inline]
     #[must_use]
     pub fn smooth_depth_texture(&self) -> &wgpu::Texture {
-        &self.targets.smooth_depth_tex
+        &self.targets.raw_depth_tex
     }
 
     /// Accumulated additive optical thickness texture (`R16Float`).
@@ -1278,7 +1429,7 @@ impl FluidSsfrGpu {
         &self.targets.thickness_tex
     }
 
-    /// Raw linear depth view (`R32Float`).
+    /// Linear depth view (`R32Float`).
     #[inline]
     #[must_use]
     pub fn raw_depth_view(&self) -> &wgpu::TextureView {
@@ -1289,7 +1440,7 @@ impl FluidSsfrGpu {
     #[inline]
     #[must_use]
     pub fn smooth_depth_view(&self) -> &wgpu::TextureView {
-        &self.targets.smooth_depth_view
+        &self.targets.raw_depth_view
     }
 
     /// Accumulated thickness view (`R16Float`).
@@ -1297,6 +1448,159 @@ impl FluidSsfrGpu {
     #[must_use]
     pub fn thickness_view(&self) -> &wgpu::TextureView {
         &self.targets.thickness_view
+    }
+
+    fn cached_splat_bind_group(
+        &self,
+        device: &wgpu::Device,
+        particle_buffer: &wgpu::Buffer,
+        eff_scene_depth_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        const MAX_CACHED_BGS: usize = 4;
+        let mut cache = self.bg_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, bg)) = cache
+            .splat
+            .iter()
+            .find(|(buf, dv, _)| buf == particle_buffer && dv == eff_scene_depth_view)
+        {
+            return bg.clone();
+        }
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fluid_ssfr_splat_bg"),
+            layout: &self.splat_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.splat_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: particle_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(eff_scene_depth_view),
+                },
+            ],
+        });
+        if cache.splat.len() >= MAX_CACHED_BGS {
+            cache.splat.remove(0);
+        }
+        cache.splat.push((
+            particle_buffer.clone(),
+            eff_scene_depth_view.clone(),
+            bg.clone(),
+        ));
+        bg
+    }
+
+    fn cached_composite_bind_group(
+        &self,
+        device: &wgpu::Device,
+        scene_color_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        const MAX_CACHED_BGS: usize = 4;
+        let mut cache = self.bg_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, bg)) = cache
+            .composite
+            .iter()
+            .find(|(rv, cv, _)| rv == &self.targets.raw_depth_view && cv == scene_color_view)
+        {
+            return bg.clone();
+        }
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fluid_ssfr_composite_bg"),
+            layout: &self.composite_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.composite_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.targets.raw_depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&self.targets.thickness_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(scene_color_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                },
+            ],
+        });
+        if cache.composite.len() >= MAX_CACHED_BGS {
+            cache.composite.remove(0);
+        }
+        cache.composite.push((
+            self.targets.raw_depth_view.clone(),
+            scene_color_view.clone(),
+            bg.clone(),
+        ));
+        bg
+    }
+
+    #[cfg(test)]
+    fn encode_depth_splat_only(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        particle_buffer: &wgpu::Buffer,
+        particle_count: u32,
+        camera: &FluidSsfrCamera,
+        scene_depth_view: Option<&wgpu::TextureView>,
+    ) {
+        if particle_count == 0 {
+            return;
+        }
+        let w = self.targets.width;
+        let h = self.targets.height;
+        let splat_u = SsfrSplatUniforms {
+            view: camera.view,
+            proj: camera.proj,
+            splat_params: [
+                self.config.particle_radius_scale.max(0.05),
+                self.config.min_particle_radius_m.max(1e-3),
+                self.config.thickness_scale.max(0.01),
+                if scene_depth_view.is_some() { 1.0 } else { 0.0 },
+            ],
+            camera_params: [camera.near_plane, camera.far_plane, w as f32, h as f32],
+            phase_flags: [FLIP_FLAG_ACTIVE, 0, 0, 0],
+        };
+        queue.write_buffer(&self.splat_uniform_buf, 0, bytemuck::bytes_of(&splat_u));
+
+        let eff_scene_depth_view = scene_depth_view.unwrap_or(&self.fallback_scene_depth_view);
+        let splat_bg = self.cached_splat_bind_group(device, particle_buffer, eff_scene_depth_view);
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("fluid_ssfr_test_splat_only"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.targets.raw_depth_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.targets.hw_depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        rpass.set_pipeline(&self.depth_splat_pipeline);
+        rpass.set_bind_group(0, &splat_bg, &[]);
+        rpass.draw(0..6, 0..particle_count);
     }
 
     /// Encode all 3 SSFR passes into `encoder`:
@@ -1413,28 +1717,11 @@ impl FluidSsfrGpu {
         };
         queue.write_buffer(&self.composite_uniform_buf, 0, bytemuck::bytes_of(&comp_u));
 
-        let splat_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("fluid_ssfr_splat_bg"),
-            layout: &self.splat_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.splat_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: particle_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(
-                        scene_depth_view.unwrap_or(&self.fallback_scene_depth_view),
-                    ),
-                },
-            ],
-        });
+        let eff_scene_depth_view = scene_depth_view.unwrap_or(&self.fallback_scene_depth_view);
+        let splat_bg = self.cached_splat_bind_group(device, particle_buffer, eff_scene_depth_view);
+        let composite_bg = self.cached_composite_bind_group(device, scene_color_view);
 
-        // Pass 1a: Sphere linear depth (R32Float) + hardware Depth32Float Z-test.
+        // Pass 1a: Sphere linear depth (R32Float) + hardware Depth32Float Z-test (TBDR tile-discard).
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("fluid_ssfr_pass1a_sphere_depth"),
@@ -1451,7 +1738,7 @@ impl FluidSsfrGpu {
                     view: &self.targets.hw_depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
+                        store: wgpu::StoreOp::Discard,
                     }),
                     stencil_ops: None,
                 }),
@@ -1483,64 +1770,29 @@ impl FluidSsfrGpu {
             rpass.draw(0..6, 0..particle_count);
         }
 
-        // Pass 2: Separable H + V narrow-range bilateral depth blur.
-        let gx = w.div_ceil(BLUR_WG_X);
-        let gy = h.div_ceil(BLUR_WG_Y);
+        // Pass 2: Separable H + V narrow-range bilateral depth blur (ping-ponged back into raw_depth).
+        let gx_h = w.div_ceil(BLUR_H_WG_X);
+        let gy_h = h.div_ceil(BLUR_H_WG_Y);
+        let gx_v = w.div_ceil(BLUR_V_WG_X);
+        let gy_v = h.div_ceil(BLUR_V_WG_Y);
         let iters = self.config.blur_iterations.max(1);
-        for iter in 0..iters {
-            let h_bg = if iter == 0 {
-                &self.targets.bg_blur_h_from_raw
-            } else {
-                &self.targets.bg_blur_h_from_smooth
-            };
-            {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("fluid_ssfr_pass2a_blur_h"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.blur_pipeline);
-                cpass.set_bind_group(0, h_bg, &[]);
-                cpass.dispatch_workgroups(gx, gy, 1);
-            }
-            {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("fluid_ssfr_pass2b_blur_v"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.blur_pipeline);
-                cpass.set_bind_group(0, &self.targets.bg_blur_v_to_smooth, &[]);
-                cpass.dispatch_workgroups(gx, gy, 1);
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("fluid_ssfr_pass2_blur"),
+                timestamp_writes: None,
+            });
+            for _ in 0..iters {
+                cpass.set_pipeline(&self.blur_h_pipeline);
+                cpass.set_bind_group(0, &self.targets.bg_blur_h, &[]);
+                cpass.dispatch_workgroups(gx_h, gy_h, 1);
+
+                cpass.set_pipeline(&self.blur_v_pipeline);
+                cpass.set_bind_group(0, &self.targets.bg_blur_v, &[]);
+                cpass.dispatch_workgroups(gx_v, gy_v, 1);
             }
         }
 
         // Pass 3: Normal reconstruction + Fresnel + Beer-Lambert refractive HDR composite.
-        let composite_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("fluid_ssfr_composite_bg"),
-            layout: &self.composite_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.composite_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&self.targets.smooth_depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&self.targets.thickness_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(scene_color_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                },
-            ],
-        });
-
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("fluid_ssfr_pass3_composite"),
@@ -1718,6 +1970,26 @@ mod tests {
         ssfr.resize(&device, 640, 360).expect("resize to 640x360");
         assert_eq!(ssfr.dimensions(), (640, 360));
         assert!(ssfr.resize(&device, 0, 360).is_err());
+
+        let ssfr_hd = FluidSsfrGpu::new(
+            &device,
+            FluidSsfrConfig {
+                width: 1280,
+                height: 720,
+                ..Default::default()
+            },
+        )
+        .expect("1280x720 SSFR");
+        let vram_720 = ssfr_hd.allocated_vram_bytes();
+        // 3 * (1280*720*4) + (640*360*2) = 11,520,000 + fallback(4) + uniforms = ~10.99 MiB (vs 14.50 MiB)
+        assert!(
+            vram_720 < 12 * 1024 * 1024,
+            "expected <12 MiB @ 720p after eliminating smooth_depth_tex, got {vram_720} B"
+        );
+        eprintln!(
+            "[SSFR VRAM] 1280x720 = {:.2} MiB ({vram_720} bytes)",
+            vram_720 as f64 / (1024.0 * 1024.0)
+        );
     }
 
     #[test]
@@ -1776,6 +2048,19 @@ mod tests {
         let (_target_tex, target_view) = make_hdr_target(&device, "ssfr_target_hdr", w, h);
         let cam = test_camera(w, h);
 
+        let mut enc_raw = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        ssfr.encode_depth_splat_only(
+            &device,
+            &queue,
+            &mut enc_raw,
+            &p_buf,
+            particles.len() as u32,
+            &cam,
+            None,
+        );
+        queue.submit([enc_raw.finish()]);
+        let raw = readback_r32f_texture(&device, &queue, ssfr.raw_depth_texture(), w, h);
+
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         ssfr.encode_ssfr_pass(
             &device,
@@ -1789,8 +2074,6 @@ mod tests {
             &target_view,
         );
         queue.submit([enc.finish()]);
-
-        let raw = readback_r32f_texture(&device, &queue, ssfr.raw_depth_texture(), w, h);
         let smooth = readback_r32f_texture(&device, &queue, ssfr.smooth_depth_texture(), w, h);
 
         // 1. Background pixels (raw == 0.0) must NEVER bleed fluid depth after blur!

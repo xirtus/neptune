@@ -36,7 +36,7 @@
 //! to float32 machine epsilon (`L_inf < 1e-6` on velocity, `L_inf < 1e-3` on `4500 cm` height/wet).
 
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
@@ -45,6 +45,8 @@ use crate::error::NeptuneError as RenderHardwareError;
 
 /// Compute workgroup dimension (`8×8 = 64` threads).
 const WORKGROUP_DIM: u32 = 8;
+/// Tiled shallow-water compute workgroup dimension (`16×16 = 256` threads with `18×18` shared halo).
+const TILE_WORKGROUP_DIM: u32 = 16;
 
 /// Maximum number of active parametric modifiers dispatched in one `cs_apply_modifiers` pass.
 pub const MAX_EXACT_MODIFIERS: usize = 16;
@@ -609,6 +611,9 @@ struct FluxExactModifier {
 @group(0) @binding(5) var<storage, read> stamp_rgba: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read> stamp_alpha: array<f32>;
 
+var<workgroup> wg_state: array<vec4<f32>, 324>;
+var<workgroup> wg_ground: array<f32, 324>;
+
 fn idx_clamped(x: i32, y: i32) -> u32 {
     let w = i32(u.dims.x);
     let h = i32(u.dims.y);
@@ -618,7 +623,7 @@ fn idx_clamped(x: i32, y: i32) -> u32 {
 }
 
 // Exact clamp-to-edge bilinear lookup matching UE 5.9 Metal Texture2DSample on RTF_RGBA32F.
-fn sample_state_bilinear(uv: vec2<f32>) -> vec4<f32> {
+fn sample_state_bilinear_tiled(uv: vec2<f32>, tile_origin_x: i32, tile_origin_y: i32) -> vec4<f32> {
     let w = f32(u.dims.x);
     let h = f32(u.dims.y);
     let fx = clamp(uv.x, 0.0, 1.0) * w - 0.5;
@@ -627,24 +632,66 @@ fn sample_state_bilinear(uv: vec2<f32>) -> vec4<f32> {
     let y0 = i32(floor(fy));
     let tx = fx - f32(x0);
     let ty = fy - f32(y0);
-    let c00 = state_in[idx_clamped(x0, y0)];
-    let c10 = state_in[idx_clamped(x0 + 1, y0)];
-    let c01 = state_in[idx_clamped(x0, y0 + 1)];
-    let c11 = state_in[idx_clamped(x0 + 1, y0 + 1)];
+    let sx0 = x0 - tile_origin_x;
+    let sy0 = y0 - tile_origin_y;
+    var c00: vec4<f32>;
+    var c10: vec4<f32>;
+    var c01: vec4<f32>;
+    var c11: vec4<f32>;
+    if (sx0 >= 0 && sx0 + 1 < 18 && sy0 >= 0 && sy0 + 1 < 18) {
+        let base = u32(sy0) * 18u + u32(sx0);
+        c00 = wg_state[base];
+        c10 = wg_state[base + 1u];
+        c01 = wg_state[base + 18u];
+        c11 = wg_state[base + 19u];
+    } else {
+        c00 = state_in[idx_clamped(x0, y0)];
+        c10 = state_in[idx_clamped(x0 + 1, y0)];
+        c01 = state_in[idx_clamped(x0, y0 + 1)];
+        c11 = state_in[idx_clamped(x0 + 1, y0 + 1)];
+    }
     return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
 }
 
 // ============================================================================
-// Pass 1: M_ShallowIntegrateHeight.hlsl (verbatim)
+// Pass 1: M_ShallowIntegrateHeight.hlsl (verbatim, 18x18 shared halo tiled)
 // Reads IntegrateVelocityTarget (state_in) -> writes IntegrateHeightTarget (state_out)
 // ============================================================================
-@compute @workgroup_size(8, 8, 1)
-fn cs_shallow_integrate_height(@builtin(global_invocation_id) gid: vec3<u32>) {
+@compute @workgroup_size(16, 16, 1)
+fn cs_shallow_integrate_height(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let tile_origin_x = i32(wid.x * 16u) - 1;
+    let tile_origin_y = i32(wid.y * 16u) - 1;
+    // Coalesced interior 16x16 load + 68-thread halo border (18+18+16+16) with zero integer division.
+    let t_c = (lid.y + 1u) * 18u + (lid.x + 1u);
+    wg_state[t_c] = state_in[idx_clamped(i32(gid.x), i32(gid.y))];
+    if (lidx < 68u) {
+        var hx: u32 = 0u;
+        var hy: u32 = 0u;
+        if (lidx < 18u) {
+            hx = lidx;
+            hy = 0u;
+        } else if (lidx < 36u) {
+            hx = lidx - 18u;
+            hy = 17u;
+        } else if (lidx < 52u) {
+            hx = 0u;
+            hy = lidx - 35u;
+        } else {
+            hx = 17u;
+            hy = lidx - 51u;
+        }
+        wg_state[hy * 18u + hx] = state_in[idx_clamped(tile_origin_x + i32(hx), tile_origin_y + i32(hy))];
+    }
+    workgroupBarrier();
+
     if (gid.x >= u.dims.x || gid.y >= u.dims.y) {
         return;
     }
-    let ix = i32(gid.x);
-    let iy = i32(gid.y);
     let ic = gid.y * u.dims.x + gid.x;
     let inv_res = u.grid_dt.xy;
     let dt = u.grid_dt.z;
@@ -652,31 +699,48 @@ fn cs_shallow_integrate_height(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Local5 = center, Local21 = right (+1,0), Local25 = bottom (0,+1),
     // Local29 = left (-1,0), Local33 = top (0,-1).
-    let s_c = state_in[ic];
-    let s_r = state_in[idx_clamped(ix + 1, iy)];
-    let s_b = state_in[idx_clamped(ix, iy + 1)];
-    let s_l = state_in[idx_clamped(ix - 1, iy)];
-    let s_t = state_in[idx_clamped(ix, iy - 1)];
+    let s_c = wg_state[t_c];
+    let s_r = wg_state[t_c + 1u];
+    let s_b = wg_state[t_c + 18u];
+    let s_l = wg_state[t_c - 1u];
+    let s_t = wg_state[t_c - 18u];
 
     // Center semi-Lagrangian velocity self-advection (Local2..Local17)
     let m_c = step(vec2<f32>(0.0), uv);
     let v0 = m_c * s_c.xy;
-    let adv_c = sample_state_bilinear(uv - v0 * dt * inv_res);
-    let v_c = adv_c.xy * abs(sign(v0));
+    var v_c = vec2<f32>(0.0);
+    if (any(v0 != vec2<f32>(0.0))) {
+        let adv_c = sample_state_bilinear_tiled(uv - v0 * dt * inv_res, tile_origin_x, tile_origin_y);
+        v_c = adv_c.xy * abs(sign(v0));
+    }
 
     // Left neighbor velocity advection (Local27..Local46)
     let uv_l = uv + vec2<f32>(-inv_res.x, 0.0);
     let m_l = step(vec2<f32>(0.0), uv_l);
     let v_l0 = m_l * s_l.xy;
-    let adv_l = sample_state_bilinear(uv + (vec2<f32>(-1.0, 0.0) - v_l0 * dt) * inv_res);
-    let v_l = adv_l.xy * abs(sign(v_l0));
+    var v_l = vec2<f32>(0.0);
+    if (any(v_l0 != vec2<f32>(0.0))) {
+        let adv_l = sample_state_bilinear_tiled(
+            uv + (vec2<f32>(-1.0, 0.0) - v_l0 * dt) * inv_res,
+            tile_origin_x,
+            tile_origin_y,
+        );
+        v_l = adv_l.xy * abs(sign(v_l0));
+    }
 
     // Top neighbor velocity advection (Local31..Local58)
     let uv_t = uv + vec2<f32>(0.0, -inv_res.y);
     let m_t = step(vec2<f32>(0.0), uv_t);
     let v_t0 = m_t * s_t.xy;
-    let adv_t = sample_state_bilinear(uv + (vec2<f32>(0.0, -1.0) - v_t0 * dt) * inv_res);
-    let v_t = adv_t.xy * abs(sign(v_t0));
+    var v_t = vec2<f32>(0.0);
+    if (any(v_t0 != vec2<f32>(0.0))) {
+        let adv_t = sample_state_bilinear_tiled(
+            uv + (vec2<f32>(0.0, -1.0) - v_t0 * dt) * inv_res,
+            tile_origin_x,
+            tile_origin_y,
+        );
+        v_t = adv_t.xy * abs(sign(v_t0));
+    }
 
     // Flux velocities across 4 faces: (+x, +y, -x, -y) (Local59)
     let flux_vels = vec4<f32>(v_c.x, v_c.y, -v_l.x, -v_t.y);
@@ -700,15 +764,18 @@ fn cs_shallow_integrate_height(@builtin(global_invocation_id) gid: vec3<u32>) {
     let div = dot(flux_vels, vec4<f32>(0.5));
     let f_wave = u.foam_p0.x * div; // u.foam_p0.x == -FoamWaveGenerate
 
-    let uv_hx = uv + vec2<f32>(-0.5 * inv_res.x, 0.0);
-    let s_hx = sample_state_bilinear(uv_hx);
-    let vx_h = (step(vec2<f32>(0.0), uv_hx) * s_hx.xy).x;
+    // Half-cell (-0.5/W, 0) and (0, -0.5/H) bilinear lookups reduce exactly to 0.5*(s_l+s_c) and 0.5*(s_t+s_c).
+    let vx_h = 0.5 * (s_l.x + s_c.x);
+    let vy_h = 0.5 * (s_t.y + s_c.y);
 
-    let uv_hy = uv + vec2<f32>(0.0, -0.5 * inv_res.y);
-    let s_hy = sample_state_bilinear(uv_hy);
-    let vy_h = (step(vec2<f32>(0.0), uv_hy) * s_hy.xy).y;
-
-    let adv_f = sample_state_bilinear(uv - vec2<f32>(vx_h, vy_h) * dt * inv_res);
+    var adv_f = s_c;
+    if (vx_h != 0.0 || vy_h != 0.0) {
+        adv_f = sample_state_bilinear_tiled(
+            uv - vec2<f32>(vx_h, vy_h) * dt * inv_res,
+            tile_origin_x,
+            tile_origin_y,
+        );
+    }
     let f_adv = clamp(adv_f.w, 0.0, 1.0);
     let f_conv = f_adv * (div * u.height_p0.w); // AdvectFoam
     let f_shallow = max(div * u.foam_p0.y, 0.0) * clamp(1.0 - (h_pos - u.foam_p0.z), 0.0, 1.0);
@@ -737,7 +804,7 @@ fn cs_apply_modifiers(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Optional exact replay stamp (used for 1:1 multi-step UE 5.9 tensor replay)
     // alpha > 0: AlphaComposite blend (M_FluxModifierSource Fill mode)
     // alpha < 0: Additive RGB delta without modifying foam (M_FluxModifierSource Add/Drain mode)
-    if (u.dims.w != 0u) {
+    if (u.dims.w != 0u && ic < arrayLength(&stamp_alpha) && ic < arrayLength(&stamp_rgba)) {
         let a = stamp_alpha[ic];
         if (a > 0.0) {
             let st = stamp_rgba[ic];
@@ -838,27 +905,59 @@ fn cs_apply_modifiers(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ============================================================================
-// Pass 2: M_ShallowIntegrateVelocity.hlsl (verbatim)
+// Pass 2: M_ShallowIntegrateVelocity.hlsl (verbatim, 18x18 shared halo tiled)
 // Reads IntegrateHeightTarget (state_in) + GroundHeightMap -> writes IntegrateVelocityTarget (state_out)
 // ============================================================================
-@compute @workgroup_size(8, 8, 1)
-fn cs_shallow_integrate_velocity(@builtin(global_invocation_id) gid: vec3<u32>) {
+@compute @workgroup_size(16, 16, 1)
+fn cs_shallow_integrate_velocity(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let tile_origin_x = i32(wid.x * 16u) - 1;
+    let tile_origin_y = i32(wid.y * 16u) - 1;
+    let t_c = (lid.y + 1u) * 18u + (lid.x + 1u);
+    let c_idx = idx_clamped(i32(gid.x), i32(gid.y));
+    wg_state[t_c] = state_in[c_idx];
+    wg_ground[t_c] = ground_cm[c_idx];
+    if (lidx < 68u) {
+        var hx: u32 = 0u;
+        var hy: u32 = 0u;
+        if (lidx < 18u) {
+            hx = lidx;
+            hy = 0u;
+        } else if (lidx < 36u) {
+            hx = lidx - 18u;
+            hy = 17u;
+        } else if (lidx < 52u) {
+            hx = 0u;
+            hy = lidx - 35u;
+        } else {
+            hx = 17u;
+            hy = lidx - 51u;
+        }
+        let h_idx = idx_clamped(tile_origin_x + i32(hx), tile_origin_y + i32(hy));
+        let h_slot = hy * 18u + hx;
+        wg_state[h_slot] = state_in[h_idx];
+        wg_ground[h_slot] = ground_cm[h_idx];
+    }
+    workgroupBarrier();
+
     if (gid.x >= u.dims.x || gid.y >= u.dims.y) {
         return;
     }
-    let ix = i32(gid.x);
-    let iy = i32(gid.y);
     let ic = gid.y * u.dims.x + gid.x;
-    let ir = idx_clamped(ix + 1, iy);
-    let ib = idx_clamped(ix, iy + 1);
-    let il = idx_clamped(ix - 1, iy);
-    let it = idx_clamped(ix, iy - 1);
+    let t_r = t_c + 1u;
+    let t_b = t_c + 18u;
+    let t_l = t_c - 1u;
+    let t_t = t_c - 18u;
 
-    let s_c = state_in[ic];
-    let s_r = state_in[ir];
-    let s_b = state_in[ib];
-    let s_l = state_in[il];
-    let s_t = state_in[it];
+    let s_c = wg_state[t_c];
+    let s_r = wg_state[t_r];
+    let s_b = wg_state[t_b];
+    let s_l = wg_state[t_l];
+    let s_t = wg_state[t_t];
 
     let max_h = max(max(s_c.z, s_r.z), s_b.z);
     let h_c = max(s_c.z, 0.0);
@@ -868,11 +967,11 @@ fn cs_shallow_integrate_velocity(@builtin(global_invocation_id) gid: vec3<u32>) 
     let h_t = max(s_t.z, 0.0);
 
     // Ground elevation G = -Ground.r, total surface elevation H = G + max(h, 0)
-    let hc_surf = -ground_cm[ic] + h_c;
-    let hr_surf = -ground_cm[ir] + h_r;
-    let hb_surf = -ground_cm[ib] + h_b;
-    let hl_surf = -ground_cm[il] + h_l;
-    let ht_surf = -ground_cm[it] + h_t;
+    let hc_surf = -wg_ground[t_c] + h_c;
+    let hr_surf = -wg_ground[t_r] + h_r;
+    let hb_surf = -wg_ground[t_b] + h_b;
+    let hl_surf = -wg_ground[t_l] + h_l;
+    let ht_surf = -wg_ground[t_t] + h_t;
 
     let inv_scale_z = u.grid_dt.w;
     let dH = (vec2<f32>(hc_surf) - vec2<f32>(hr_surf, hb_surf)) * inv_scale_z;
@@ -1074,6 +1173,7 @@ fn cs_height_wet_update(@builtin(global_invocation_id) gid: vec3<u32>) {
 /// Hardware `wgpu 30` implementation of the exact UE 5.9 FluidFlux GPU solver.
 #[derive(Debug)]
 pub struct FluidFluxExactGpu {
+    device: wgpu::Device,
     config: FluidFluxExactConfig,
     uniform_buf: wgpu::Buffer,
     ground_buf: wgpu::Buffer,
@@ -1087,11 +1187,13 @@ pub struct FluidFluxExactGpu {
     wet_pong_buf: wgpu::Buffer,
     wet_ping_is_current: bool,
     modifiers_buf: wgpu::Buffer,
-    stamp_rgba_buf: wgpu::Buffer,
-    stamp_alpha_buf: wgpu::Buffer,
+    dummy_stamp_buf: wgpu::Buffer,
+    stamp_rgba_buf: Option<wgpu::Buffer>,
+    stamp_alpha_buf: Option<wgpu::Buffer>,
     has_exact_stamp: bool,
     active_modifiers: Vec<FluxExactModifier>,
 
+    sim_bgl: wgpu::BindGroupLayout,
     height_pipeline: wgpu::ComputePipeline,
     modifier_pipeline: wgpu::ComputePipeline,
     velocity_pipeline: wgpu::ComputePipeline,
@@ -1188,17 +1290,12 @@ impl FluidFluxExactGpu {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
-        let zero_stamp_rgba = vec![[0.0f32; 4]; cell_count];
-        let stamp_rgba_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("fluid_flux_exact_stamp_rgba"),
-            contents: bytemuck::cast_slice(&zero_stamp_rgba),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
-        let zero_stamp_alpha = vec![0.0f32; cell_count];
-        let stamp_alpha_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("fluid_flux_exact_stamp_alpha"),
-            contents: bytemuck::cast_slice(&zero_stamp_alpha),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        // Tiny 16-byte dummy stamp buffer bound until `set_exact_stamp` is actually invoked.
+        let dummy_stamp_rgba = [0.0f32; 4];
+        let dummy_stamp_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fluid_flux_exact_dummy_stamp"),
+            contents: bytemuck::cast_slice(&dummy_stamp_rgba),
+            usage: wgpu::BufferUsages::STORAGE,
         });
 
         let sim_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1228,12 +1325,16 @@ impl FluidFluxExactGpu {
             immediate_size: 0,
         });
 
+        let no_wg_zero = wgpu::PipelineCompilationOptions {
+            zero_initialize_workgroup_memory: false,
+            ..Default::default()
+        };
         let height_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("fluid_flux_exact_cs_height"),
             layout: Some(&sim_pl),
             module: &sim_shader,
             entry_point: Some("cs_shallow_integrate_height"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            compilation_options: no_wg_zero.clone(),
             cache: None,
         });
         let modifier_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -1249,7 +1350,7 @@ impl FluidFluxExactGpu {
             layout: Some(&sim_pl),
             module: &sim_shader,
             entry_point: Some("cs_shallow_integrate_velocity"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            compilation_options: no_wg_zero,
             cache: None,
         });
 
@@ -1277,47 +1378,30 @@ impl FluidFluxExactGpu {
             cache: None,
         });
 
-        let make_sim_bg = |label, in_buf: &wgpu::Buffer, out_buf: &wgpu::Buffer| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &sim_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uniform_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: ground_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: in_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: out_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: modifiers_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: stamp_rgba_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: stamp_alpha_buf.as_entire_binding(),
-                    },
-                ],
-            })
-        };
-
-        let bg_vel_to_height =
-            make_sim_bg("fluid_flux_exact_bg_v2h", &vel_state_buf, &height_state_buf);
-        let bg_height_to_vel =
-            make_sim_bg("fluid_flux_exact_bg_h2v", &height_state_buf, &vel_state_buf);
+        let bg_vel_to_height = Self::build_sim_bg(
+            device,
+            &sim_bgl,
+            "fluid_flux_exact_bg_v2h",
+            &uniform_buf,
+            &ground_buf,
+            &vel_state_buf,
+            &height_state_buf,
+            &modifiers_buf,
+            &dummy_stamp_buf,
+            &dummy_stamp_buf,
+        );
+        let bg_height_to_vel = Self::build_sim_bg(
+            device,
+            &sim_bgl,
+            "fluid_flux_exact_bg_h2v",
+            &uniform_buf,
+            &ground_buf,
+            &height_state_buf,
+            &vel_state_buf,
+            &modifiers_buf,
+            &dummy_stamp_buf,
+            &dummy_stamp_buf,
+        );
 
         let make_wet_bg = |label, prev: &wgpu::Buffer, next: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1354,6 +1438,7 @@ impl FluidFluxExactGpu {
             make_wet_bg("fluid_flux_exact_bg_wet_q2p", &wet_pong_buf, &wet_ping_buf);
 
         Ok(Self {
+            device: device.clone(),
             config,
             uniform_buf,
             ground_buf,
@@ -1363,10 +1448,12 @@ impl FluidFluxExactGpu {
             wet_pong_buf,
             wet_ping_is_current: true,
             modifiers_buf,
-            stamp_rgba_buf,
-            stamp_alpha_buf,
+            dummy_stamp_buf,
+            stamp_rgba_buf: None,
+            stamp_alpha_buf: None,
             has_exact_stamp: false,
             active_modifiers: Vec::new(),
+            sim_bgl,
             height_pipeline,
             modifier_pipeline,
             velocity_pipeline,
@@ -1379,6 +1466,79 @@ impl FluidFluxExactGpu {
             iteration_debt_s: 0.0,
             erosion_state: None,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_sim_bg(
+        device: &wgpu::Device,
+        sim_bgl: &wgpu::BindGroupLayout,
+        label: &str,
+        uniform_buf: &wgpu::Buffer,
+        ground_buf: &wgpu::Buffer,
+        in_buf: &wgpu::Buffer,
+        out_buf: &wgpu::Buffer,
+        modifiers_buf: &wgpu::Buffer,
+        stamp_rgba_buf: &wgpu::Buffer,
+        stamp_alpha_buf: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: sim_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: ground_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: in_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: out_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: modifiers_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: stamp_rgba_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: stamp_alpha_buf.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
+    /// Total GPU buffer memory currently allocated by this solver in bytes.
+    #[must_use]
+    pub fn allocated_vram_bytes(&self) -> usize {
+        let mut total = self.uniform_buf.size()
+            + self.ground_buf.size()
+            + self.height_state_buf.size()
+            + self.vel_state_buf.size()
+            + self.wet_ping_buf.size()
+            + self.wet_pong_buf.size()
+            + self.modifiers_buf.size()
+            + self.dummy_stamp_buf.size();
+        if let Some(b) = &self.stamp_rgba_buf {
+            total += b.size();
+        }
+        if let Some(b) = &self.stamp_alpha_buf {
+            total += b.size();
+        }
+        let erosion = self
+            .erosion_state
+            .as_ref()
+            .map_or(0, FluxSedimentErosionState::allocated_vram_bytes);
+        (total as usize) + erosion
     }
 
     /// Access solver configuration.
@@ -1474,6 +1634,9 @@ impl FluidFluxExactGpu {
     }
 
     /// Upload an exact per-cell modifier stamp (`rgba`, `alpha`) for 1:1 UE 5.9 map replay.
+    ///
+    /// Lazily allocates the full-grid stamp buffers on first invocation so normal simulation
+    /// grids without exact stamps save `5.00 MiB` at `1024×256`.
     pub fn set_exact_stamp(
         &mut self,
         queue: &wgpu::Queue,
@@ -1483,8 +1646,51 @@ impl FluidFluxExactGpu {
         let n = (self.config.width * self.config.height) as usize;
         assert_eq!(rgba.len(), n);
         assert_eq!(alpha.len(), n);
-        queue.write_buffer(&self.stamp_rgba_buf, 0, bytemuck::cast_slice(rgba));
-        queue.write_buffer(&self.stamp_alpha_buf, 0, bytemuck::cast_slice(alpha));
+        if let (Some(rgba_buf), Some(alpha_buf)) = (&self.stamp_rgba_buf, &self.stamp_alpha_buf) {
+            queue.write_buffer(rgba_buf, 0, bytemuck::cast_slice(rgba));
+            queue.write_buffer(alpha_buf, 0, bytemuck::cast_slice(alpha));
+        } else {
+            let rgba_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("fluid_flux_exact_stamp_rgba"),
+                    contents: bytemuck::cast_slice(rgba),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                });
+            let alpha_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("fluid_flux_exact_stamp_alpha"),
+                    contents: bytemuck::cast_slice(alpha),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                });
+            self.bg_vel_to_height = Self::build_sim_bg(
+                &self.device,
+                &self.sim_bgl,
+                "fluid_flux_exact_bg_v2h",
+                &self.uniform_buf,
+                &self.ground_buf,
+                &self.vel_state_buf,
+                &self.height_state_buf,
+                &self.modifiers_buf,
+                &rgba_buf,
+                &alpha_buf,
+            );
+            self.bg_height_to_vel = Self::build_sim_bg(
+                &self.device,
+                &self.sim_bgl,
+                "fluid_flux_exact_bg_h2v",
+                &self.uniform_buf,
+                &self.ground_buf,
+                &self.height_state_buf,
+                &self.vel_state_buf,
+                &self.modifiers_buf,
+                &rgba_buf,
+                &alpha_buf,
+            );
+            self.stamp_rgba_buf = Some(rgba_buf);
+            self.stamp_alpha_buf = Some(alpha_buf);
+        }
         self.has_exact_stamp = true;
         self.upload_uniforms(queue, 0.0);
     }
@@ -1506,9 +1712,16 @@ impl FluidFluxExactGpu {
         )
     }
 
+    fn workgroups_16(&self) -> (u32, u32) {
+        (
+            self.config.width.div_ceil(TILE_WORKGROUP_DIM),
+            self.config.height.div_ceil(TILE_WORKGROUP_DIM),
+        )
+    }
+
     /// Encode ONLY `cs_shallow_integrate_height` (`vel_state_buf` → `height_state_buf`).
     pub fn encode_integrate_height(&self, encoder: &mut wgpu::CommandEncoder) {
-        let (gx, gy) = self.workgroups();
+        let (gx, gy) = self.workgroups_16();
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("fluid_flux_exact_integrate_height"),
             timestamp_writes: None,
@@ -1535,7 +1748,7 @@ impl FluidFluxExactGpu {
 
     /// Encode ONLY `cs_shallow_integrate_velocity` (`height_state_buf` → `vel_state_buf`).
     pub fn encode_integrate_velocity(&self, encoder: &mut wgpu::CommandEncoder) {
-        let (gx, gy) = self.workgroups();
+        let (gx, gy) = self.workgroups_16();
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("fluid_flux_exact_integrate_velocity"),
             timestamp_writes: None,
@@ -3244,6 +3457,10 @@ impl FluxSedimentErosionState {
             &self.sed_pong_buf
         }
     }
+
+    fn allocated_vram_bytes(&self) -> usize {
+        (self.uniform_buf.size() + self.sed_ping_buf.size() + self.sed_pong_buf.size()) as usize
+    }
 }
 
 // ============================================================================
@@ -3911,32 +4128,157 @@ struct FluxNormalMapUniforms {
 @group(0) @binding(1) var flux_state_tex: texture_2d<f32>;
 @group(0) @binding(2) var normal_out: texture_storage_2d<rgba16float, write>;
 
+// 12x12 cooperative input tile: (height, is_wet_f, depth_m, 0.0)
+var<workgroup> wg_norm_raw: array<vec4<f32>, 144>;
+// 12x10 horizontal [1, 2, 1]/4 intermediate tile: (h_horiz, is_wet_f)
+var<workgroup> wg_norm_horiz: array<vec2<f32>, 120>;
+// 10x10 separable 3x3 Gaussian smoothed tile: (h_smooth, is_wet_f)
+var<workgroup> wg_norm_smooth: array<vec2<f32>, 100>;
+
 @compute @workgroup_size(8, 8, 1)
-fn cs_generate_normal_map(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= u.dims.x || gid.y >= u.dims.y) {
+fn cs_generate_normal_map(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let out_dims = vec2<i32>(i32(u.dims.x), i32(u.dims.y));
+    let state_dims = vec2<i32>(textureDimensions(flux_state_tex, 0));
+    let max_state = state_dims - vec2<i32>(1, 1);
+    let same_dims = all(out_dims == state_dims);
+
+    if (same_dims) {
+        // 1. Cooperatively load 12x12 (height, wet, depth_m) shared tile (2.25 fetches/thread).
+        let base_x = i32(wid.x * 8u) - 2;
+        let base_y = i32(wid.y * 8u) - 2;
+        for (var t = lidx; t < 144u; t = t + 64u) {
+            let ty = i32(t / 12u);
+            let tx = i32(t - u32(ty) * 12u);
+            let sp = clamp(vec2<i32>(base_x + tx, base_y + ty), vec2<i32>(0, 0), max_state);
+            let s = textureLoad(flux_state_tex, sp, 0);
+            let d_m = max(s.g, 0.0);
+            let wet_f = select(0.0, 1.0, s.g > 0.015);
+            wg_norm_raw[t] = vec4<f32>(s.r + d_m, wet_f, d_m, 0.0);
+        }
+        workgroupBarrier();
+
+        // 2. Separable 1D horizontal [1, 2, 1]/4 blur over 12x10 interior columns.
+        for (var k = lidx; k < 120u; k = k + 64u) {
+            let hy = k / 10u;
+            let hx = k - hy * 10u;
+            let row_off = hy * 12u;
+            let c = wg_norm_raw[row_off + hx + 1u];
+            let l = wg_norm_raw[row_off + hx];
+            let r = wg_norm_raw[row_off + hx + 2u];
+            let hl = select(c.x, l.x, l.y > 0.5);
+            let hr = select(c.x, r.x, r.y > 0.5);
+            wg_norm_horiz[k] = vec2<f32>((hl + 2.0 * c.x + hr) * 0.25, c.y);
+        }
+        workgroupBarrier();
+
+        // 3. Separable 1D vertical [1, 2, 1]/4 blur into 10x10 smoothed height tile.
+        for (var k = lidx; k < 100u; k = k + 64u) {
+            let sy = k / 10u;
+            let sx = k - sy * 10u;
+            let m = wg_norm_horiz[(sy + 1u) * 10u + sx];
+            let tv = wg_norm_horiz[sy * 10u + sx];
+            let bv = wg_norm_horiz[(sy + 2u) * 10u + sx];
+            let ht = select(m.x, tv.x, tv.y > 0.5);
+            let hb = select(m.x, bv.x, bv.y > 0.5);
+            wg_norm_smooth[k] = vec2<f32>((ht + 2.0 * m.x + hb) * 0.25, m.y);
+        }
+        workgroupBarrier();
+
+        if (gid.x >= u.dims.x || gid.y >= u.dims.y) {
+            return;
+        }
+
+        let c_r = (lid.y + 2u) * 12u + (lid.x + 2u);
+        let s_c = wg_norm_raw[c_r];
+        let h_c = s_c.x;
+        let depth_m = s_c.z;
+        let packed_depth = clamp(depth_m * u.params.y, 0.0, 1.0);
+        if (s_c.y <= 0.5) {
+            textureStore(
+                normal_out,
+                vec2<i32>(i32(gid.x), i32(gid.y)),
+                vec4<f32>(0.5, 0.5, packed_depth, 0.0),
+            );
+            return;
+        }
+
+        // 4. Dry-isolated 8-tap Sobel on 10x10 smoothed tile & 12x12 raw tile (~6 FMAs).
+        let c_s = (lid.y + 1u) * 10u + (lid.x + 1u);
+        let st_tl = wg_norm_smooth[c_s - 11u];
+        let st_t  = wg_norm_smooth[c_s - 10u];
+        let st_tr = wg_norm_smooth[c_s - 9u];
+        let st_l  = wg_norm_smooth[c_s - 1u];
+        let st_r  = wg_norm_smooth[c_s + 1u];
+        let st_bl = wg_norm_smooth[c_s + 9u];
+        let st_b  = wg_norm_smooth[c_s + 10u];
+        let st_br = wg_norm_smooth[c_s + 11u];
+
+        let s_tl = select(h_c, st_tl.x, st_tl.y > 0.5);
+        let s_t  = select(h_c, st_t.x,  st_t.y > 0.5);
+        let s_tr = select(h_c, st_tr.x, st_tr.y > 0.5);
+        let s_l  = select(h_c, st_l.x,  st_l.y > 0.5);
+        let s_r  = select(h_c, st_r.x,  st_r.y > 0.5);
+        let s_bl = select(h_c, st_bl.x, st_bl.y > 0.5);
+        let s_b  = select(h_c, st_b.x,  st_b.y > 0.5);
+        let s_br = select(h_c, st_br.x, st_br.y > 0.5);
+
+        let dx = (s_tr + 2.0 * s_r + s_br) - (s_tl + 2.0 * s_l + s_bl);
+        let dy = (s_bl + 2.0 * s_b + s_br) - (s_tl + 2.0 * s_t + s_tr);
+
+        let rt_tl = wg_norm_raw[c_r - 13u];
+        let rt_t  = wg_norm_raw[c_r - 12u];
+        let rt_tr = wg_norm_raw[c_r - 11u];
+        let rt_l  = wg_norm_raw[c_r - 1u];
+        let rt_r  = wg_norm_raw[c_r + 1u];
+        let rt_bl = wg_norm_raw[c_r + 11u];
+        let rt_b  = wg_norm_raw[c_r + 12u];
+        let rt_br = wg_norm_raw[c_r + 13u];
+
+        let r_tl = select(h_c, rt_tl.x, rt_tl.y > 0.5);
+        let r_t  = select(h_c, rt_t.x,  rt_t.y > 0.5);
+        let r_tr = select(h_c, rt_tr.x, rt_tr.y > 0.5);
+        let r_l  = select(h_c, rt_l.x,  rt_l.y > 0.5);
+        let r_r  = select(h_c, rt_r.x,  rt_r.y > 0.5);
+        let r_bl = select(h_c, rt_bl.x, rt_bl.y > 0.5);
+        let r_b  = select(h_c, rt_b.x,  rt_b.y > 0.5);
+        let r_br = select(h_c, rt_br.x, rt_br.y > 0.5);
+
+        let dx_raw = (r_tr + 2.0 * r_r + r_br) - (r_tl + 2.0 * r_l + r_bl);
+        let dy_raw = (r_bl + 2.0 * r_b + r_br) - (r_tl + 2.0 * r_t + r_tr);
+
+        let grad_scale = -0.25 * u.params.x / max(u.params.z, 0.05);
+        let grad_smooth = vec2<f32>(dx, dy) * grad_scale;
+        let grad_raw = vec2<f32>(dx_raw, dy_raw) * grad_scale;
+        let chute_keep = 0.50 * smoothstep(0.40, 1.25, length(grad_smooth));
+        let grad = mix(grad_smooth, grad_raw, chute_keep);
+        let n = normalize(vec3<f32>(grad.x, 1.0, grad.y));
+        let enc_rg = n.xz / sqrt(max(n.y * 8.0 + 8.0, 1e-6)) + vec2<f32>(0.5, 0.5);
+        textureStore(
+            normal_out,
+            vec2<i32>(i32(gid.x), i32(gid.y)),
+            vec4<f32>(enc_rg.x, enc_rg.y, packed_depth, 1.0),
+        );
         return;
     }
 
-    let out_dims = vec2<i32>(i32(u.dims.x), i32(u.dims.y));
-    let state_dims = vec2<i32>(textureDimensions(flux_state_tex, 0));
-    let same_dims = all(out_dims == state_dims);
-    let p_c = select(
-        clamp(
-            vec2<i32>(floor((vec2<f32>(gid.xy) + vec2<f32>(0.5, 0.5)) / vec2<f32>(out_dims) * vec2<f32>(state_dims))),
-            vec2<i32>(0, 0),
-            state_dims - vec2<i32>(1, 1),
-        ),
-        vec2<i32>(i32(gid.x), i32(gid.y)),
-        same_dims,
+    if (gid.x >= u.dims.x || gid.y >= u.dims.y) {
+        return;
+    }
+    let p_c = clamp(
+        vec2<i32>(floor((vec2<f32>(gid.xy) + vec2<f32>(0.5, 0.5)) / vec2<f32>(out_dims) * vec2<f32>(state_dims))),
+        vec2<i32>(0, 0),
+        max_state,
     );
-
     let s_c = textureLoad(flux_state_tex, p_c, 0);
     let depth_m = max(s_c.g, 0.0);
     let wet_mask = select(0.0, 1.0, depth_m > 0.015);
     let packed_depth = clamp(depth_m * u.params.y, 0.0, 1.0);
-
     if (wet_mask <= 0.5) {
-        // Dry terrain / rock cell: emit flat Y-up spheremap (0.5, 0.5) with wet_mask = 0.0.
         textureStore(
             normal_out,
             vec2<i32>(i32(gid.x), i32(gid.y)),
@@ -3946,13 +4288,8 @@ fn cs_generate_normal_map(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let h_c = s_c.r + depth_m;
-
-    // Pre-load the 5x5 local neighborhood (2-ring stencil) with dry-rock isolation so each of the
-    // 8 Sobel taps receives a 3x3 Gaussian [1,2,1; 2,4,2; 1,2,1]/16 pre-smoothed surface height,
-    // suppressing 1-texel SWE height / f16 quantization chatter in calm plunge pools.
     var h_grid: array<f32, 25>;
     var wet_bits: u32 = 0u;
-    let max_state = state_dims - vec2<i32>(1, 1);
     for (var oy: i32 = -2; oy <= 2; oy = oy + 1) {
         for (var ox: i32 = -2; ox <= 2; ox = ox + 1) {
             let sp = clamp(p_c + vec2<i32>(ox, oy), vec2<i32>(0, 0), max_state);
@@ -3966,7 +4303,6 @@ fn cs_generate_normal_map(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // M_GenerateNormalMap.hlsl:97-103 (MF_NormalSobel3): right-minus-left & bottom-minus-top * -0.25.
     var dx = 0.0;
     var dy = 0.0;
     var dx_raw = 0.0;
@@ -4005,13 +4341,9 @@ fn cs_generate_normal_map(@builtin(global_invocation_id) gid: vec3<u32>) {
     let grad_scale = -0.25 * u.params.x / max(u.params.z, 0.05);
     let grad_smooth = vec2<f32>(dx, dy) * grad_scale;
     let grad_raw = vec2<f32>(dx_raw, dy_raw) * grad_scale;
-    // Preserve crisp steep-chute waterfall normals (> 22 deg macro slope) while using full 3x3
-    // Gaussian pre-smoothing across calm pools and gentle waves.
     let chute_keep = 0.50 * smoothstep(0.40, 1.25, length(grad_smooth));
     let grad = mix(grad_smooth, grad_raw, chute_keep);
     let n = normalize(vec3<f32>(grad.x, 1.0, grad.y));
-
-    // M_GenerateNormalMap.hlsl:104-108 (MF_EncodeNormal): Lambert Azimuthal / Crytek Spheremap.
     let enc_rg = n.xz / sqrt(max(n.y * 8.0 + 8.0, 1e-6)) + vec2<f32>(0.5, 0.5);
     textureStore(
         normal_out,
@@ -4036,7 +4368,9 @@ pub struct FluxNormalMapGpu {
     normal_view: wgpu::TextureView,
     bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
+    bound_state_view: Option<wgpu::TextureView>,
     bound_state_bg: Option<wgpu::BindGroup>,
+    bg_cache: Mutex<Vec<(wgpu::TextureView, wgpu::BindGroup)>>,
 }
 
 impl FluxNormalMapGpu {
@@ -4094,7 +4428,10 @@ impl FluxNormalMapGpu {
             layout: Some(&pl),
             module: &shader,
             entry_point: Some("cs_generate_normal_map"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
+            },
             cache: None,
         });
 
@@ -4107,8 +4444,27 @@ impl FluxNormalMapGpu {
             normal_view,
             bgl,
             pipeline,
+            bound_state_view: None,
             bound_state_bg: None,
+            bg_cache: Mutex::new(Vec::with_capacity(4)),
         })
+    }
+
+    fn get_or_create_cached_bg(
+        &self,
+        device: &wgpu::Device,
+        flux_state_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        let mut cache = self.bg_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, bg)) = cache.iter().find(|(v, _)| v == flux_state_view) {
+            return bg.clone();
+        }
+        let bg = self.create_bind_group_for_state(device, flux_state_view);
+        if cache.len() >= 4 {
+            cache.remove(0);
+        }
+        cache.push((flux_state_view.clone(), bg.clone()));
+        bg
     }
 
     /// Create a reusable bind group binding `flux_state_view` (`Rgba16Float`) to this pass.
@@ -4141,7 +4497,13 @@ impl FluxNormalMapGpu {
     /// Cache the live SWE `flux_state_view` (`Rgba16Float`) so [`Self::encode_generate`] runs
     /// with zero per-frame bind group allocations.
     pub fn bind_state(&mut self, device: &wgpu::Device, flux_state_view: &wgpu::TextureView) {
-        self.bound_state_bg = Some(self.create_bind_group_for_state(device, flux_state_view));
+        if self.bound_state_view.as_ref() == Some(flux_state_view) && self.bound_state_bg.is_some()
+        {
+            return;
+        }
+        let bg = self.get_or_create_cached_bg(device, flux_state_view);
+        self.bound_state_view = Some(flux_state_view.clone());
+        self.bound_state_bg = Some(bg);
     }
 
     /// Override the depth packing multiplier `b = clamp(depth_m * height_scale, 0.0, 1.0)`
@@ -4186,7 +4548,7 @@ impl FluxNormalMapGpu {
     }
 
     /// Encode the Sobel normal generation pass directly from an externally provided
-    /// `flux_state_view` without requiring `&mut self`.
+    /// `flux_state_view` without requiring `&mut self` (cached by view ID).
     pub fn encode_generate_from_state(
         &self,
         device: &wgpu::Device,
@@ -4196,7 +4558,7 @@ impl FluxNormalMapGpu {
         normal_scale: f32,
         cell_size_m: f32,
     ) {
-        let bg = self.create_bind_group_for_state(device, flux_state_view);
+        let bg = self.get_or_create_cached_bg(device, flux_state_view);
         self.encode_generate_with_bg(
             queue,
             encoder,
@@ -4643,7 +5005,9 @@ pub struct FluxCausticsGpu {
     generate_pipeline: wgpu::ComputePipeline,
     process_pipeline: wgpu::ComputePipeline,
     default_generate_bg: wgpu::BindGroup,
+    bound_normal_view: Option<wgpu::TextureView>,
     bound_normal_bg: Option<wgpu::BindGroup>,
+    bg_cache: Mutex<Vec<(wgpu::TextureView, wgpu::BindGroup)>>,
     process_bg: wgpu::BindGroup,
 }
 
@@ -4743,12 +5107,16 @@ impl FluxCausticsGpu {
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
+        let caustics_opts = wgpu::PipelineCompilationOptions {
+            zero_initialize_workgroup_memory: false,
+            ..Default::default()
+        };
         let generate_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("flux_caustics_cs_generate"),
             layout: Some(&pl),
             module: &shader,
             entry_point: Some("cs_caustics_generate"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            compilation_options: caustics_opts.clone(),
             cache: None,
         });
         let process_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -4756,7 +5124,7 @@ impl FluxCausticsGpu {
             layout: Some(&pl),
             module: &shader,
             entry_point: Some("cs_caustics_process"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            compilation_options: caustics_opts,
             cache: None,
         });
 
@@ -4796,9 +5164,28 @@ impl FluxCausticsGpu {
             generate_pipeline,
             process_pipeline,
             default_generate_bg,
+            bound_normal_view: None,
             bound_normal_bg: None,
+            bg_cache: Mutex::new(Vec::with_capacity(4)),
             process_bg,
         })
+    }
+
+    fn get_or_create_cached_bg(
+        &self,
+        device: &wgpu::Device,
+        normal_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        let mut cache = self.bg_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, bg)) = cache.iter().find(|(v, _)| v == normal_view) {
+            return bg.clone();
+        }
+        let bg = self.create_bind_group_for_normal_map(device, normal_view);
+        if cache.len() >= 4 {
+            cache.remove(0);
+        }
+        cache.push((normal_view.clone(), bg.clone()));
+        bg
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4863,12 +5250,18 @@ impl FluxCausticsGpu {
     /// Bind the live water normal map (`FluxNormalMapGpu::normal_view`) for zero-allocation
     /// per-frame caustics evaluation via [`Self::encode_step`].
     pub fn bind_normal_map(&mut self, device: &wgpu::Device, normal_view: &wgpu::TextureView) {
-        self.bound_normal_bg = Some(self.create_bind_group_for_normal_map(device, normal_view));
+        if self.bound_normal_view.as_ref() == Some(normal_view) && self.bound_normal_bg.is_some() {
+            return;
+        }
+        let bg = self.get_or_create_cached_bg(device, normal_view);
+        self.bound_normal_view = Some(normal_view.clone());
+        self.bound_normal_bg = Some(bg);
     }
 
     /// Clear any bound normal map and fall back to smooth calm-lagoon wavelets mode.
     pub fn clear_normal_map(&mut self) {
         let _ = &self.dummy_normal_view;
+        self.bound_normal_view = None;
         self.bound_normal_bg = None;
     }
 
@@ -4907,7 +5300,7 @@ impl FluxCausticsGpu {
         }
     }
 
-    /// Encode Pass 1 + Pass 2 directly against `normal_view` without mutating `self`.
+    /// Encode Pass 1 + Pass 2 directly against `normal_view` without mutating `self` (cached by view ID).
     pub fn encode_step_from_normal_map(
         &self,
         device: &wgpu::Device,
@@ -4919,7 +5312,7 @@ impl FluxCausticsGpu {
         focal_depth_m: f32,
         intensity: f32,
     ) {
-        let bg = self.create_bind_group_for_normal_map(device, normal_view);
+        let bg = self.get_or_create_cached_bg(device, normal_view);
         self.encode_step_with_bg(
             queue,
             encoder,

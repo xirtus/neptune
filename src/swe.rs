@@ -21,6 +21,8 @@
 //!   continuous waterfall/river sources, and coastal wave-maker boundary surges directly into
 //!   the active GPU cell buffer.
 
+use std::sync::Mutex;
+
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
@@ -40,6 +42,8 @@ pub const MAX_BATCHED_FLUX_IMPULSES: usize = 8;
 
 /// Compute workgroup X/Y dimension (`8×8 = 64` threads per workgroup).
 const WORKGROUP_DIM: u32 = 8;
+/// Tiled shallow-water compute workgroup X/Y dimension (`16×16 = 256` threads with `18×18` shared halo).
+const TILE_WORKGROUP_DIM: u32 = 16;
 
 // ============================================================================
 // 1. Configuration & GPU-Shared Data Structures
@@ -1111,8 +1115,19 @@ struct FluxImpulseBatch {
 @group(0) @binding(5) var<uniform> u_impulse: FluxImpulse;
 @group(0) @binding(6) var<storage, read> u_impulse_batch: FluxImpulseBatch;
 
+// Shared 18x18 halo tiles packed as vec4<f32> / vec2<f32> (12.6 KiB max, zero struct unpack overhead).
+var<workgroup> wg_cell_a: array<vec4<f32>, 324>; // [terrain_height, water_depth, vel_x, vel_z]
+var<workgroup> wg_cell_b: array<vec2<f32>, 324>; // [foam_density, obstacle_mask]
+var<workgroup> wg_pipes: array<vec4<f32>, 324>;  // [flux_left, flux_right, flux_top, flux_bottom]
+
 fn cell_index(x: u32, z: u32, w: u32) -> u32 {
     return z * w + x;
+}
+
+fn cell_index_clamped(x: i32, z: i32, w: u32, h: u32) -> u32 {
+    let cx = u32(clamp(x, 0, i32(w) - 1));
+    let cz = u32(clamp(z, 0, i32(h) - 1));
+    return cz * w + cx;
 }
 
 fn is_solid(c: FluxCell) -> bool {
@@ -1147,11 +1162,43 @@ fn sample_foam_bilinear(px: f32, pz: f32, w: u32, h: u32) -> f32 {
 
 // ----------------------------------------------------------------------------
 // Pass 1: 4-way virtual pipe outflow integration with strict CFL conservation
+//         (16x16 workgroup with 18x18 shared-memory halo tile)
 // ----------------------------------------------------------------------------
-@compute @workgroup_size(8, 8, 1)
-fn cs_flux_pipes(@builtin(global_invocation_id) gid: vec3<u32>) {
+@compute @workgroup_size(16, 16, 1)
+fn cs_flux_pipes(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
     let w = u_flux.dims.x;
     let h = u_flux.dims.y;
+    let tile_origin_x = i32(wid.x * 16u) - 1;
+    let tile_origin_z = i32(wid.y * 16u) - 1;
+    let t_c = (lid.y + 1u) * 18u + (lid.x + 1u);
+    let c_load = cells_in[cell_index_clamped(i32(gid.x), i32(gid.y), w, h)];
+    wg_cell_a[t_c] = vec4<f32>(c_load.terrain_height, c_load.water_depth, c_load.obstacle_mask, 0.0);
+    if (lidx < 68u) {
+        var hx: u32 = 0u;
+        var hz: u32 = 0u;
+        if (lidx < 18u) {
+            hx = lidx;
+            hz = 0u;
+        } else if (lidx < 36u) {
+            hx = lidx - 18u;
+            hz = 17u;
+        } else if (lidx < 52u) {
+            hx = 0u;
+            hz = lidx - 35u;
+        } else {
+            hx = 17u;
+            hz = lidx - 51u;
+        }
+        let h_load = cells_in[cell_index_clamped(tile_origin_x + i32(hx), tile_origin_z + i32(hz), w, h)];
+        wg_cell_a[hz * 18u + hx] = vec4<f32>(h_load.terrain_height, h_load.water_depth, h_load.obstacle_mask, 0.0);
+    }
+    workgroupBarrier();
+
     if (gid.x >= w || gid.y >= h) {
         return;
     }
@@ -1159,9 +1206,12 @@ fn cs_flux_pipes(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x = gid.x;
     let z = gid.y;
     let idx = cell_index(x, z, w);
-    let c = cells_in[idx];
+    let ca = wg_cell_a[t_c];
+    let c_terrain = ca.x;
+    let c_depth = ca.y;
+    let c_solid = ca.z >= 0.5;
 
-    if (is_solid(c) || c.water_depth <= 0.0) {
+    if (c_solid || c_depth <= 0.0) {
         pipes_out[idx] = FluxPipes(0.0, 0.0, 0.0, 0.0);
         return;
     }
@@ -1170,24 +1220,21 @@ fn cs_flux_pipes(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dt = u_flux.sim_params.y;
     let gravity = u_flux.sim_params.z;
     let bed_friction = u_flux.advect_params.y;
-    let h_fric = max(c.water_depth, 0.04);
+    let h_fric = max(c_depth, 0.04);
     let damping = exp(-(u_flux.sim_params.w + bed_friction / h_fric) * dt);
     let max_vel = u_flux.wet_params.x;
     let cell_area = dx * dx;
 
     let prev = pipes_in[idx];
-    let head_c = c.terrain_height + c.water_depth;
-    // Maximum per-pipe volumetric flux from velocity clamp (before K conservation scaling)
-    let max_pipe_flux = max_vel * dx * max(c.water_depth, 0.05);
+    let head_c = c_terrain + c_depth;
+    let max_pipe_flux = max_vel * dx * max(c_depth, 0.05);
 
     var f_left = 0.0;
     if (x > 0u) {
-        let n = cells_in[cell_index(x - 1u, z, w)];
-        if (!is_solid(n)) {
-            let head_n = n.terrain_height + n.water_depth;
-            let dh = head_c - head_n;
-            let h_face = max(0.5 * (c.water_depth + n.water_depth), 0.02);
-            // Cross-sectional area A = dx * h_face, pipe length l = dx => A / l = h_face (units: m^3/s)
+        let n = wg_cell_a[t_c - 1u];
+        if (n.z < 0.5) {
+            let dh = head_c - (n.x + n.y);
+            let h_face = max(0.5 * (c_depth + n.y), 0.02);
             let raw = prev.flux_left * damping + dt * gravity * h_face * dh;
             f_left = clamp(raw, 0.0, max_pipe_flux);
         }
@@ -1195,11 +1242,10 @@ fn cs_flux_pipes(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var f_right = 0.0;
     if (x + 1u < w) {
-        let n = cells_in[cell_index(x + 1u, z, w)];
-        if (!is_solid(n)) {
-            let head_n = n.terrain_height + n.water_depth;
-            let dh = head_c - head_n;
-            let h_face = max(0.5 * (c.water_depth + n.water_depth), 0.02);
+        let n = wg_cell_a[t_c + 1u];
+        if (n.z < 0.5) {
+            let dh = head_c - (n.x + n.y);
+            let h_face = max(0.5 * (c_depth + n.y), 0.02);
             let raw = prev.flux_right * damping + dt * gravity * h_face * dh;
             f_right = clamp(raw, 0.0, max_pipe_flux);
         }
@@ -1207,11 +1253,10 @@ fn cs_flux_pipes(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var f_top = 0.0;
     if (z > 0u) {
-        let n = cells_in[cell_index(x, z - 1u, w)];
-        if (!is_solid(n)) {
-            let head_n = n.terrain_height + n.water_depth;
-            let dh = head_c - head_n;
-            let h_face = max(0.5 * (c.water_depth + n.water_depth), 0.02);
+        let n = wg_cell_a[t_c - 18u];
+        if (n.z < 0.5) {
+            let dh = head_c - (n.x + n.y);
+            let h_face = max(0.5 * (c_depth + n.y), 0.02);
             let raw = prev.flux_top * damping + dt * gravity * h_face * dh;
             f_top = clamp(raw, 0.0, max_pipe_flux);
         }
@@ -1219,22 +1264,19 @@ fn cs_flux_pipes(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var f_bottom = 0.0;
     if (z + 1u < h) {
-        let n = cells_in[cell_index(x, z + 1u, w)];
-        if (!is_solid(n)) {
-            let head_n = n.terrain_height + n.water_depth;
-            let dh = head_c - head_n;
-            let h_face = max(0.5 * (c.water_depth + n.water_depth), 0.02);
+        let n = wg_cell_a[t_c + 18u];
+        if (n.z < 0.5) {
+            let dh = head_c - (n.x + n.y);
+            let h_face = max(0.5 * (c_depth + n.y), 0.02);
             let raw = prev.flux_bottom * damping + dt * gravity * h_face * dh;
             f_bottom = clamp(raw, 0.0, max_pipe_flux);
         }
     }
 
-    // Strict CFL volume-conservation scaling factor:
-    // K = min(1.0, depth * cell_area / (outflow_sum * dt))
     let outflow_sum = f_left + f_right + f_top + f_bottom;
     var k_scale = 0.0;
     if (outflow_sum > 1e-8) {
-        k_scale = min(1.0, (c.water_depth * cell_area) / (outflow_sum * dt));
+        k_scale = min(1.0, (c_depth * cell_area) / (outflow_sum * dt));
     }
 
     pipes_out[idx] = FluxPipes(
@@ -1279,11 +1321,52 @@ fn mf_damp_wave_axis(u_in: f32, u_l: f32, u_r: f32, total_slope: f32) -> f32 {
 
 // ----------------------------------------------------------------------------
 // Pass 2: Depth & velocity integration, wet-sand drain, breaking crest & foam
+//         (16x16 workgroup with 18x18 shared-memory cell & pipe halo tiles)
 // ----------------------------------------------------------------------------
-@compute @workgroup_size(8, 8, 1)
-fn cs_flux_height_velocity(@builtin(global_invocation_id) gid: vec3<u32>) {
+@compute @workgroup_size(16, 16, 1)
+fn cs_flux_height_velocity(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
     let w = u_flux.dims.x;
     let h = u_flux.dims.y;
+    let tile_origin_x = i32(wid.x * 16u) - 1;
+    let tile_origin_z = i32(wid.y * 16u) - 1;
+    let t_c = (lid.y + 1u) * 18u + (lid.x + 1u);
+    let c_idx = cell_index_clamped(i32(gid.x), i32(gid.y), w, h);
+    let c = cells_in[c_idx];
+    let p_load = pipes_in[c_idx];
+    wg_cell_a[t_c] = vec4<f32>(c.terrain_height, c.water_depth, c.vel_x, c.vel_z);
+    wg_cell_b[t_c] = vec2<f32>(c.foam_density, c.obstacle_mask);
+    wg_pipes[t_c] = vec4<f32>(p_load.flux_left, p_load.flux_right, p_load.flux_top, p_load.flux_bottom);
+    if (lidx < 68u) {
+        var hx: u32 = 0u;
+        var hz: u32 = 0u;
+        if (lidx < 18u) {
+            hx = lidx;
+            hz = 0u;
+        } else if (lidx < 36u) {
+            hx = lidx - 18u;
+            hz = 17u;
+        } else if (lidx < 52u) {
+            hx = 0u;
+            hz = lidx - 35u;
+        } else {
+            hx = 17u;
+            hz = lidx - 51u;
+        }
+        let h_idx = cell_index_clamped(tile_origin_x + i32(hx), tile_origin_z + i32(hz), w, h);
+        let h_slot = hz * 18u + hx;
+        let hc_load = cells_in[h_idx];
+        let hp_load = pipes_in[h_idx];
+        wg_cell_a[h_slot] = vec4<f32>(hc_load.terrain_height, hc_load.water_depth, hc_load.vel_x, hc_load.vel_z);
+        wg_cell_b[h_slot] = vec2<f32>(hc_load.foam_density, hc_load.obstacle_mask);
+        wg_pipes[h_slot] = vec4<f32>(hp_load.flux_left, hp_load.flux_right, hp_load.flux_top, hp_load.flux_bottom);
+    }
+    workgroupBarrier();
+
     if (gid.x >= w || gid.y >= h) {
         return;
     }
@@ -1291,7 +1374,6 @@ fn cs_flux_height_velocity(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x = gid.x;
     let z = gid.y;
     let idx = cell_index(x, z, w);
-    let c = cells_in[idx];
 
     let dx = u_flux.sim_params.x;
     let dt = u_flux.sim_params.y;
@@ -1321,34 +1403,34 @@ fn cs_flux_height_velocity(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let p = pipes_in[idx];
+    let p = wg_pipes[t_c];
 
     var in_left = 0.0;
     if (x > 0u) {
-        in_left = pipes_in[cell_index(x - 1u, z, w)].flux_right;
+        in_left = wg_pipes[t_c - 1u].y;
     }
     var in_right = 0.0;
     if (x + 1u < w) {
-        in_right = pipes_in[cell_index(x + 1u, z, w)].flux_left;
+        in_right = wg_pipes[t_c + 1u].x;
     }
     var in_top = 0.0;
     if (z > 0u) {
-        in_top = pipes_in[cell_index(x, z - 1u, w)].flux_bottom;
+        in_top = wg_pipes[t_c - 18u].w;
     }
     var in_bottom = 0.0;
     if (z + 1u < h) {
-        in_bottom = pipes_in[cell_index(x, z + 1u, w)].flux_top;
+        in_bottom = wg_pipes[t_c + 18u].z;
     }
 
     let in_sum = in_left + in_right + in_top + in_bottom;
-    let out_sum = p.flux_left + p.flux_right + p.flux_top + p.flux_bottom;
+    let out_sum = p.x + p.y + p.z + p.w;
     let cell_area = dx * dx;
 
     let new_depth = max(0.0, c.water_depth + dt * (in_sum - out_sum) / cell_area);
 
     // Recover horizontal velocity (u, v) from average net pipe flux across the cell
-    let qx = 0.5 * ((in_left - p.flux_left) + (p.flux_right - in_right));
-    let qz = 0.5 * ((in_top - p.flux_top) + (p.flux_bottom - in_bottom));
+    let qx = 0.5 * ((in_left - p.x) + (p.y - in_right));
+    let qz = 0.5 * ((in_top - p.z) + (p.w - in_bottom));
     let h_avg = 0.5 * (c.water_depth + new_depth);
 
     var vx = 0.0;
@@ -1371,68 +1453,67 @@ fn cs_flux_height_velocity(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // Breaking-wave crest & shoreline turbulence detection via div(v), |grad(eta)|, and |grad(h)|
-    let xl = select(0u, x - 1u, x > 0u);
-    let xr = min(x + 1u, w - 1u);
-    let zt = select(0u, z - 1u, z > 0u);
-    let zb = min(z + 1u, h - 1u);
-
-    let cl = cells_in[cell_index(xl, z, w)];
-    let cr = cells_in[cell_index(xr, z, w)];
-    let ct = cells_in[cell_index(x, zt, w)];
-    let cb = cells_in[cell_index(x, zb, w)];
+    let al = wg_cell_a[t_c - 1u];
+    let ar = wg_cell_a[t_c + 1u];
+    let at = wg_cell_a[t_c - 18u];
+    let ab = wg_cell_a[t_c + 18u];
+    let bl = wg_cell_b[t_c - 1u];
+    let br = wg_cell_b[t_c + 1u];
+    let bt = wg_cell_b[t_c - 18u];
+    let bb = wg_cell_b[t_c + 18u];
 
     // Verbatim FluidFlux HLSL (`MF_ShallowIntegrateVelocity` + `MF_DampWave`):
     // Steep cliff-lip overshoot velocity blend + asymmetric slope oscillation damping.
     if (h_avg > 1e-4) {
-        let slope_x = (cr.terrain_height - cl.terrain_height) / (2.0 * dx);
-        let slope_z = (cb.terrain_height - ct.terrain_height) / (2.0 * dx);
-        vx = mf_damp_wave_axis(vx, cl.vel_x, cr.vel_x, slope_x);
-        vz = mf_damp_wave_axis(vz, ct.vel_z, cb.vel_z, slope_z);
+        let slope_x = (ar.x - al.x) / (2.0 * dx);
+        let slope_z = (ab.x - at.x) / (2.0 * dx);
+        vx = mf_damp_wave_axis(vx, al.z, ar.z, slope_x);
+        vz = mf_damp_wave_axis(vz, at.w, ab.w, slope_z);
 
         // MF_ShallowIntegrateVelocity steep-drop overshoot blend (Limit = 0.40 m, Blend = 0.20)
         let hc = c.terrain_height + c.water_depth;
-        let hl = cl.terrain_height + cl.water_depth;
-        let hr = cr.terrain_height + cr.water_depth;
-        let ht = ct.terrain_height + ct.water_depth;
-        let hb = cb.terrain_height + cb.water_depth;
+        let hl = al.x + al.y;
+        let hr = ar.x + ar.y;
+        let ht = at.x + at.y;
+        let hb = ab.x + ab.y;
         let overshoot_limit = 0.40;
         let overshoot_blend = 0.20;
         if ((hc - hl > overshoot_limit) && (hc > hr)) {
-            vx += overshoot_blend * (max(0.0, 0.5 * (vx + cr.vel_x)) - vx);
+            vx += overshoot_blend * (max(0.0, 0.5 * (vx + ar.z)) - vx);
         }
         if ((hc - hr > overshoot_limit) && (hc > hl)) {
-            vx += overshoot_blend * (min(0.0, 0.5 * (vx + cl.vel_x)) - vx);
+            vx += overshoot_blend * (min(0.0, 0.5 * (vx + al.z)) - vx);
         }
         if ((hc - hb > overshoot_limit) && (hc > ht)) {
-            vz += overshoot_blend * (max(0.0, 0.5 * (vz + ct.vel_z)) - vz);
+            vz += overshoot_blend * (max(0.0, 0.5 * (vz + at.w)) - vz);
         }
         if ((hc - ht > overshoot_limit) && (hc > hb)) {
-            vz += overshoot_blend * (min(0.0, 0.5 * (vz + cb.vel_z)) - vz);
+            vz += overshoot_blend * (min(0.0, 0.5 * (vz + ab.w)) - vz);
         }
         vx = clamp(vx, -max_vel, max_vel);
         vz = clamp(vz, -max_vel, max_vel);
     }
 
     let inv_two_dx = 1.0 / (2.0 * dx);
-    let div_v = ((cr.vel_x - cl.vel_x) + (cb.vel_z - ct.vel_z)) * inv_two_dx;
+    let div_v = ((ar.z - al.z) + (ab.w - at.w)) * inv_two_dx;
     let convergence = max(0.0, -div_v);
 
     let head_c = c.terrain_height + new_depth;
-    let dry_l = is_solid(cl) || (cl.water_depth <= 1e-4 && cl.terrain_height > head_c);
-    let dry_r = is_solid(cr) || (cr.water_depth <= 1e-4 && cr.terrain_height > head_c);
-    let dry_t = is_solid(ct) || (ct.water_depth <= 1e-4 && ct.terrain_height > head_c);
-    let dry_b = is_solid(cb) || (cb.water_depth <= 1e-4 && cb.terrain_height > head_c);
+    let dry_l = (bl.y >= 0.5) || (al.y <= 1e-4 && al.x > head_c);
+    let dry_r = (br.y >= 0.5) || (ar.y <= 1e-4 && ar.x > head_c);
+    let dry_t = (bt.y >= 0.5) || (at.y <= 1e-4 && at.x > head_c);
+    let dry_b = (bb.y >= 0.5) || (ab.y <= 1e-4 && ab.x > head_c);
 
-    let eta_l = select(cl.terrain_height + cl.water_depth, head_c, dry_l);
-    let eta_r = select(cr.terrain_height + cr.water_depth, head_c, dry_r);
-    let eta_t = select(ct.terrain_height + ct.water_depth, head_c, dry_t);
-    let eta_b = select(cb.terrain_height + cb.water_depth, head_c, dry_b);
+    let eta_l = select(al.x + al.y, head_c, dry_l);
+    let eta_r = select(ar.x + ar.y, head_c, dry_r);
+    let eta_t = select(at.x + at.y, head_c, dry_t);
+    let eta_b = select(ab.x + ab.y, head_c, dry_b);
     let grad_eta_x = (eta_r - eta_l) * inv_two_dx;
     let grad_eta_z = (eta_b - eta_t) * inv_two_dx;
     let surface_steepness = sqrt(grad_eta_x * grad_eta_x + grad_eta_z * grad_eta_z);
 
-    let grad_h_x = (cr.water_depth - cl.water_depth) * inv_two_dx;
-    let grad_h_z = (cb.water_depth - ct.water_depth) * inv_two_dx;
+    let grad_h_x = (ar.y - al.y) * inv_two_dx;
+    let grad_h_z = (ab.y - at.y) * inv_two_dx;
     let wave_height_grad = sqrt(grad_h_x * grad_h_x + grad_h_z * grad_h_z);
 
     let speed = sqrt(vx * vx + vz * vz);
@@ -1448,12 +1529,12 @@ fn cs_flux_height_velocity(@builtin(global_invocation_id) gid: vec3<u32>) {
     let flow_active = clamp((speed - 0.15) * 1.6, 0.0, 1.0);
     let supercritical = clamp((froude - 0.95) / 0.45, 0.0, 1.0);
 
-    let bed_step_x = abs(cr.terrain_height - cl.terrain_height) * inv_two_dx;
-    let bed_step_z = abs(cb.terrain_height - ct.terrain_height) * inv_two_dx;
+    let bed_step_x = abs(ar.x - al.x) * inv_two_dx;
+    let bed_step_z = abs(ab.x - at.x) * inv_two_dx;
     let bed_steepness = sqrt(bed_step_x * bed_step_x + bed_step_z * bed_step_z);
 
-    let max_nb_depth = max(max(cl.water_depth, cr.water_depth), max(ct.water_depth, cb.water_depth));
-    let min_nb_depth = min(min(cl.water_depth, cr.water_depth), min(ct.water_depth, cb.water_depth));
+    let max_nb_depth = max(max(al.y, ar.y), max(at.y, ab.y));
+    let min_nb_depth = min(min(al.y, ar.y), min(at.y, ab.y));
     let depth_jump_ratio = clamp((max_nb_depth - min_nb_depth) / max(new_depth, 0.08) - 0.20, 0.0, 2.0);
     let div_jump = max(0.0, -div_v - 0.45);
     let jump_intensity = clamp(
@@ -1489,7 +1570,23 @@ fn cs_flux_height_velocity(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Semi-Lagrangian foam advection along shallow-water velocity (u, v) * foam_advect_speed
     let back_x = f32(x) - (vx * foam_advect_speed * dt) / dx;
     let back_z = f32(z) - (vz * foam_advect_speed * dt) / dx;
-    let advected_foam = sample_foam_bilinear(back_x, back_z, w, h);
+    let sx0 = i32(floor(clamp(back_x, 0.0, f32(w - 1u)))) - tile_origin_x;
+    let sz0 = i32(floor(clamp(back_z, 0.0, f32(h - 1u)))) - tile_origin_z;
+    var advected_foam: f32;
+    if (sx0 >= 0 && sx0 + 1 < 18 && sz0 >= 0 && sz0 + 1 < 18) {
+        let cx = clamp(back_x, 0.0, f32(w - 1u));
+        let cz = clamp(back_z, 0.0, f32(h - 1u));
+        let fx = cx - floor(cx);
+        let fz = cz - floor(cz);
+        let r0 = u32(sz0) * 18u + u32(sx0);
+        let f00 = wg_cell_b[r0].x;
+        let f10 = wg_cell_b[r0 + 1u].x;
+        let f01 = wg_cell_b[r0 + 18u].x;
+        let f11 = wg_cell_b[r0 + 19u].x;
+        advected_foam = mix(mix(f00, f10, fx), mix(f01, f11, fx), fz);
+    } else {
+        advected_foam = sample_foam_bilinear(back_x, back_z, w, h);
+    }
 
     let decay_mult = select(dry_foam_decay_mult, 1.0, new_depth > 0.001);
     var new_foam = clamp(
@@ -1870,12 +1967,16 @@ impl FluidFluxGpu {
             bind_group_layouts: &[Some(&bgl_pipes)],
             immediate_size: 0,
         });
+        let no_wg_zero = wgpu::PipelineCompilationOptions {
+            zero_initialize_workgroup_memory: false,
+            ..Default::default()
+        };
         let pipe_flux_pipes = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("cs_flux_pipes"),
             layout: Some(&pl_pipes),
             module: &shader,
             entry_point: Some("cs_flux_pipes"),
-            compilation_options: Default::default(),
+            compilation_options: no_wg_zero.clone(),
             cache: None,
         });
 
@@ -1900,7 +2001,7 @@ impl FluidFluxGpu {
                 layout: Some(&pl_hv),
                 module: &shader,
                 entry_point: Some("cs_flux_height_velocity"),
-                compilation_options: Default::default(),
+                compilation_options: no_wg_zero,
                 cache: None,
             });
 
@@ -2112,12 +2213,33 @@ impl FluidFluxGpu {
         &self.pipe_buffers[self.active_index]
     }
 
-    /// Dispatch workgroup counts `(wg_x, wg_y)` covering the grid.
+    /// Dispatch workgroup counts `(wg_x, wg_y)` covering the grid (`8×8` kernels).
     #[inline]
     #[must_use]
     const fn workgroup_dims(&self) -> (u32, u32) {
         let (w, h) = self.config.sanitized_dims();
         (w.div_ceil(WORKGROUP_DIM), h.div_ceil(WORKGROUP_DIM))
+    }
+
+    /// Dispatch workgroup counts `(wg_x, wg_y)` covering the grid (`16×16` tiled kernels).
+    #[inline]
+    #[must_use]
+    const fn workgroup_dims_16(&self) -> (u32, u32) {
+        let (w, h) = self.config.sanitized_dims();
+        (w.div_ceil(TILE_WORKGROUP_DIM), h.div_ceil(TILE_WORKGROUP_DIM))
+    }
+
+    /// Total GPU buffer memory currently allocated by this solver in bytes.
+    #[must_use]
+    pub fn allocated_vram_bytes(&self) -> usize {
+        let total = self.uniform_buf.size()
+            + self.impulse_buf.size()
+            + self.impulse_batch_buf.size()
+            + self.cell_buffers[0].size()
+            + self.cell_buffers[1].size()
+            + self.pipe_buffers[0].size()
+            + self.pipe_buffers[1].size();
+        total as usize
     }
 
     /// Upload a new initial cell state to both ping-pong buffers and zero all pipe fluxes.
@@ -2165,7 +2287,7 @@ impl FluidFluxGpu {
     /// Encode one shallow-water ping-pong step (`cs_flux_pipes` -> `cs_flux_height_velocity`)
     /// into an existing command encoder (assumes `uniform_buf` has already been updated).
     pub fn encode_substep(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        let (wg_x, wg_y) = self.workgroup_dims();
+        let (wg_x, wg_y) = self.workgroup_dims_16();
         let p = self.active_index;
 
         {
@@ -3021,6 +3143,8 @@ pub struct CoastlineCurlGpu {
     pipe_finalize: wgpu::ComputePipeline,
     pipe_waves: wgpu::ComputePipeline,
     bg_step: [wgpu::BindGroup; 2],
+    bg_sdf_cache: Mutex<Vec<(wgpu::Buffer, usize, wgpu::BindGroup, wgpu::BindGroup)>>,
+    bg_waves_cache: Mutex<Vec<(wgpu::Buffer, wgpu::BindGroup)>>,
 }
 
 impl CoastlineCurlGpu {
@@ -3367,7 +3491,132 @@ impl CoastlineCurlGpu {
             pipe_finalize,
             pipe_waves,
             bg_step,
+            bg_sdf_cache: Mutex::new(Vec::with_capacity(4)),
+            bg_waves_cache: Mutex::new(Vec::with_capacity(4)),
         }
+    }
+
+    /// Total GPU buffer memory currently allocated by this solver in bytes.
+    #[must_use]
+    pub fn allocated_vram_bytes(&self) -> usize {
+        let total = self.uniform_buf.size()
+            + self.jfa_step_buf.size()
+            + self.seed_buffers[0].size()
+            + self.seed_buffers[1].size()
+            + self.sdf_buf.size()
+            + self.wave_lut_buf.size()
+            + self.waves_buf.size();
+        total as usize
+    }
+
+    fn get_or_create_sdf_bgs(
+        &self,
+        device: &wgpu::Device,
+        cell_buffer: &wgpu::Buffer,
+        final_phase: usize,
+    ) -> (wgpu::BindGroup, wgpu::BindGroup) {
+        let mut cache = self.bg_sdf_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, bg_init, bg_finalize)) = cache
+            .iter()
+            .find(|(buf, phase, _, _)| buf == cell_buffer && *phase == final_phase)
+        {
+            return (bg_init.clone(), bg_finalize.clone());
+        }
+        let bg_init = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("coastline_bg_jfa_init"),
+            layout: &self.bgl_init,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: cell_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.seed_buffers[0].as_entire_binding(),
+                },
+            ],
+        });
+        let bg_finalize = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("coastline_bg_jfa_finalize"),
+            layout: &self.bgl_finalize,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: cell_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.seed_buffers[final_phase].as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.sdf_buf.as_entire_binding(),
+                },
+            ],
+        });
+        if cache.len() >= 4 {
+            cache.remove(0);
+        }
+        cache.push((
+            cell_buffer.clone(),
+            final_phase,
+            bg_init.clone(),
+            bg_finalize.clone(),
+        ));
+        (bg_init, bg_finalize)
+    }
+
+    fn get_or_create_waves_bg(
+        &self,
+        device: &wgpu::Device,
+        cell_buffer: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        let mut cache = self
+            .bg_waves_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, bg)) = cache.iter().find(|(buf, _)| buf == cell_buffer) {
+            return bg.clone();
+        }
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("coastline_bg_waves"),
+            layout: &self.bgl_waves,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: cell_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: self.wave_lut_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: self.waves_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: self.sdf_buf.as_entire_binding(),
+                },
+            ],
+        });
+        if cache.len() >= 4 {
+            cache.remove(0);
+        }
+        cache.push((cell_buffer.clone(), bg.clone()));
+        bg
     }
 
     /// Current coastline SDF & wave configuration.
@@ -3416,24 +3665,8 @@ impl CoastlineCurlGpu {
         let uniforms = self.config.to_uniforms(0.0);
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
-        let bg_init = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("coastline_bg_jfa_init"),
-            layout: &self.bgl_init,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: cell_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.seed_buffers[0].as_entire_binding(),
-                },
-            ],
-        });
+        let final_phase = self.step_schedule.len() % 2;
+        let (bg_init, bg_finalize) = self.get_or_create_sdf_bgs(device, cell_buffer, final_phase);
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("coastline_jfa_sdf_encoder"),
@@ -3461,29 +3694,7 @@ impl CoastlineCurlGpu {
             pass.dispatch_workgroups(wg_x, wg_y, 1);
             phase = 1 - phase;
         }
-
-        let bg_finalize = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("coastline_bg_jfa_finalize"),
-            layout: &self.bgl_finalize,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: cell_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.seed_buffers[phase].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.sdf_buf.as_entire_binding(),
-                },
-            ],
-        });
+        debug_assert_eq!(phase, final_phase);
 
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -3509,7 +3720,7 @@ impl CoastlineCurlGpu {
     }
 
     /// Encode the 21-frame breaking-wave displacement & feathery wash foam pass at `time_s` into
-    /// an existing command encoder.
+    /// an existing command encoder (zero bind-group allocation after first call per buffer).
     pub fn encode_waves(
         &self,
         device: &wgpu::Device,
@@ -3523,32 +3734,7 @@ impl CoastlineCurlGpu {
         let uniforms = self.config.to_uniforms(time_s);
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
-        let bg_waves = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("coastline_bg_waves"),
-            layout: &self.bgl_waves,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: cell_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: self.wave_lut_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: self.waves_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: self.sdf_buf.as_entire_binding(),
-                },
-            ],
-        });
+        let bg_waves = self.get_or_create_waves_bg(device, cell_buffer);
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("cs_coastline_waves_pass"),
