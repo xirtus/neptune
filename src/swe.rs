@@ -1323,6 +1323,21 @@ fn mf_damp_wave_axis(u_in: f32, u_l: f32, u_r: f32, total_slope: f32) -> f32 {
     return u;
 }
 
+// Smooth non-linear hysteretic wet-sand drying curve (mirrors FluidFlux WetmapDryingDelay):
+// freshly washed sand near 1.0 retains moisture longer before accelerating into exponential drainage.
+fn hysteretic_wetness_decay(wetness: f32, drain_rate: f32, dt: f32) -> f32 {
+    if (wetness <= 0.0) {
+        return 0.0;
+    }
+    let plateau = smoothstep(0.60, 0.98, wetness);
+    let eff_rate = drain_rate * (1.25 - 0.85 * plateau);
+    var next_w = max(0.0, wetness * exp(-eff_rate * dt));
+    if (next_w < 1e-4) {
+        next_w = 0.0;
+    }
+    return next_w;
+}
+
 // ----------------------------------------------------------------------------
 // Pass 2: Depth & velocity integration, wet-sand drain, breaking crest & foam
 //         (32x2 workgroup with 34x4 shared tile = 4.8 KB, exact calm fast path)
@@ -1408,7 +1423,7 @@ fn cs_flux_height_velocity(
         out_solid.vel_x = 0.0;
         out_solid.vel_z = 0.0;
         out_solid.foam_density = max(0.0, c.foam_density * exp(-foam_decay_rate * dry_foam_decay_mult * dt));
-        out_solid.wetness_mask = max(0.0, c.wetness_mask * exp(-wet_sand_drain_rate * dt));
+        out_solid.wetness_mask = hysteretic_wetness_decay(c.wetness_mask, wet_sand_drain_rate, dt);
         out_solid.breaking_crest = 0.0;
         cells_out[idx] = out_solid;
         return;
@@ -1450,15 +1465,12 @@ fn cs_flux_height_velocity(
         vz = clamp(qz / denom, -max_vel, max_vel);
     }
 
-    // Wet-sand absorption & drainage: instant saturate above wet_thresh, exponential drain when dry
+    // Wet-sand absorption & drainage: instant saturate above wet_thresh, hysteretic drying delay when dry
     var wetness = c.wetness_mask;
     if (new_depth > wet_thresh) {
         wetness = 1.0;
     } else {
-        wetness = max(0.0, wetness * exp(-wet_sand_drain_rate * dt));
-        if (wetness < 1e-4) {
-            wetness = 0.0;
-        }
+        wetness = hysteretic_wetness_decay(wetness, wet_sand_drain_rate, dt);
     }
 
     // Fast path for completely dry & quiescent cells (no velocity, no neighbor foam/breaking generation)
@@ -1497,6 +1509,7 @@ fn cs_flux_height_velocity(
     let ht = at.x + at.y;
     let hb = ab.x + ab.y;
     if (vx == 0.0 && vz == 0.0
+        && c.breaking_crest == 0.0
         && al.z == 0.0 && ar.z == 0.0 && at.w == 0.0 && ab.w == 0.0
         && new_depth == c.water_depth
         && hl == head_c && hr == head_c && ht == head_c && hb == head_c) {
@@ -1603,7 +1616,8 @@ fn cs_flux_height_velocity(
     if (new_depth > 0.002) {
         let base_break = steep_excess * 2.5 + convergence * 0.55;
         let jump_crest = jump_intensity * 0.95 + supercritical * flow_active * 0.40;
-        breaking = clamp(max(base_break, jump_crest), 0.0, 1.0);
+        let decayed_crest = c.breaking_crest * exp(-4.0 * dt);
+        breaking = clamp(max(max(base_break, jump_crest), decayed_crest), 0.0, 1.0);
     }
 
     var shore_factor = 0.0;
@@ -1727,7 +1741,8 @@ fn apply_impulse_to_cell(
             add_vz = dir_z * v_param_x * weight;
         }
     } else if (kind == 3u) {
-        // ShoalingWaveRoller: analytical/SWE shoaling wave forcing + breaking-crest foam.
+        // ShoalingWaveRoller: conservative zero-mean orbital velocity + crest-steepening flux forcing
+        // with gentle undertow relaxation (prevents runaway mass creation).
         if (c.water_depth > 0.04) {
             let dx = u_flux.sim_params.x;
             let gravity = u_flux.sim_params.z;
@@ -1747,7 +1762,7 @@ fn apply_impulse_to_cell(
             let pos_m = vec2<f32>(f32(x), f32(z)) * dx;
             let phase = dot(pos_m, dir) * k_num - omega * time_s;
 
-            // Asymmetric cnoidal/trochoidal rolling crest: steep forward face, broad trough.
+            // Balanced zero-mean cnoidal/trochoidal orbital velocity + crest-steepening flux harmonic.
             let asym = sin(phase) + 0.36 * sin(2.0 * phase - 0.35);
             let shoal_ks = clamp(sqrt(sqrt(ref_depth / d_eff)), 0.75, 2.25);
             let h_unclipped = wave_h0 * shoal_ks;
@@ -1756,11 +1771,20 @@ fn apply_impulse_to_cell(
             let h_eff = min(h_unclipped, break_ratio * d_eff);
             let amp = 0.5 * h_eff;
 
-            // Shallow-water orbital forcing accelerates crests shoreward & steepens rollers.
-            let vel_gain = amp * sqrt(gravity / max(d_eff, 0.12)) * dt_imp * 0.75;
-            c.water_depth = max(0.0, c.water_depth + amp * asym * dt_imp * 0.42);
-            c.vel_x = clamp(c.vel_x + dir.x * asym * vel_gain, -max_vel, max_vel);
-            c.vel_z = clamp(c.vel_z + dir.y * asym * vel_gain, -max_vel, max_vel);
+            // Zero-mean orbital velocity + crest-steepening flux forcing with gentle sea-level relaxation.
+            let steepen_flux = 0.28 * (cos(phase) + 0.72 * cos(2.0 * phase - 0.35)) * brk;
+            let orbital_drive = asym + steepen_flux;
+            let vel_gain = amp * sqrt(gravity / max(d_eff, 0.12)) * dt_imp * 2.5;
+            let relax = exp(-0.15 * dt_imp);
+            let sea_level = select(0.0, bitcast<f32>(u_flux.dims.z), u_flux.dims.w != 0u);
+            let rest_depth = max(sea_level - c.terrain_height, 0.0);
+            if (u_flux.dims.w != 0u && rest_depth > 0.04) {
+                let target_depth = max(0.02, rest_depth + amp * asym * 0.08);
+                let relax_k = clamp(dt_imp * 0.50, 0.0, 0.12);
+                c.water_depth = max(0.0, mix(c.water_depth, target_depth, relax_k));
+            }
+            c.vel_x = clamp(c.vel_x * relax + dir.x * orbital_drive * vel_gain, -max_vel, max_vel);
+            c.vel_z = clamp(c.vel_z * relax + dir.y * orbital_drive * vel_gain, -max_vel, max_vel);
 
             let crest_pos = clamp(asym, 0.0, 1.0);
             if (brk > 0.0 && crest_pos > 0.15) {
@@ -1942,7 +1966,9 @@ impl FluidFluxGpu {
 
         let physics_params = config.physics_params();
         let zero_pipes = vec![GpuFluxPipes::default(); count];
-        let uniforms = config.to_gpu_uniforms_with(1.0 / 60.0, &physics_params);
+        let mut uniforms = config.to_gpu_uniforms_with(1.0 / 60.0, &physics_params);
+        uniforms.dims[2] = 0.0_f32.to_bits();
+        uniforms.dims[3] = 1;
         let default_impulse = GpuFluxImpulse::default();
         let default_batch = GpuFluxImpulseBatch::default();
 
@@ -2241,7 +2267,9 @@ impl FluidFluxGpu {
     /// Upload current solver uniforms for timestep `dt` prior to [`Self::encode_substep`].
     #[inline]
     pub fn upload_uniforms(&self, queue: &wgpu::Queue, dt: f32) {
-        let uniforms = self.config.to_gpu_uniforms_with(dt, &self.physics_params);
+        let mut uniforms = self.config.to_gpu_uniforms_with(dt, &self.physics_params);
+        uniforms.dims[2] = self.water_level_y.to_bits();
+        uniforms.dims[3] = 1;
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
     }
 
@@ -3306,6 +3334,7 @@ struct CoastlineWaveSample {
 @group(0) @binding(6) var<storage, read_write> waves_out: array<CoastlineWaveSample>;
 @group(0) @binding(7) var<uniform> u_jfa_step: JfaStepUniform;
 @group(0) @binding(8) var<storage, read> sdf_in: array<CoastlineSdfCell>;
+@group(0) @binding(9) var<storage, read_write> curl_lip_out: array<f32>;
 
 fn cell_idx(x: u32, z: u32, w: u32) -> u32 {
     return z * w + x;
@@ -3499,7 +3528,44 @@ fn cs_jfa_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     seeds_out[idx] = vec4<f32>(best_seed.x, best_seed.y, cur.z, best_valid);
 }
 
-// Pass 3: Convert nearest shoreline seed into signed meters + continuous onshore vector
+fn sample_seed_sdf_cells(ix: i32, iz: i32, w: u32, h: u32) -> vec2<f32> {
+    let cx = u32(clamp(ix, 0, i32(w) - 1));
+    let cz = u32(clamp(iz, 0, i32(h) - 1));
+    let s = seeds_in[cell_idx(cx, cz, w)];
+    if (s.w < 0.5) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    let d = length(s.xy - vec2<f32>(f32(ix), f32(iz))) * s.z;
+    return vec2<f32>(d, 1.0);
+}
+
+// FluidFlux M_CombineCoastlineData.ps.hlsl:69-117 distance-scaled 8-tap Sobel gradient over SDF;
+// returns vec3(onshore_x, onshore_z, valid_flag).
+fn eval_sdf_sobel_onshore(x: i32, z: i32, r: i32, w: u32, h: u32) -> vec3<f32> {
+    let s_pp = sample_seed_sdf_cells(x + r, z + r, w, h);
+    let s_pm = sample_seed_sdf_cells(x + r, z - r, w, h);
+    let s_pz = sample_seed_sdf_cells(x + r, z,     w, h);
+    let s_zp = sample_seed_sdf_cells(x,     z + r, w, h);
+    let s_mm = sample_seed_sdf_cells(x - r, z - r, w, h);
+    let s_mp = sample_seed_sdf_cells(x - r, z + r, w, h);
+    let s_mz = sample_seed_sdf_cells(x - r, z,     w, h);
+    let s_zm = sample_seed_sdf_cells(x,     z - r, w, h);
+
+    let all_valid = s_pp.y > 0.5 && s_pm.y > 0.5 && s_pz.y > 0.5 && s_zp.y > 0.5
+        && s_mm.y > 0.5 && s_mp.y > 0.5 && s_mz.y > 0.5 && s_zm.y > 0.5;
+    if (!all_valid) {
+        return vec3<f32>(0.0, 0.0, 0.0);
+    }
+
+    let diff4 = vec4<f32>(s_pp.x, s_pm.x, s_pz.x, s_zp.x)
+        - vec4<f32>(s_mm.x, s_mp.x, s_mz.x, s_zm.x);
+    let gx = dot(diff4, vec4<f32>(1.0, 1.0, 2.0, 0.0));
+    let gz = dot(diff4, vec4<f32>(1.0, -1.0, 0.0, 2.0));
+    let g = vec2<f32>(gx, gz) * (-0.25 / f32(max(r, 1)));
+    return vec3<f32>(g.x, g.y, 1.0);
+}
+
+// Pass 3: Convert nearest shoreline seed into signed meters + distance-scaled Sobel onshore vector
 @compute @workgroup_size(8, 8, 1)
 fn cs_jfa_finalize(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = u_coast.dims.x;
@@ -3542,9 +3608,38 @@ fn cs_jfa_finalize(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dist_cells = length(delta);
     let signed_dist_m = dist_cells * dx * seed.z;
 
-    // Continuous onshore vector: offshore points toward seed; inland points away from seed (further inland).
+    // FluidFlux M_CombineCoastlineData.ps.hlsl:69-117 distance-scaled 8-neighbor Sobel filter:
+    // signed_dist_norm is negative offshore (-signed_dist_m / surf_width), so
+    // kernel step = max(9.0 * (-signed_dist_norm - 0.01), 1.0) texels, eliminating Voronoi medial-axis kinks.
+    let norm_scale = max(surf_width, dx);
+    let signed_dist_norm = -signed_dist_m / norm_scale;
+    let step_texels = clamp(max(9.0 * (-signed_dist_norm - 0.01), 1.0), 1.0, 9.0);
+    let r0 = i32(floor(step_texels));
+    let r1 = min(r0 + 1, 9);
+    let t_r = step_texels - f32(r0);
+
+    let ix = i32(x);
+    let iz = i32(z);
+    let sob0 = eval_sdf_sobel_onshore(ix, iz, r0, w, h);
+    var sobel_onshore = sob0.xy;
+    var sobel_valid = sob0.z > 0.5;
+    if (t_r > 0.01 && r1 != r0) {
+        let sob1 = eval_sdf_sobel_onshore(ix, iz, r1, w, h);
+        if (sob1.z > 0.5) {
+            sobel_onshore = select(sob1.xy, mix(sob0.xy, sob1.xy, t_r), sobel_valid);
+            sobel_valid = true;
+        }
+    }
+
     var shore_dir = grad_bed;
-    if (dist_cells > 1e-3) {
+    let s_len = length(sobel_onshore);
+    if (sobel_valid && s_len > 1e-4) {
+        let blended = sobel_onshore / s_len + grad_bed * 0.04;
+        let b_len = length(blended);
+        if (b_len > 1e-5) {
+            shore_dir = blended / b_len;
+        }
+    } else if (dist_cells > 1e-3) {
         let raw_dir = select(-delta / dist_cells, delta / dist_cells, seed.z >= 0.0);
         let blended = raw_dir + grad_bed * 0.05;
         let b_len = length(blended);
@@ -3567,7 +3662,8 @@ fn cs_jfa_finalize(@builtin(global_invocation_id) gid: vec3<u32>) {
     sdf_out[idx] = CoastlineSdfCell(signed_dist_m, shore_dir.x, shore_dir.y, wave_scale);
 }
 
-// Pass 4: Evaluate 21-frame breaking wave displacement & velocity-advected feathery wash foam
+// Pass 4: Multi-line dispersive shallow-water breaking wave displacement (primary shoreward train
+// + 2nd interacting cross-swell train with set-envelope modulation), feathery wash foam, & curl_lip.
 @compute @workgroup_size(8, 8, 1)
 fn cs_coastline_waves(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = u_coast.dims.x;
@@ -3583,6 +3679,7 @@ fn cs_coastline_waves(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cell = cells_in[idx];
 
     let dx = u_coast.grid_params.x;
+    let sea_level = u_coast.grid_params.y;
     let time_s = u_coast.grid_params.z;
     let wave_h = u_coast.grid_params.w;
 
@@ -3599,11 +3696,12 @@ fn cs_coastline_waves(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dist_m = sdf.signed_distance_m;
     if (sdf.wave_scale <= 1e-4 || dist_m > surf_width || dist_m < -swash_runup) {
         waves_out[idx] = CoastlineWaveSample(0.0, 0.0, 0.0, 0.0);
+        curl_lip_out[idx] = 0.0;
         return;
     }
 
     // Evolutionary wave-breaking stage in [0, 1] mapped across the 21 LUT frames:
-    //   [0.00..0.22]: offshore shoaling & crest steepening
+    //   [0.00..0.22]: offshore shoaling & asymmetric crest steepening
     //   [0.22..0.68]: hollow plunging barrel curl & rebound
     //   [0.68..1.00]: swash bore & feathery wash up the beach
     var stage_v = 0.0;
@@ -3618,20 +3716,62 @@ fn cs_coastline_waves(@builtin(global_invocation_id) gid: vec3<u32>) {
         stage_v = 0.70 + 0.30 * u_wash;
     }
 
-    // Alongshore multi-frequency organic phase distortion (mirrors FluidFlux NiagaraScript_126_Func_)
+    // Dispersive shallow-water wavelength compression: c = sqrt(g * max(d, 0.15)), L(d) = period * c.
+    let d_bath = max(sea_level - cell.terrain_height, 0.0);
+    let d_swe = max(cell.water_depth, 0.0);
+    let d_water = max(d_swe, select(0.0, d_bath, dist_m > 0.0));
+    let c_shallow = sqrt(9.81 * max(d_water, 0.15));
+    let l_local_1 = max(period * c_shallow, 1.5);
+
+    // Smooth Sobel shore_dir + shoreline-projected coordinates eliminate medial-axis snaps & bay-center shear.
+    let raw_sd = vec2<f32>(sdf.shore_dir_x, sdf.shore_dir_z);
+    let sd_len = length(raw_sd);
+    let shore_dir = select(vec2<f32>(1.0, 0.0), raw_sd / max(sd_len, 1e-5), sd_len > 1e-5);
     let world_xz = vec2<f32>(f32(x), f32(z)) * dx;
-    let shore_dir = vec2<f32>(sdf.shore_dir_x, sdf.shore_dir_z);
-    let tangent = vec2<f32>(-shore_dir.y, shore_dir.x);
-    let along_m = dot(world_xz, tangent);
-    let time_off = -0.135 * sin(along_m * 0.242 * 6.2831853 / max(wavelength, 1.0))
-        - 0.0375 * cos(along_m * 0.751773 * 6.2831853 / max(wavelength, 1.0));
-    let phase_u = fract((surf_width - dist_m) / wavelength - time_s / period + time_off * distort_amp);
+    let shore_pt = world_xz + shore_dir * dist_m;
+    let along_a = shore_pt.x * 0.8660254 + shore_pt.y * 0.5;
+    let along_b = -shore_pt.x * 0.5 + shore_pt.y * 0.8660254;
+    let k_along = 6.2831853 / max(wavelength, 1.0);
+    let time_off_1 = -0.095 * sin(along_a * 0.242 * k_along)
+        - 0.065 * sin(along_b * 0.287 * k_along + 0.7)
+        - 0.0375 * cos((along_a - along_b) * 0.53 * k_along);
+    let time_off_2 = 0.085 * cos(along_b * 0.318 * k_along + 1.1)
+        + 0.060 * sin(along_a * 0.274 * k_along - 0.5)
+        - 0.045 * sin((along_a + along_b) * 0.43 * k_along);
 
-    let lut = sample_curl_lut(phase_u, stage_v);
-    let env = sdf.wave_scale * select(1.0, 0.0, cell.obstacle_mask >= 0.5);
+    // Primary shore-normal train + 2nd interacting cross-swell train under slow set-envelope modulation.
+    let d_clamped = clamp(dist_m, -swash_runup, surf_width);
+    let travel_m = surf_width - d_clamped;
+    let phase_1 = fract(travel_m / l_local_1 - time_s / period + time_off_1 * distort_amp);
 
-    let disp_horiz = lut.x * wave_h * env;
-    let disp_y = lut.y * wave_h * env;
+    let cross_along = (shore_pt.x * 0.78 + shore_pt.y * 0.625) * 0.375;
+    let cross_travel_m = travel_m * 0.927 + cross_along;
+    let period_2 = max(period * 0.79, 0.25);
+    let l_local_2 = max(period_2 * c_shallow * 0.94, 1.5);
+    let phase_2 = fract(cross_travel_m / l_local_2 - time_s / period_2 + time_off_2 * distort_amp + 0.37);
+
+    let set_phase = travel_m / max(l_local_1 * 2.8, 4.0)
+        - time_s / max(period * 3.2, 0.5)
+        + (along_a + along_b) * 0.032;
+    let set_env = 0.70 + 0.30 * sin(set_phase * 6.2831853);
+    let w1 = 0.76 * set_env + 0.24;
+    let w2 = 0.34 * (1.15 - 0.35 * set_env);
+
+    let lut_1 = sample_curl_lut(phase_1, stage_v);
+    let lut_2 = sample_curl_lut(phase_2, clamp(stage_v * 0.92 + 0.04, 0.0, 1.0));
+    let dry_elev = max(cell.terrain_height - sea_level, 0.0);
+    let berm_atten = 1.0 - smoothstep(wave_h * 1.1, max(wave_h * 2.6, wave_h + 1.5), dry_elev);
+    let env = sdf.wave_scale * berm_atten * select(1.0, 0.0, cell.obstacle_mask >= 0.5);
+
+    let swe_break = clamp(cell.breaking_crest, 0.0, 1.0);
+    let disp_horiz = (lut_1.x * w1 + lut_2.x * w2) * wave_h * env;
+    let disp_y = (lut_1.y * w1 + lut_2.y * w2) * wave_h * env * (1.0 + 0.12 * swe_break);
+    let raw_foam = clamp(
+        max(lut_1.z * w1, lut_2.z * (w2 * 1.15)) + 0.20 * lut_1.z * lut_2.z + swe_break * 0.30,
+        0.0,
+        1.0
+    );
+    let curl_lip = clamp(max(max(lut_1.w * w1, lut_2.w * w2), swe_break * 0.50) * env, 0.0, 1.0);
 
     let wash_mask = coast_feathery_wash_mask(
         world_xz,
@@ -3640,7 +3780,8 @@ fn cs_coastline_waves(@builtin(global_invocation_id) gid: vec3<u32>) {
         time_s
     );
     let wash_blend = smoothstep(0.45, 0.85, stage_v);
-    let lacy_foam = lut.z * mix(1.0, 0.35 + 0.85 * wash_mask, wash_blend);
+    let lip_foam = curl_lip * smoothstep(0.24, 0.42, stage_v) * (0.35 + 0.50 * wash_mask);
+    let lacy_foam = max(raw_foam * mix(1.0, 0.35 + 0.85 * wash_mask, wash_blend), lip_foam);
     let foam_out = clamp(max(lacy_foam, cell.foam_density * 0.5) * env * foam_scale, 0.0, 1.0);
 
     waves_out[idx] = CoastlineWaveSample(
@@ -3649,6 +3790,7 @@ fn cs_coastline_waves(@builtin(global_invocation_id) gid: vec3<u32>) {
         shore_dir.y * disp_horiz,
         foam_out
     );
+    curl_lip_out[idx] = curl_lip;
 }
 "#;
 
@@ -3664,6 +3806,7 @@ pub struct CoastlineCurlGpu {
     sdf_buf: wgpu::Buffer,
     wave_lut_buf: wgpu::Buffer,
     waves_buf: wgpu::Buffer,
+    curl_lip_buf: wgpu::Buffer,
     bgl_init: wgpu::BindGroupLayout,
     bgl_finalize: wgpu::BindGroupLayout,
     bgl_waves: wgpu::BindGroupLayout,
@@ -3719,27 +3862,34 @@ impl CoastlineCurlGpu {
                 let env_u = (std::f32::consts::PI * u).sin().max(0.0).powf(1.15);
 
                 // Horizontal curl displacement dx (normalized by wave height):
-                let dx_shoal = 0.08 * (2.0 * std::f32::consts::PI * u).sin() * env_u;
-                // Hollow barrel: forward surge on crest (u ~ 0.30..0.38), negative tuck inside cavity (u ~ 0.54..0.72)
-                let dx_barrel = (0.72 * gauss(u, 0.34, 0.14) - 0.34 * gauss(u, 0.64, 0.16)) * env_u;
-                let dx_plunge = (0.56 * gauss(u, 0.44, 0.22) - 0.08 * gauss(u, 0.78, 0.12)) * env_u;
-                let dx_wash = 0.58 * gauss(u, 0.55, 0.28) * env_u;
+                // Asymmetric offshore shoaling leans forward toward the steeper shoreward face
+                let dx_shoal =
+                    (0.14 * gauss(u, 0.38, 0.17) - 0.06 * gauss(u, 0.70, 0.18)) * env_u;
+                // Hollow barrel: steeper forward surge on crest (u ~ 0.30..0.38), deeper negative tuck inside cavity (u ~ 0.54..0.72)
+                let dx_barrel =
+                    (0.92 * gauss(u, 0.33, 0.125) - 0.44 * gauss(u, 0.64, 0.15)) * env_u;
+                let dx_plunge =
+                    (0.64 * gauss(u, 0.43, 0.21) - 0.10 * gauss(u, 0.77, 0.12)) * env_u;
+                let dx_wash = 0.60 * gauss(u, 0.55, 0.28) * env_u;
                 let dx = (ws * dx_shoal + wb * dx_barrel + wp * dx_plunge + ww * dx_wash)
-                    .clamp(-0.40, 0.72);
+                    .clamp(-0.48, 0.92);
 
-                // Vertical wave profile dy in [0.0, 1.0]:
-                let dy_shoal = 0.58 * (std::f32::consts::PI * u).sin().max(0.0).powf(1.8);
-                // Steep crest peak at u=0.33, hollow drop at u=0.52, secondary splash lip at u=0.68
-                let dy_barrel = (1.02 * gauss(u, 0.32, 0.13)
-                    + 0.42 * gauss(u, 0.68, 0.09)
-                    - 0.15 * gauss(u, 0.51, 0.07))
+                // Vertical wave profile dy in [0.0, 1.15]:
+                // Forward-skewed asymmetric shoaling crest steepening before the break line
+                let dy_shoal = (0.72 * gauss(u, 0.40, 0.16)
+                    + 0.12 * (std::f32::consts::PI * u).sin().max(0.0).powf(1.5))
+                    * env_u;
+                // Steep crest peak at u=0.32, deeper hollow barrel drop at u=0.52, secondary splash lip at u=0.68
+                let dy_barrel = (1.22 * gauss(u, 0.32, 0.115)
+                    + 0.44 * gauss(u, 0.68, 0.085)
+                    - 0.22 * gauss(u, 0.52, 0.07))
                 .max(0.0)
                     * env_u;
                 let dy_plunge =
-                    (0.72 * gauss(u, 0.40, 0.16) + 0.36 * gauss(u, 0.68, 0.12)) * env_u;
+                    (0.78 * gauss(u, 0.40, 0.155) + 0.38 * gauss(u, 0.68, 0.12)) * env_u;
                 let dy_wash = 0.11 * (std::f32::consts::PI * u).sin().max(0.0).powf(0.85);
                 let dy = (ws * dy_shoal + wb * dy_barrel + wp * dy_plunge + ww * dy_wash)
-                    .clamp(0.0, 1.0);
+                    .clamp(0.0, 1.15);
 
                 // Aerated crest/barrel/wash foam density in [0.0, 1.0]:
                 let foam_shoal = 0.0;
@@ -3750,8 +3900,10 @@ impl CoastlineCurlGpu {
                 let foam = (ws * foam_shoal + wb * foam_barrel + wp * foam_plunge + ww * foam_wash)
                     .clamp(0.0, 1.0);
 
-                // Overhanging barrel lip intensity (drives spray/FLIP spawning at curl crest):
-                let curl_lip = (wb * gauss(u, 0.38, 0.11) * 1.15).clamp(0.0, 1.0);
+                // Overhanging barrel lip intensity (drives spray/FLIP spawning & lip aeration at curl crest):
+                let curl_lip = (wb * gauss(u, 0.35, 0.105) * 1.25
+                    + wp * gauss(u, 0.42, 0.12) * 0.55)
+                    .clamp(0.0, 1.0);
 
                 lut.push([dx, dy, foam, curl_lip]);
             }
@@ -3870,6 +4022,15 @@ impl CoastlineCurlGpu {
                 | wgpu::BufferUsages::COPY_DST,
         });
 
+        let zero_curl_lip = vec![0.0_f32; count];
+        let curl_lip_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("coastline_curl_lip_energy"),
+            contents: bytemuck::cast_slice(&zero_curl_lip),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+        });
+
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("coastline_curl_wgsl"),
             source: wgpu::ShaderSource::Wgsl(COASTLINE_CURL_WGSL_LIB.into()),
@@ -3956,6 +4117,7 @@ impl CoastlineCurlGpu {
                 bgl_storage(5, true),
                 bgl_storage(6, false),
                 bgl_storage(8, true),
+                bgl_storage(9, false),
             ],
         });
         let pl_waves = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -4012,6 +4174,7 @@ impl CoastlineCurlGpu {
             sdf_buf,
             wave_lut_buf,
             waves_buf,
+            curl_lip_buf,
             bgl_init,
             bgl_finalize,
             bgl_waves,
@@ -4034,7 +4197,8 @@ impl CoastlineCurlGpu {
             + self.seed_buffers[1].size()
             + self.sdf_buf.size()
             + self.wave_lut_buf.size()
-            + self.waves_buf.size();
+            + self.waves_buf.size()
+            + self.curl_lip_buf.size();
         total as usize
     }
 
@@ -4139,6 +4303,10 @@ impl CoastlineCurlGpu {
                     binding: 8,
                     resource: self.sdf_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: self.curl_lip_buf.as_entire_binding(),
+                },
             ],
         });
         if cache.len() >= 4 {
@@ -4173,6 +4341,13 @@ impl CoastlineCurlGpu {
     #[must_use]
     pub fn wave_field_buffer(&self) -> &wgpu::Buffer {
         &self.waves_buf
+    }
+
+    /// GPU buffer storing per-cell overhanging barrel breaking-lip intensity (`f32` in `[0.0, 1.0]`).
+    #[inline]
+    #[must_use]
+    pub fn curl_lip_buffer(&self) -> &wgpu::Buffer {
+        &self.curl_lip_buf
     }
 
     /// GPU storage buffer storing the `21 × 64` `vec4<f32>` breaking-wave curl LUT.
@@ -4328,6 +4503,28 @@ impl CoastlineCurlGpu {
             label: Some("coastline_waves_readback"),
         });
         encoder.copy_buffer_to_buffer(&self.waves_buf, 0, &staging, 0, byte_len);
+        queue.submit(Some(encoder.finish()));
+        let raw = read_mapped_bytes(device, &staging, byte_len as usize)?;
+        Ok(bytemuck::cast_slice(&raw).to_vec())
+    }
+
+    /// Read back GPU-computed breaking-wave barrel lip intensity (`width * height`, `f32` in `[0.0, 1.0]`).
+    pub fn readback_curl_lip(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<Vec<f32>, RenderHardwareError> {
+        let byte_len = self.curl_lip_buf.size();
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("coastline_curl_lip_staging"),
+            size: byte_len,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("coastline_curl_lip_readback"),
+        });
+        encoder.copy_buffer_to_buffer(&self.curl_lip_buf, 0, &staging, 0, byte_len);
         queue.submit(Some(encoder.finish()));
         let raw = read_mapped_bytes(device, &staging, byte_len as usize)?;
         Ok(bytemuck::cast_slice(&raw).to_vec())
@@ -4943,6 +5140,17 @@ mod tests {
         assert!(
             shallow_peak_foam > deep_peak_foam + 0.05 && shallow_peak_foam > 0.10,
             "Breaking shoaling crests must generate higher foam in shallow surf zone (deep={deep_peak_foam}, shallow={shallow_peak_foam})"
+        );
+
+        let init_vol: f64 = init_cells
+            .iter()
+            .map(|c| f64::from(c.water_depth) * f64::from(config.cell_area()))
+            .sum();
+        let final_vol = final_snap.total_volume();
+        let vol_rel_err = (final_vol - init_vol).abs() / init_vol.max(1e-6);
+        assert!(
+            vol_rel_err < 1e-3,
+            "Conservative ShoalingWaveRoller must not create runaway mass: init={init_vol}, final={final_vol}, rel_err={vol_rel_err}"
         );
     }
 
@@ -5612,6 +5820,241 @@ mod tests {
         assert!(
             max_wave_y > 0.40 && max_wave_foam > 0.40,
             "GPU coastal wave evaluation must produce breaking crests and shoreline wash foam"
+        );
+        let curl_lip = curl_gpu.readback_curl_lip(device, queue).expect("curl lip readback");
+        assert!(
+            curl_lip.iter().copied().fold(0.0_f32, f32::max) > 0.25,
+            "curl_lip_buffer() must record plunging barrel lip intensity"
+        );
+    }
+
+    #[test]
+    fn live_metal_coastline_sobel_eliminates_curved_bay_medial_axis_kinks() {
+        let _gpu_guard = METAL_GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let device_wrap = WgpuRenderDevice::new_or_fallback();
+        let Some((device, queue)) = device_wrap.device().zip(device_wrap.queue()) else {
+            if cfg!(target_os = "macos") {
+                panic!("macOS Metal adapter must execute curved-bay Sobel test");
+            }
+            return;
+        };
+
+        let cfg = CoastlineCurlConfig {
+            width: 128,
+            height: 128,
+            cell_size: 0.5,
+            sea_level_y: 0.0,
+            surf_zone_width_m: 24.0,
+            ..CoastlineCurlConfig::default()
+        };
+        let mut cells = vec![GpuFluxCell::default(); cfg.cell_count()];
+        // Semicircular concave bay centered at (64, 64) with radius 32 cells (16 m)
+        for z in 0..cfg.height {
+            for x in 0..cfg.width {
+                let idx = (z * cfg.width + x) as usize;
+                let r = ((x as f32 - 64.0).powi(2) + (z as f32 - 64.0).powi(2)).sqrt();
+                let bed = (r - 32.0) * 0.12;
+                cells[idx] = GpuFluxCell {
+                    terrain_height: bed,
+                    water_depth: (-bed).max(0.0),
+                    ..GpuFluxCell::default()
+                };
+            }
+        }
+
+        let flux = FluidFluxGpu::new(
+            device,
+            FluidFluxGpuConfig {
+                width: cfg.width,
+                height: cfg.height,
+                cell_size: cfg.cell_size,
+                ..FluidFluxGpuConfig::default()
+            },
+            Some(&cells),
+        );
+        let curl_gpu = CoastlineCurlGpu::new(device, cfg);
+        curl_gpu.compute_sdf_from_flux(device, queue, &flux);
+        let sdf = curl_gpu.readback_sdf(device, queue).expect("bay sdf readback");
+
+        // Walk across the bay interior (x=48..80 at z=64) and verify smooth shore_dir rotation (no sharp kinks).
+        let mut max_step_dot_drop = 0.0_f32;
+        for x in 48..80 {
+            let a = sdf[(64 * cfg.width + x) as usize];
+            let b = sdf[(64 * cfg.width + x + 1) as usize];
+            let len_a = (a.shore_dir_x * a.shore_dir_x + a.shore_dir_z * a.shore_dir_z).sqrt();
+            assert!((len_a - 1.0).abs() < 1e-3, "shore_dir must be unit length, got {len_a}");
+            if (x as i32 - 64).abs() >= 3 {
+                let dot = a.shore_dir_x * b.shore_dir_x + a.shore_dir_z * b.shore_dir_z;
+                max_step_dot_drop = max_step_dot_drop.max(1.0 - dot);
+            }
+        }
+        assert!(
+            max_step_dot_drop < 0.08,
+            "Sobel-smoothed shore_dir across bay must vary smoothly without kinks (max 1-dot={max_step_dot_drop})"
+        );
+    }
+
+    #[test]
+    fn coastline_curl_lut_has_asymmetric_shoaling_and_steeper_breaking_crest() {
+        // Stage 0 shoaling must be asymmetrically forward-skewed (steeper front crest around u=0.38..0.40)
+        // while staying smooth and unfoamed.
+        let front_crest = CoastlineCurlGpu::sample_curl_lut(0.38, 0.0);
+        let back_tail = CoastlineCurlGpu::sample_curl_lut(0.72, 0.0);
+        assert!(
+            front_crest[1] > back_tail[1] * 1.5,
+            "Shoaling wave profile must skew forward asymmetrically: front={front_crest:?}, tail={back_tail:?}"
+        );
+        assert!(
+            front_crest[0] > 0.08 && front_crest[0] < 0.20 && front_crest[2] < 0.15,
+            "Shoaling wave must lean gently shoreward without premature foam: front={front_crest:?}"
+        );
+
+        // Stage 0.35 hollow barrel must pitch steeply with strong forward lip & cavity tuck.
+        let barrel_crest = CoastlineCurlGpu::sample_curl_lut(0.33, 0.35);
+        let barrel_cavity = CoastlineCurlGpu::sample_curl_lut(0.64, 0.35);
+        assert!(
+            barrel_crest[0] > 0.58 && barrel_crest[1] > 0.85 && barrel_crest[3] > 0.70,
+            "Breaking barrel crest must pitch steeply with strong curl_lip energy: crest={barrel_crest:?}"
+        );
+        assert!(
+            barrel_cavity[0] < -0.18,
+            "Breaking barrel cavity must tuck back underneath overhanging lip: cavity={barrel_cavity:?}"
+        );
+    }
+
+    #[test]
+    fn live_metal_sobel_smoothed_shore_dir_continuity_on_curved_bay() {
+        let _gpu_guard = METAL_GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let device_wrap = WgpuRenderDevice::new_or_fallback();
+        let Some((device, queue)) = device_wrap.device().zip(device_wrap.queue()) else {
+            if cfg!(target_os = "macos") {
+                panic!("macOS Metal adapter must execute curved-bay Sobel shore_dir test");
+            }
+            return;
+        };
+
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let cfg = CoastlineCurlConfig {
+            width: 128,
+            height: 128,
+            cell_size: 0.5,
+            sea_level_y: 0.0,
+            wave_height_m: 1.0,
+            wave_period_s: 5.5,
+            wave_wavelength_m: 12.0,
+            surf_zone_width_m: 26.0,
+            swash_runup_m: 6.0,
+            breaking_distance_m: 6.5,
+        };
+
+        // Construct a smooth concave curved bay/cove with a medial axis down x = 64:
+        // shore_z(x) rises smoothly from z=48 at the headlands to z=72 at the back of the cove (x=64).
+        let mut cells = vec![GpuFluxCell::default(); cfg.cell_count()];
+        for z in 0..cfg.height {
+            for x in 0..cfg.width {
+                let idx = (z * cfg.width + x) as usize;
+                let dx_c = (x as f32 - 64.0).abs();
+                let bay_depth = if dx_c < 44.0 {
+                    24.0 * (0.5 + 0.5 * (dx_c * std::f32::consts::PI / 44.0).cos())
+                } else {
+                    0.0
+                };
+                let shore_z = 48.0 + bay_depth;
+                let bed = (z as f32 - shore_z) * 0.08; // < 0 water (z < shore_z), > 0 land
+                cells[idx] = GpuFluxCell {
+                    terrain_height: bed,
+                    water_depth: (-bed).max(0.0),
+                    vel_x: 0.0,
+                    vel_z: 0.6,
+                    ..GpuFluxCell::default()
+                };
+            }
+        }
+
+        let flux = FluidFluxGpu::new(
+            device,
+            FluidFluxGpuConfig {
+                width: cfg.width,
+                height: cfg.height,
+                cell_size: cfg.cell_size,
+                ..FluidFluxGpuConfig::default()
+            },
+            Some(&cells),
+        );
+        let curl_gpu = CoastlineCurlGpu::new(device, cfg);
+        curl_gpu.compute_sdf_from_flux(device, queue, &flux);
+        curl_gpu.evaluate_waves(device, queue, &flux, 1.8);
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("poll curved bay");
+
+        let sdf = curl_gpu.readback_sdf(device, queue).expect("sdf readback");
+        let waves = curl_gpu.readback_waves(device, queue).expect("waves readback");
+        let curl_lip = curl_gpu
+            .readback_curl_lip(device, queue)
+            .expect("curl_lip readback");
+
+        // Verify Sobel-smoothed shore_dir continuity straight across the curved bay medial axis (x=64)
+        let mut min_adj_dot = 1.0_f32;
+        for &z in &[52u32, 56u32, 60u32] {
+            for x in 38u32..90u32 {
+                let a = sdf[(z * cfg.width + x) as usize];
+                let b = sdf[(z * cfg.width + (x + 1)) as usize];
+                let la = a.shore_dir_x.hypot(a.shore_dir_z);
+                assert!(
+                    la.is_finite() && (la - 1.0).abs() < 1e-3,
+                    "shore_dir must remain unit length at ({x},{z}), got len={la}"
+                );
+                let dot_ab = a.shore_dir_x * b.shore_dir_x + a.shore_dir_z * b.shore_dir_z;
+                min_adj_dot = min_adj_dot.min(dot_ab);
+            }
+            // Centerline x = 64 must aim smoothly straight into the bay apex (+Z) with no kink
+            let center = sdf[(z * cfg.width + 64) as usize];
+            assert!(
+                center.shore_dir_x.abs() < 0.10 && center.shore_dir_z > 0.95,
+                "Curved bay centerline at (64,{z}) must aim smoothly into cove (+Z), got ({}, {})",
+                center.shore_dir_x,
+                center.shore_dir_z
+            );
+            // Left and right cove flanks must flare symmetrically toward their curved shorelines
+            let left = sdf[(z * cfg.width + 46) as usize];
+            let right = sdf[(z * cfg.width + 82) as usize];
+            assert!(
+                left.shore_dir_x < -0.10 && right.shore_dir_x > 0.10,
+                "Curved bay flanks at z={z} must curve smoothly toward headlands: left=({}, {}), right=({}, {})",
+                left.shore_dir_x,
+                left.shore_dir_z,
+                right.shore_dir_x,
+                right.shore_dir_z
+            );
+        }
+
+        // Verify retained curl_lip energy and non-foamy shoaling wave displacement
+        let max_curl_lip = curl_lip.iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            curl_lip.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0),
+            "All curl_lip values must stay finite in [0, 1]"
+        );
+        let max_clean_shoal_y = waves
+            .iter()
+            .filter(|w| w.foam_intensity < 0.05)
+            .map(|w| w.disp_y)
+            .fold(0.0_f32, f32::max);
+
+        let err = pollster::block_on(scope.pop());
+        assert!(err.is_none(), "Metal validation error: {err:?}");
+        println!(
+            "Curved-Bay Sobel SDF + Multi-Line Waves Metal: min_adj_dot={min_adj_dot:.4} | max_curl_lip={max_curl_lip:.3} | max_clean_shoal_y={max_clean_shoal_y:.3}m"
+        );
+        assert!(
+            min_adj_dot > 0.96,
+            "Sobel-smoothed shore_dir across curved bay medial axis must stay continuous (dot > 0.96), got min_adj_dot={min_adj_dot}"
+        );
+        assert!(
+            max_curl_lip > 0.35,
+            "Breaking curved-bay waves must retain strong curl_lip energy, got max_curl_lip={max_curl_lip}"
+        );
+        assert!(
+            max_clean_shoal_y > 0.15,
+            "Clean non-foamy shoaling waves must still have real vertical displacement, got {max_clean_shoal_y} m"
         );
     }
 

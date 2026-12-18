@@ -1,15 +1,16 @@
-# Neptune (`v0.2.0`)
+# Neptune (`v0.3.0`)
 
 **Pure-Rust real-time GPU liquid, waterfall, and infinite ocean simulation engine built on `wgpu 30` (`MPL-2.0`, `#![deny(unsafe_code)]`).**
 
 Neptune is a standalone, engine-agnostic Rust fluid physics and rendering crate designed to plug directly into any `wgpu` renderer (Metal, Vulkan, DirectX 12, WebGPU) with zero game-engine lock-in. It unifies:
 
-- **Infinite CDLOD / Geometry-Clipmap Ocean (`ocean`, `ocean_render`):** 3-cascade GPU Stockham IFFT ocean spectrum (`8 KB` shared-memory tiled FFT, single-pass mip pyramid, `-52%` VRAM) + frustum-culled `16 m → 50 km` CDLOD ocean renderer with **HPG 2024 hexagonal aperiodic tiling** (eliminating aerial grid repetition), Toksvig roughness, Jerlov 1C crest subsurface scattering, Rayleigh/Mie horizon blend, and seamless coastal SWE transition.
-- **2.5D Shallow Water Equations & Multi-Bounce Caustics (`swe`, `swe_exact`):** Real-time rivers, plunge pools, coastlines, swash, `12×12` separable shared-memory normal maps, inverse SDF cutouts, coastline JFA SDF + 21-frame curling surf waves, and **dual-pass multi-bounce chromatic underwater caustics**.
+- **Infinite CDLOD / Geometry-Clipmap Ocean (`ocean`, `ocean_render`):** 3-cascade GPU Stockham IFFT ocean spectrum (`<= 8 KB` shared-memory tiled FFT split from mip pyramid, `-52%` VRAM) + frustum-culled `16 m → 50 km` CDLOD ocean renderer with **HPG 2024 hexagonal aperiodic tiling** (adaptive 21→5 fetch downshift), CCW backface culling, Toksvig roughness, Jerlov 1C crest subsurface scattering, Rayleigh/Mie horizon blend, optional shallow Beer-Lambert scene optics, and decoupled `surf_mask` coastal SWE transition.
+- **Photorealistic 3D Shorebreak Barrels, Eikonal Refraction & Mirror-Wet Swash (`shorebreak`):** GPU dispersive Eikonal wavefront phase field (`φ(x,z)`) with automatic Snell refraction and headland/sandbar focusing, zero-readback 48-byte `GpuBreakerSegment` + `GpuLipSegment` bridge, multi-valued 3D overhanging parametric barrels with area-conserving thinning & Weber-shredded falling lip curtains, backlit Jerlov 1C jade SSS, curved interior mouth reflections, sand-churned 3D impact rollers, 4D velocity-stretched Gaussian offshore spindrift, hysteretic mirror-wet swash sand (`.r=foam, .g=wetness`), dual-phase Voronoi spiderweb lace, RGB seabed caustics, and multi-valued `TubeQueryResult` + tick-aligned `sample_water_over_bed` (`WorldQuery::water`) CPU queries.
+- **2.5D Shallow Water Equations & Multi-Bounce Caustics (`swe`, `swe_exact`):** Real-time rivers, plunge pools, coastlines, swash, `12×12` separable shared-memory normal maps, inverse SDF cutouts, FluidFlux distance-scaled 8-neighbor Sobel coastline JFA SDF + dispersive multi-line 21-frame curling surf waves (`curl_lip_buffer`), hysteretic wet-sand retention, and **dual-pass multi-bounce chromatic underwater caustics**.
 - **Two-Way Multiphase Poured-Glass Waterfalls (`lip_extractor`, `waterfall`):** Sub-0.09 ms GPU SWE cliff-lip extractor with **multi-hop `> 48°` cliff-ledge cascade relaunch**, **live zero-CPU-readback GPU two-way plunge-pool mass/momentum/foam coupling** (`0.028 ms`), frustum & distance-LOD culled curved 3D poured-glass lens nappes (`IOR = 1.333`), `262,144` stateless `1/120 s` sparkling streaks, read-only TBDR depth, and `Rg16Float` TAA/TSR motion vectors.
 - **Subgroup-Accelerated Ballistic Particles & Atmospheric Mist Optics (`particles`, `vapor`):** Up to `65,536` Weber-breakup + rock-ledge ricochet + `32×32` 2D entrained-air downdraft packets with hardware `SUBGROUP` compaction (plus automatic portable WebGPU fallback), feeding a 1-thread/particle compute-prepped volumetric mist renderer with a **`32³` tileable 3D curl-noise LUT (`128 KB`)**, **physical 42°/52° spectral mist rainbows**, **Mie backscatter glory**, **4-tap crepuscular sun shafts**, and `Rg16Float` motion vectors.
 - **Morton-Sorted 3D APIC/FLIP & Indirect Anisotropic SSFR (`flip`, `ssfr`):** Single-ComputePass 3D APIC/FLIP solver with 3D Morton Z-order spatial sorting (`5.9×` tighter locality), `<= 8 KB` workgroup P2G atomic reduction & bit-packed 2-level Multigrid RB-SOR (`-33.8%` VRAM), paired with liquid-only `draw_indirect` velocity-aligned anisotropic SSFR (`-23.8%` VRAM) and `Rg16Float` velocity motion vectors.
-- **64-Byte Non-Blocking Hydrodynamic Acoustics & Plug-and-Play Facade (`acoustics`, `world`):** Zero-stall 3-frame GPU-to-CPU acoustic telemetry ring (`528 B` VRAM, `0.016 ms/dispatch` — discharge `m³/s`, plunge impact power `kW`, breaking energy, whitecaps, dominant Minnaert frequency `Hz`, 3D spatial centroid) and one-line `NeptuneWorld` presets (`waterfall_and_plunge_pool`, `open_ocean_and_coast`, `full_convergence`).
+- **64-Byte Non-Blocking Hydrodynamic Acoustics & Plug-and-Play Facade (`acoustics`, `world`):** Zero-stall 3-frame GPU-to-CPU acoustic telemetry ring (`560 B` VRAM, `0.016 ms/dispatch` — discharge `m³/s`, plunge impact power `kW`, breaking energy, whitecaps, dominant Minnaert frequency `Hz`, 3D spatial centroid, plus bit-packed `f16x2` coastal audio bands `swell_rumble`, `lip_thunder_impact`, `whitewater_hiss`, `swash_pebble_recede`, and `tube_enclosure`) and one-line `NeptuneWorld` presets (`waterfall_and_plunge_pool`, `open_ocean_and_coast`, `full_convergence`).
 
 ---
 
@@ -84,8 +85,10 @@ let audio = world.latest_acoustics(gpu.device()); // non-blocking 64-byte audio 
 
 ```bash
 cargo run --release --example neptune_quickstart
+cargo run --release --example shorebreak_showcase -- --capture-dir captures_shorebreak
 cargo test --release -- --test-threads=1
 cargo test --release --no-default-features --features ocean -- --test-threads=1
+cargo test --release --no-default-features --features swe -- --test-threads=1
 ```
 
 ---

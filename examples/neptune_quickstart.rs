@@ -15,7 +15,7 @@ fn main() {
     let queue = gpu.queue();
     let caps = gpu.capabilities();
     println!(
-        "Neptune v0.2 initialized on {} ({:?}) | subgroups={} f16={}",
+        "Neptune v0.3 initialized on {} ({:?}) | subgroups={} f16={}",
         gpu.adapter_name(),
         gpu.backend(),
         caps.has_subgroups,

@@ -38,6 +38,8 @@ pub mod lip_extractor;
 pub mod ocean;
 #[cfg(feature = "ocean")]
 pub mod ocean_render;
+#[cfg(feature = "ocean")]
+pub mod shorebreak;
 #[cfg(feature = "particles")]
 pub mod particles;
 #[cfg(feature = "ssfr")]
@@ -55,7 +57,7 @@ pub mod waterfall;
 #[cfg(feature = "world")]
 pub mod world;
 
-pub use buoyancy::FloatingRigidBody;
+pub use buoyancy::{FloatingRigidBody, FluidTubeSample, FluidTubeSampler};
 pub use error::{f16_bits_to_f32, FeelSpecKnob, NeptuneCapabilities, NeptuneDevice, NeptuneError};
 
 #[cfg(test)]
@@ -144,6 +146,13 @@ pub use lip_extractor::{
 pub use ocean::{IfftOceanConfig, IfftOceanGpu};
 #[cfg(feature = "ocean")]
 pub use ocean_render::{InfiniteOceanCamera, InfiniteOceanConfig, InfiniteOceanRenderer};
+#[cfg(feature = "ocean")]
+pub use shorebreak::{
+    BathymetrySample, GpuBreakerSegment, ShorebreakCamera, ShorebreakConfig, ShorebreakField,
+    ShorebreakLipSegment, ShorebreakRibbonGpu, ShorebreakSceneRenderer, ShorebreakSwashMap,
+    ShorebreakWaveTrain, SpindriftSprayGpu, TubeQueryResult, WAVE_RESPONSE_CARDS,
+    WaterImpactSlot, WaveResponseCard, WaveZone,
+};
 #[cfg(feature = "particles")]
 pub use particles::{
     FluidParticle, FluidParticleEmitter, FluidParticleKind, FluidParticlesConfig,
@@ -151,7 +160,9 @@ pub use particles::{
 };
 #[cfg(feature = "ssfr")]
 pub use ssfr::{FluidSsfrCamera, FluidSsfrConfig, FluidSsfrGpu};
-pub use surface::{FluidSurfaceSample, SampleFluidSurface};
+pub use surface::{
+    CoastalWaterSample, FluidSurfaceSample, SampleFluidSurface, sample_water_over_bed,
+};
 #[cfg(feature = "swe")]
 pub use swe::{CoastlineCurlConfig, CoastlineCurlGpu, FluidFluxGpu, FluidFluxGpuConfig, GpuFluxCell};
 #[cfg(feature = "swe")]

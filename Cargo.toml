@@ -1,10 +1,10 @@
 [package]
 name = "neptune"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MPL-2.0"
-description = "Pure-Rust real-time GPU liquid & ocean simulation engine on wgpu (SWE, 3D APIC/FLIP, anisotropic SSFR, poured-glass multiphase waterfalls, volumetric curl vapor, 3-cascade IFFT & CDLOD infinite ocean, acoustic telemetry, and buoyancy)"
+description = "Pure-Rust real-time GPU liquid, shorebreak barrel & ocean simulation engine on wgpu (Eikonal refraction, 3D overhanging barrels, mirror-wet swash, SWE, 3D APIC/FLIP, anisotropic SSFR, poured-glass waterfalls, volumetric curl vapor, 3-cascade IFFT & CDLOD infinite ocean, 64B coastal acoustics, and buoyancy)"
 repository = "https://github.com/xirtus/neptune"
 homepage = "https://github.com/xirtus/neptune"
 keywords = ["fluid", "water", "wgpu", "ocean", "waterfall"]
@@ -37,4 +37,8 @@ unsafe_code = "deny"
 
 [[example]]
 name = "neptune_quickstart"
+required-features = ["world"]
+
+[[example]]
+name = "shorebreak_showcase"
 required-features = ["world"]

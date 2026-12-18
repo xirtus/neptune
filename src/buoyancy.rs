@@ -145,6 +145,48 @@ pub trait FluidSurfaceSampler: std::fmt::Debug + Send + Sync {
     fn sample_fluid(&self, world_pos: Vec3, time_secs: f32) -> FluidSample;
 }
 
+/// Hollow-barrel tube geometry query output for surfboards, boats, and swimmers inside plunging waves.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FluidTubeSample {
+    /// World-space elevation of the water trough/floor beneath the barrel pocket in meters.
+    pub floor_y: f32,
+    /// World-space elevation of the overhanging curling lip ceiling in meters.
+    pub ceiling_y: f32,
+    /// Vertical clearance between the queried point and the overhanging lip ceiling in meters.
+    pub ceiling_gap: f32,
+    /// Physical overhanging lip water thickness overhead in meters.
+    pub lip_thickness: f32,
+    /// Normalized barrel enclosure coverage in `[0.0, 1.0]` (`0.0` = open face, `1.0` = deep hollow tube).
+    pub tube_cover: f32,
+    /// `true` when the queried 3D position sits inside an open hollow air pocket beneath the curling lip.
+    pub is_inside_air_pocket: bool,
+    /// Unit inward surface normal pointing from the barrel wall into the hollow air cavity.
+    pub inner_normal: Vec3,
+}
+
+impl Default for FluidTubeSample {
+    fn default() -> Self {
+        Self {
+            floor_y: 0.0,
+            ceiling_y: 0.0,
+            ceiling_gap: 0.0,
+            lip_thickness: 0.0,
+            tube_cover: 0.0,
+            is_inside_air_pocket: false,
+            inner_normal: Vec3::Y,
+        }
+    }
+}
+
+/// Optional extension trait for [`FluidSurfaceSampler`] providers that also model 3D hollow curling barrels.
+pub trait FluidTubeSampler: FluidSurfaceSampler {
+    /// Sample hollow-barrel tube cavity geometry at `world_pos` and `time_secs`, returning `None`
+    /// when no curling barrel exists or the fluid domain is single-valued.
+    fn sample_tube(&self, _world_pos: Vec3, _time_secs: f32) -> Option<FluidTubeSample> {
+        None
+    }
+}
+
 /// Simple flat-plane fluid surface for deterministic headless unit tests & benchmarks.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FlatFluidSurface {
@@ -175,6 +217,8 @@ impl FluidSurfaceSampler for FlatFluidSurface {
         }
     }
 }
+
+impl FluidTubeSampler for FlatFluidSurface {}
 
 /// Deterministic traveling sinusoidal swell sampler for pure-headless wave-response tests.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -214,6 +258,8 @@ impl FluidSurfaceSampler for SineWaveFluidSurface {
         }
     }
 }
+
+impl FluidTubeSampler for SineWaveFluidSurface {}
 
 // ============================================================================
 // 3. Multi-Pontoon Buoyancy Solver (BP_FluxBuoyancyComponent)
@@ -1497,5 +1543,42 @@ mod tests {
         let dry_m = crate_body.step_with_sampler(dt, |_x, _z| (water_y - 10.0, [0.0, 0.0]));
         assert!(dry_m.is_finite());
         assert_eq!(crate_body.wake_impulses().2, 0.0);
+    }
+
+    #[test]
+    fn fluid_tube_sampler_default_and_hollow_barrel_opt_in() {
+        let flat = FlatFluidSurface::default();
+        assert!(flat.sample_tube(Vec3::ZERO, 0.0).is_none());
+
+        let sine = SineWaveFluidSurface::default();
+        assert!(sine.sample_tube(Vec3::new(1.0, 0.0, 2.0), 0.5).is_none());
+
+        #[derive(Debug)]
+        struct BarrelTester;
+        impl FluidSurfaceSampler for BarrelTester {
+            fn sample_fluid(&self, _world_pos: Vec3, _time_secs: f32) -> FluidSample {
+                FluidSample::default()
+            }
+        }
+        impl FluidTubeSampler for BarrelTester {
+            fn sample_tube(&self, world_pos: Vec3, _time_secs: f32) -> Option<FluidTubeSample> {
+                Some(FluidTubeSample {
+                    floor_y: 0.0,
+                    ceiling_y: 2.2,
+                    ceiling_gap: 2.2 - world_pos.y,
+                    lip_thickness: 0.25,
+                    tube_cover: 0.85,
+                    is_inside_air_pocket: world_pos.y > 0.0 && world_pos.y < 2.2,
+                    inner_normal: Vec3::NEG_Y,
+                })
+            }
+        }
+
+        let tube = BarrelTester
+            .sample_tube(Vec3::new(0.0, 1.1, 0.0), 0.0)
+            .expect("custom barrel sampler must return tube geometry");
+        assert!(tube.is_inside_air_pocket);
+        assert!((tube.ceiling_gap - 1.1).abs() < 1e-6);
+        assert!((tube.tube_cover - 0.85).abs() < 1e-6);
     }
 }

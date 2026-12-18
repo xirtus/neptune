@@ -70,11 +70,115 @@ pub struct NeptuneAcousticTelemetry {
     pub dominant_frequency_hz: f32,
     /// Monotonic simulation frame index corresponding to this GPU reduction snapshot.
     pub frame_index: u32,
-    /// 16-byte struct size padding to exact 64 bytes.
-    pub _pad: [u32; 3],
+    /// Packed `f16x2` coastal bands: low 16 bits = `swell_rumble`, high 16 bits = `lip_thunder_impact`.
+    pub coastal_bands_ab: u32,
+    /// Packed `f16x2` coastal bands: low 16 bits = `whitewater_hiss`, high 16 bits = `swash_pebble_recede`.
+    pub coastal_bands_cd: u32,
+    /// Barrel tube acoustic enclosure: low 16 bits = `tube_cover` quantized to `0..=65535`, upper 16 bits = flags.
+    pub tube_enclosure_q16: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<NeptuneAcousticTelemetry>() == 64);
+
+/// Convert an `f32` value into an IEEE-754 binary16 half-float bit pattern.
+#[must_use]
+pub fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let frac = bits & 0x007F_FFFF;
+    if exp == 255 {
+        return sign | 0x7C00 | if frac != 0 { ((frac >> 13) as u16).max(1) } else { 0 };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7C00;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let mant = (frac | 0x0080_0000) >> (1 - new_exp);
+        let rounded = (mant + 0x1000) >> 13;
+        return sign | (rounded as u16);
+    }
+    let half_mant = (frac + 0x1000) >> 13;
+    if half_mant >= 0x0400 {
+        let inc_exp = new_exp + 1;
+        if inc_exp >= 31 {
+            return sign | 0x7C00;
+        }
+        return sign | ((inc_exp as u16) << 10);
+    }
+    sign | ((new_exp as u16) << 10) | (half_mant as u16)
+}
+
+#[inline]
+#[must_use]
+fn pack_f16x2(lo: f32, hi: f32) -> u32 {
+    u32::from(f32_to_f16_bits(lo)) | (u32::from(f32_to_f16_bits(hi)) << 16)
+}
+
+impl NeptuneAcousticTelemetry {
+    /// Unpack low-frequency deep/shoaling ocean swell rumble intensity (`coastal_bands_ab` low f16).
+    #[inline]
+    #[must_use]
+    pub fn swell_rumble(&self) -> f32 {
+        crate::error::f16_bits_to_f32((self.coastal_bands_ab & 0xFFFF) as u16)
+    }
+
+    /// Unpack plunging lip / heavy breaking-crest thunder impact (`coastal_bands_ab` high f16).
+    #[inline]
+    #[must_use]
+    pub fn lip_thunder_impact(&self) -> f32 {
+        crate::error::f16_bits_to_f32(((self.coastal_bands_ab >> 16) & 0xFFFF) as u16)
+    }
+
+    /// Unpack aerated surf / whitewater foam hiss (`coastal_bands_cd` low f16).
+    #[inline]
+    #[must_use]
+    pub fn whitewater_hiss(&self) -> f32 {
+        crate::error::f16_bits_to_f32((self.coastal_bands_cd & 0xFFFF) as u16)
+    }
+
+    /// Unpack shallow beach swash run-up / pebble-recede percolation (`coastal_bands_cd` high f16).
+    #[inline]
+    #[must_use]
+    pub fn swash_pebble_recede(&self) -> f32 {
+        crate::error::f16_bits_to_f32(((self.coastal_bands_cd >> 16) & 0xFFFF) as u16)
+    }
+
+    /// Unpack normalized barrel tube acoustic enclosure in `[0.0, 1.0]` (`tube_enclosure_q16` low u16).
+    #[inline]
+    #[must_use]
+    pub fn tube_enclosure(&self) -> f32 {
+        ((self.tube_enclosure_q16 & 0xFFFF) as f32) / 65535.0
+    }
+
+    /// Upper 16-bit coastal/tube acoustic status flags from `tube_enclosure_q16`.
+    #[inline]
+    #[must_use]
+    pub const fn tube_enclosure_flags(&self) -> u16 {
+        ((self.tube_enclosure_q16 >> 16) & 0xFFFF) as u16
+    }
+
+    /// Pack all 4 coastal frequency bands (`f16x2`) and quantized barrel tube enclosure into this 64-byte packet.
+    #[inline]
+    pub fn pack_coastal_bands(
+        &mut self,
+        swell_rumble: f32,
+        lip_thunder_impact: f32,
+        whitewater_hiss: f32,
+        swash_pebble_recede: f32,
+        tube_cover: f32,
+        flags: u16,
+    ) {
+        self.coastal_bands_ab = pack_f16x2(swell_rumble, lip_thunder_impact);
+        self.coastal_bands_cd = pack_f16x2(whitewater_hiss, swash_pebble_recede);
+        let q16 = (tube_cover.clamp(0.0, 1.0) * 65535.0).round() as u32;
+        self.tube_enclosure_q16 = (q16 & 0xFFFF) | (u32::from(flags) << 16);
+    }
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
@@ -100,6 +204,8 @@ pub struct AcousticReduceSources<'a> {
     pub swe_cells: Option<(&'a wgpu::Buffer, u32, u32, f32, [f32; 2])>,
     /// Optional 3-cascade IFFT ocean solver supplying displacement and whitecap foam textures.
     pub ocean: Option<&'a IfftOceanGpu>,
+    /// Optional shorebreak breaker buffer pair: `(breakers_buffer, optional_count_buffer, max_breakers)`.
+    pub shorebreak_breakers: Option<(&'a wgpu::Buffer, Option<&'a wgpu::Buffer>, u32)>,
     /// Optional `DrawIndirectArgs` buffer (`FluidParticlesGpu::indirect_args_buffer()`), whose `u32[1]` holds alive count.
     pub particle_indirect_args: Option<&'a wgpu::Buffer>,
     /// Fallback active particle count when `particle_indirect_args` is `None` (e.g. `FluidFlipGpu::particle_count()`).
@@ -118,6 +224,7 @@ impl Default for AcousticReduceSources<'_> {
             lips: None,
             swe_cells: None,
             ocean: None,
+            shorebreak_breakers: None,
             particle_indirect_args: None,
             particle_count_fallback: 0,
             water_level_y: 0.0,
@@ -156,9 +263,9 @@ struct NeptuneAcousticTelemetry {
     peak_wave_height_m: f32,
     dominant_frequency_hz: f32,
     frame_index: u32,
-    pad0: u32,
-    pad1: u32,
-    pad2: u32,
+    coastal_bands_ab: u32,
+    coastal_bands_cd: u32,
+    tube_enclosure_q16: u32,
 };
 
 struct GpuLipSegment {
@@ -192,9 +299,13 @@ const ACCUM_PEAK_WAVE_HEIGHT: u32 = 10u;
 const ACCUM_OCEAN_SAMPLE_COUNT: u32 = 11u;
 const ACCUM_SWE_FOAM_WEIGHT: u32 = 12u;
 const ACCUM_SWE_WET_COUNT: u32 = 13u;
+const ACCUM_COASTAL_SWELL: u32 = 14u;
+const ACCUM_COASTAL_THUNDER: u32 = 15u;
+const ACCUM_COASTAL_HISS: u32 = 16u;
+const ACCUM_COASTAL_SWASH: u32 = 17u;
 
 @group(0) @binding(0) var<uniform> u: AcousticUniforms;
-@group(0) @binding(1) var<storage, read_write> accum: array<atomic<u32>, 16>;
+@group(0) @binding(1) var<storage, read_write> accum: array<atomic<u32>, 24>;
 @group(0) @binding(2) var<storage, read_write> telemetry: NeptuneAcousticTelemetry;
 
 // Reused across all reduction kernels: 64*16 + 64*16 + 64*4 = 2,304 bytes (2.25 KB <= 4 KB).
@@ -325,8 +436,9 @@ fn cs_acoustic_reduce_swe(
     @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_index) lid: u32,
 ) {
-    var f0 = vec4<f32>(0.0); // (swe_energy, foam_weight, wave_height_max, cent_w)
-    var f1 = vec4<f32>(0.0); // (w*x, w*y, w*z, 0)
+    var f0 = vec4<f32>(0.0); // (swe_energy, foam_weight, wave_height_max, lip_thunder_e)
+    var f1 = vec4<f32>(0.0); // (w*x, w*y, w*z, swash_recede_e)
+    var f2 = vec4<f32>(0.0); // (swell_rumble_e, whitewater_hiss_e, 0, 0)
     var wet_cnt = 0u;
 
     let w = u.dims.y;
@@ -346,11 +458,13 @@ fn cs_acoustic_reduce_swe(
             let idx = gy * w + gx;
             if (idx < total_cells) {
                 let c = swe_cells[idx];
+                let wetness = clamp(select(0.0, c.wetness_mask, is_finite_f32(c.wetness_mask)), 0.0, 1.0);
+                let foam = clamp(select(0.0, c.foam_density, is_finite_f32(c.foam_density)), 0.0, 1.0);
                 if (c.water_depth > 0.005 && c.obstacle_mask < 0.5 && is_finite_f32(c.water_depth)) {
                     let vx = select(0.0, c.vel_x, is_finite_f32(c.vel_x));
                     let vz = select(0.0, c.vel_z, is_finite_f32(c.vel_z));
                     let v2 = vx * vx + vz * vz;
-                    let foam = clamp(select(0.0, c.foam_density, is_finite_f32(c.foam_density)), 0.0, 1.0);
+                    let speed = sqrt(v2);
                     let crest = clamp(select(0.0, c.breaking_crest, is_finite_f32(c.breaking_crest)), 0.0, 1.0);
 
                     let ke = 0.5 * rho * area * c.water_depth * v2;
@@ -366,14 +480,26 @@ fn cs_acoustic_reduce_swe(
                     let is_basin = c.terrain_height < water_y + 1.0;
                     let local_wave = select(0.0, max(c.terrain_height + c.water_depth - water_y, 0.0), is_basin);
 
+                    let deep_w = smoothstep(0.15, 0.85, c.water_depth);
+                    let swell_e = (ke * deep_w + local_wave * area * 250.0) * e_scale;
+                    let thunder_e = rho * g * area * max(c.water_depth, 0.08) * crest * crest * e_scale;
+                    let hiss_e = area * (foam * (200.0 + 150.0 * speed) + crest * 300.0) * e_scale;
+                    let shallow_w = clamp(1.0 - c.water_depth / 0.35, 0.0, 1.0);
+                    let swash_e = area * shallow_w * speed * (0.4 + 0.6 * wetness) * 800.0 * e_scale;
+
                     f0 = vec4<f32>(
                         f0.x + cell_energy,
                         f0.y + foam_w,
                         max(f0.z, local_wave),
-                        f0.w + cell_energy,
+                        f0.w + thunder_e,
                     );
-                    f1 = f1 + vec4<f32>(cell_energy * wx, cell_energy * wy, cell_energy * wz, 0.0);
+                    f1 = f1 + vec4<f32>(cell_energy * wx, cell_energy * wy, cell_energy * wz, swash_e);
+                    f2 = f2 + vec4<f32>(swell_e, hiss_e, 0.0, 0.0);
                     wet_cnt = wet_cnt + 1u;
+                } else if (c.obstacle_mask < 0.5 && wetness > 0.15) {
+                    // Freshly exposed receding wet beach sand percolation hiss.
+                    let recede_e = area * wetness * (0.2 + foam) * 40.0 * e_scale;
+                    f1.w = f1.w + recede_e;
                 }
             }
         }
@@ -403,11 +529,36 @@ fn cs_acoustic_reduce_swe(
             atomic_add_f32(ACCUM_SWE_ENERGY, s0.x);
             atomic_add_f32(ACCUM_SWE_FOAM_WEIGHT, s0.y);
             atomic_max_f32_nonneg(ACCUM_PEAK_WAVE_HEIGHT, s0.z);
-            atomic_add_f32(ACCUM_CENTROID_W, s0.w);
+            atomic_add_f32(ACCUM_COASTAL_THUNDER, s0.w);
+            atomic_add_f32(ACCUM_CENTROID_W, s0.x);
             atomic_add_f32(ACCUM_CENTROID_WX, s1.x);
             atomic_add_f32(ACCUM_CENTROID_WY, s1.y);
             atomic_add_f32(ACCUM_CENTROID_WZ, s1.z);
             atomicAdd(&accum[ACCUM_SWE_WET_COUNT], sc);
+        }
+        if (s1.w > 0.0) {
+            atomic_add_f32(ACCUM_COASTAL_SWASH, s1.w);
+        }
+    }
+
+    // Round 2: reuse wg_f0 (zero extra shared memory) for swell_rumble & whitewater_hiss.
+    wg_f0[lid] = f2;
+    workgroupBarrier();
+
+    for (var stride = 32u; stride > 0u; stride = stride >> 1u) {
+        if (lid < stride) {
+            wg_f0[lid] = wg_f0[lid] + wg_f0[lid + stride];
+        }
+        workgroupBarrier();
+    }
+
+    if (lid == 0u) {
+        let s2 = wg_f0[0];
+        if (s2.x > 0.0) {
+            atomic_add_f32(ACCUM_COASTAL_SWELL, s2.x);
+        }
+        if (s2.y > 0.0) {
+            atomic_add_f32(ACCUM_COASTAL_HISS, s2.y);
         }
     }
 }
@@ -521,6 +672,21 @@ fn cs_acoustic_finalize() {
     }
     let dom_freq = select(0.0, f_accum / w_total, w_total > 1e-6);
 
+    let e_swell = max(bitcast<f32>(atomicLoad(&accum[ACCUM_COASTAL_SWELL])), 0.0);
+    let e_thunder = max(bitcast<f32>(atomicLoad(&accum[ACCUM_COASTAL_THUNDER])), 0.0);
+    let e_hiss = max(bitcast<f32>(atomicLoad(&accum[ACCUM_COASTAL_HISS])), 0.0);
+    let e_swash = max(bitcast<f32>(atomicLoad(&accum[ACCUM_COASTAL_SWASH])), 0.0);
+
+    let swell_rumble = clamp(1.0 - exp(-(e_swell + peak_wave * 1500.0) / 25000.0), 0.0, 1.0);
+    let lip_thunder = clamp(1.0 - exp(-(e_thunder + power * 0.25) / 20000.0), 0.0, 1.0);
+    let whitewater_hiss = clamp(1.0 - exp(-(e_hiss + whitecap * 8000.0 + swe_e * 0.05) / 12000.0), 0.0, 1.0);
+    let swash_recede = clamp(1.0 - exp(-e_swash / 6000.0), 0.0, 1.0);
+
+    // Quantize curling-lip / barrel enclosure heuristic into low 16 bits; reserve upper 16 bits for flags.
+    let tube_cover_est = clamp(lip_thunder * 0.65 + whitewater_hiss * 0.20, 0.0, 1.0);
+    let tube_q16 = u32(round(tube_cover_est * 65535.0)) & 0xFFFFu;
+    let acoustic_flags = select(0u, 1u, (swe_e > 1e-3) || (power > 1e-3) || (whitecap > 1e-4));
+
     telemetry.total_discharge_q = q;
     telemetry.impact_power_watts = power;
     telemetry.swe_breaking_energy = swe_e;
@@ -534,11 +700,11 @@ fn cs_acoustic_finalize() {
     telemetry.peak_wave_height_m = peak_wave;
     telemetry.dominant_frequency_hz = dom_freq;
     telemetry.frame_index = u.flags.x;
-    telemetry.pad0 = 0u;
-    telemetry.pad1 = 0u;
-    telemetry.pad2 = 0u;
+    telemetry.coastal_bands_ab = pack2x16float(vec2<f32>(swell_rumble, lip_thunder));
+    telemetry.coastal_bands_cd = pack2x16float(vec2<f32>(whitewater_hiss, swash_recede));
+    telemetry.tube_enclosure_q16 = tube_q16 | (acoustic_flags << 16u);
 
-    for (var i = 0u; i < 16u; i = i + 1u) {
+    for (var i = 0u; i < 24u; i = i + 1u) {
         atomicStore(&accum[i], 0u);
     }
 }
@@ -610,7 +776,7 @@ impl NeptuneAcousticRing {
         });
         let accum_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("neptune_acoustic_accum"),
-            contents: &[0u8; 64],
+            contents: &[0u8; 96],
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         let telemetry_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1355,12 +1521,23 @@ mod tests {
             peak_wave_height_m: 1.85,
             dominant_frequency_hz: 642.0,
             frame_index: 42,
-            _pad: [0; 3],
+            coastal_bands_ab: 0,
+            coastal_bands_cd: 0,
+            tube_enclosure_q16: 0,
         };
-        let bytes = bytemuck::bytes_of(&sample);
+        let mut packed = sample;
+        packed.pack_coastal_bands(0.35, 0.72, 0.58, 0.21, 0.85, 0x0003);
+        assert!((packed.swell_rumble() - 0.35).abs() < 2e-3);
+        assert!((packed.lip_thunder_impact() - 0.72).abs() < 2e-3);
+        assert!((packed.whitewater_hiss() - 0.58).abs() < 2e-3);
+        assert!((packed.swash_pebble_recede() - 0.21).abs() < 2e-3);
+        assert!((packed.tube_enclosure() - 0.85).abs() < 1e-4);
+        assert_eq!(packed.tube_enclosure_flags(), 0x0003);
+
+        let bytes = bytemuck::bytes_of(&packed);
         assert_eq!(bytes.len(), 64);
         let decoded: &NeptuneAcousticTelemetry = bytemuck::from_bytes(bytes);
-        assert_eq!(*decoded, sample);
+        assert_eq!(*decoded, packed);
     }
 
     #[test]
@@ -1490,6 +1667,7 @@ mod tests {
                 origin_xz,
             )),
             ocean: Some(&ocean),
+            shorebreak_breakers: None,
             particle_indirect_args: None,
             particle_count_fallback: 24_576,
             water_level_y: 0.0,
@@ -1542,6 +1720,19 @@ mod tests {
         assert_eq!(blocking.active_particle_count, 24_576);
         assert!(blocking.peak_wave_height_m > 0.0);
         assert!(blocking.dominant_frequency_hz > 50.0);
+        assert!(
+            (0.0..=1.0).contains(&blocking.swell_rumble())
+                && (0.0..=1.0).contains(&blocking.lip_thunder_impact())
+                && (0.0..=1.0).contains(&blocking.whitewater_hiss())
+                && (0.0..=1.0).contains(&blocking.swash_pebble_recede())
+                && (0.0..=1.0).contains(&blocking.tube_enclosure())
+        );
+        assert!(
+            blocking.lip_thunder_impact() > 0.0 && blocking.whitewater_hiss() > 0.0,
+            "waterfall + SWE breaking surf must drive coastal acoustic bands: thunder={}, hiss={}",
+            blocking.lip_thunder_impact(),
+            blocking.whitewater_hiss()
+        );
 
         // 4. Verify non-blocking 3-frame async staging ring retrieval.
         for frame in 2..=4_u32 {

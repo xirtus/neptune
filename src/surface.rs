@@ -98,11 +98,105 @@ impl Default for FluidSurfaceSample {
     }
 }
 
+/// Water column sample evaluated above a terrain/seabed elevation (`WorldQuery::water` seam).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CoastalWaterSample {
+    /// World-space water surface Y elevation in meters.
+    pub surface_height: f32,
+    /// Exact water column depth above `bed_height_y` in meters (`surface_height - bed_height_y`).
+    pub depth: f32,
+    /// Unit surface normal pointing upward (`+Y` on still water).
+    pub normal: [f32; 3],
+    /// Surface fluid flow / orbital velocity `[vx, vy, vz]` in m/s.
+    pub flow_velocity: [f32; 3],
+    /// Crest, rapids, or shoreline foam density in `[0.0, 1.0]`.
+    pub foam_density: f32,
+    /// Estimated wave-breaking intensity in `[0.0, 1.0]`.
+    pub breaking_intensity: f32,
+    /// Bed/sand wetness mask in `[0.0, 1.0]` (`1.0` when submerged).
+    pub wetness: f32,
+    /// Dominant fluid domain at the sampled location.
+    pub domain: FluidDomain,
+}
+
+impl Default for CoastalWaterSample {
+    fn default() -> Self {
+        Self {
+            surface_height: 0.0,
+            depth: 0.0,
+            normal: [0.0, 1.0, 0.0],
+            flow_velocity: [0.0, 0.0, 0.0],
+            foam_density: 0.0,
+            breaking_intensity: 0.0,
+            wetness: 0.0,
+            domain: FluidDomain::Ocean,
+        }
+    }
+}
+
 /// Unified fluid surface sampling interface across ocean, river, and local FluxFluid domains.
 pub trait SampleFluidSurface: std::fmt::Debug {
     /// Sample the fluid surface elevation, normal, flow velocity, foam, and domain at
     /// `world_pos = [x, y, z]` and simulation timestamp `time_secs`.
     fn sample_fluid_surface(&self, world_pos: [f32; 3], time_secs: f32) -> FluidSurfaceSample;
+}
+
+/// Pure-Rust query for water column state over a terrain/seabed height `bed_height_y`.
+///
+/// Returns `None` when dry (`surface_height <= bed_height_y + 0.002`) or when any input or
+/// sampled field is non-finite, and `Some(CoastalWaterSample)` with exact
+/// `depth = surface_height - bed_height_y` when submerged.
+#[must_use]
+pub fn sample_water_over_bed(
+    sampler: &(impl SampleFluidSurface + ?Sized),
+    world_x: f32,
+    world_z: f32,
+    time_secs: f32,
+    bed_height_y: f32,
+) -> Option<CoastalWaterSample> {
+    if !world_x.is_finite()
+        || !world_z.is_finite()
+        || !time_secs.is_finite()
+        || !bed_height_y.is_finite()
+    {
+        return None;
+    }
+
+    let sample = sampler.sample_fluid_surface([world_x, bed_height_y, world_z], time_secs);
+    if !sample.height.is_finite()
+        || !sample.foam_density.is_finite()
+        || !sample.normal.iter().all(|v| v.is_finite())
+        || !sample.flow_velocity.iter().all(|v| v.is_finite())
+    {
+        return None;
+    }
+
+    if sample.height <= bed_height_y + 0.002 {
+        return None;
+    }
+
+    let depth = sample.height - bed_height_y;
+    let normal = normalize_or_up(sample.normal);
+    let foam_density = sample.foam_density.clamp(0.0, 1.0);
+    let slope_break = ((1.0 - normal[1].clamp(0.0, 1.0)) * 3.5).clamp(0.0, 1.0);
+    let shallow_cue = if depth < 0.75 {
+        (1.0 - depth / 0.75) * foam_density
+    } else {
+        0.0
+    };
+    let breaking_intensity =
+        (foam_density * 0.65 + slope_break * 0.55 + shallow_cue * 0.35).clamp(0.0, 1.0);
+
+    Some(CoastalWaterSample {
+        surface_height: sample.height,
+        depth,
+        normal,
+        flow_velocity: sample.flow_velocity,
+        foam_density,
+        breaking_intensity,
+        wetness: 1.0,
+        domain: sample.domain,
+    })
 }
 
 // ============================================================================
@@ -994,5 +1088,38 @@ mod tests {
         assert_eq!(q_pool.surface.domain, FluidDomain::LocalFluxPool);
         assert!(q_pool.buoyancy_force[1] > 2000.0);
         assert!(q_pool.drag_force[1] > 0.0, "downward velocity must experience upward damping drag");
+    }
+
+    #[test]
+    fn sample_water_over_bed_handles_dry_wet_threshold_and_non_finite() {
+        let world = UnifiedFluidWorld::new(OceanCascade6::flat(1.0));
+
+        // Dry bed above surface and within +0.002 m threshold -> None
+        assert!(sample_water_over_bed(&world, 0.0, 0.0, 0.0, 1.2).is_none());
+        assert!(sample_water_over_bed(&world, 0.0, 0.0, 0.0, 0.9985).is_none());
+        assert!(sample_water_over_bed(&world, f32::NAN, 0.0, 0.0, 0.0).is_none());
+        assert!(sample_water_over_bed(&world, 0.0, 0.0, 0.0, f32::INFINITY).is_none());
+
+        // Submerged bed -> Some with exact depth = surface_height - bed_height_y
+        let wet = sample_water_over_bed(&world, 4.0, -2.0, 1.5, 0.25)
+            .expect("bed 0.75 m below flat 1.0 m ocean must return Some");
+        assert!((wet.surface_height - 1.0).abs() < 1e-6);
+        assert!((wet.depth - 0.75).abs() < 1e-6);
+        assert_eq!(wet.normal, [0.0, 1.0, 0.0]);
+        assert_eq!(wet.wetness, 1.0);
+        assert_eq!(wet.domain, FluidDomain::Ocean);
+
+        // Non-finite sampler output -> None
+        #[derive(Debug)]
+        struct BadSampler;
+        impl SampleFluidSurface for BadSampler {
+            fn sample_fluid_surface(&self, _world_pos: [f32; 3], _time_secs: f32) -> FluidSurfaceSample {
+                FluidSurfaceSample {
+                    height: f32::NAN,
+                    ..Default::default()
+                }
+            }
+        }
+        assert!(sample_water_over_bed(&BadSampler, 0.0, 0.0, 0.0, 0.0).is_none());
     }
 }

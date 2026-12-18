@@ -14,6 +14,8 @@
 //!    (with optional `Rg16Float` TAA/TSR motion-vector MRT output).
 
 use bevy_math::{Mat4, Vec3, Vec4};
+use bytemuck::{Pod, Zeroable};
+use wgpu::util::DeviceExt;
 
 use crate::acoustics::{AcousticReduceSources, NeptuneAcousticRing, NeptuneAcousticTelemetry};
 use crate::error::NeptuneError;
@@ -26,7 +28,12 @@ use crate::ocean_render::{InfiniteOceanCamera, InfiniteOceanConfig, InfiniteOcea
 use crate::particles::{
     FluidParticlesConfig, FluidParticlesGpu, default_waterfall_and_surf_emitters,
 };
+use crate::shorebreak::{
+    MAX_BREAKER_SEGMENTS, ShorebreakConfig, ShorebreakField, ShorebreakRibbonGpu,
+    ShorebreakSwashMap, SpindriftSprayGpu, TubeQueryResult, WaterImpactSlot,
+};
 use crate::ssfr::{FluidSsfrCamera, FluidSsfrConfig, FluidSsfrGpu};
+use crate::surface::{CoastalWaterSample, FluidDomain};
 use crate::swe::{
     CoastalWaveForcing, CoastlineCurlConfig, CoastlineCurlGpu, FluidFluxGpu, FluidFluxGpuConfig,
     GpuFluxCell, GpuFluxImpulse,
@@ -183,7 +190,7 @@ impl NeptuneCameraView {
 }
 
 /// Complete configuration used by [`NeptuneWorld::new`] and preset builders.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct NeptuneWorldConfig {
     /// Active preset identity.
     pub preset: NeptunePreset,
@@ -219,6 +226,8 @@ pub struct NeptuneWorldConfig {
     pub ssfr_config: FluidSsfrConfig,
     /// Coastline JFA SDF & 21-frame curl wave configuration.
     pub coastline_config: CoastlineCurlConfig,
+    /// Curved-bay Eikonal shorebreak simulation, overhanging barrels, and spindrift configuration.
+    pub shorebreak_config: ShorebreakConfig,
     /// Enable 2.5D shallow-water simulation.
     pub enable_swe: bool,
     /// Enable 3-cascade IFFT ocean simulation.
@@ -237,6 +246,8 @@ pub struct NeptuneWorldConfig {
     pub enable_ssfr: bool,
     /// Enable coastal JFA SDF + 21-frame curl surf wave evaluation.
     pub enable_coastline_curl: bool,
+    /// Enable curved-bay Eikonal shorebreak barrels, hysteretic swash, and 4D offshore spindrift.
+    pub enable_shorebreak: bool,
     /// Enable 64-byte GPU-to-CPU async hydrodynamic acoustic telemetry ring.
     pub enable_acoustics: bool,
     /// Number of SWE substeps executed per [`NeptuneWorld::step`] call.
@@ -292,23 +303,39 @@ impl NeptuneWorldConfig {
             sea_level_y: water_level_y,
             ..CoastlineCurlConfig::default()
         };
+        let shorebreak_config = ShorebreakConfig {
+            sea_level_y: water_level_y,
+            color_format: wgpu::TextureFormat::Rgba16Float,
+            depth_format: wgpu::TextureFormat::Depth32Float,
+            ..ShorebreakConfig::curved_emerald_cove()
+        };
         let flip_config = FlipGridConfig {
             grid_origin: [-8.0, -2.0, -8.0],
             ..FlipGridConfig::default()
         };
 
-        let (enable_ocean, enable_swe, enable_lip, enable_particles, enable_wf, enable_vapor, enable_flip, enable_ssfr, enable_coast) =
-            match preset {
-                NeptunePreset::WaterfallAndPlungePool => {
-                    (false, true, true, true, true, true, false, false, false)
-                }
-                NeptunePreset::OpenOceanAndCoast => {
-                    (true, true, false, false, false, false, false, false, true)
-                }
-                NeptunePreset::FullConvergence => {
-                    (true, true, true, true, true, true, true, true, false)
-                }
-            };
+        let (
+            enable_ocean,
+            enable_swe,
+            enable_lip,
+            enable_particles,
+            enable_wf,
+            enable_vapor,
+            enable_flip,
+            enable_ssfr,
+            enable_coast,
+            enable_shorebreak,
+        ) = match preset {
+            NeptunePreset::WaterfallAndPlungePool => {
+                (false, true, true, true, true, true, false, false, false, false)
+            }
+            NeptunePreset::OpenOceanAndCoast => {
+                (true, true, false, true, false, true, false, false, true, true)
+            }
+            NeptunePreset::FullConvergence => {
+                (true, true, true, true, true, true, true, true, true, true)
+            }
+        };
 
         Self {
             preset,
@@ -325,6 +352,8 @@ impl NeptuneWorldConfig {
                 depth_format: Some(wgpu::TextureFormat::Depth32Float),
                 sea_level_y: water_level_y,
                 render_sky_backdrop: matches!(preset, NeptunePreset::OpenOceanAndCoast),
+                clear_color_on_render: matches!(preset, NeptunePreset::OpenOceanAndCoast),
+                clear_depth_on_render: matches!(preset, NeptunePreset::OpenOceanAndCoast),
                 ..InfiniteOceanConfig::default()
             },
             lip_config,
@@ -334,6 +363,7 @@ impl NeptuneWorldConfig {
             flip_config,
             ssfr_config,
             coastline_config,
+            shorebreak_config,
             enable_swe,
             enable_ocean,
             enable_lip_extractor: enable_lip,
@@ -343,6 +373,7 @@ impl NeptuneWorldConfig {
             enable_flip,
             enable_ssfr,
             enable_coastline_curl: enable_coast,
+            enable_shorebreak,
             enable_acoustics: true,
             swe_substeps: 2,
             plunge_couple_strength: 1.0,
@@ -378,6 +409,11 @@ pub struct NeptuneWorld {
     config: NeptuneWorldConfig,
     ocean: Option<IfftOceanGpu>,
     ocean_renderer: Option<InfiniteOceanRenderer>,
+    shorebreak: Option<ShorebreakField>,
+    shorebreak_swash: Option<ShorebreakSwashMap>,
+    shorebreak_ribbon: Option<ShorebreakRibbonGpu>,
+    shorebreak_spindrift: Option<SpindriftSprayGpu>,
+    shorebreak_resources: Option<ShorebreakWorldGpuResources>,
     swe: Option<FluidFluxGpu>,
     coastline: Option<CoastlineCurlGpu>,
     lip_extractor: Option<FluidLipExtractorGpu>,
@@ -466,24 +502,14 @@ impl NeptuneWorld {
         config.ocean_render_config.color_format = config.color_format;
         config.ocean_render_config.depth_format = Some(config.depth_format);
         config.ocean_render_config.sea_level_y = config.water_level_y;
+        config.shorebreak_config.sea_level_y = config.water_level_y;
+        config.shorebreak_config.color_format = config.color_format;
+        config.shorebreak_config.depth_format = config.depth_format;
 
         let (fallback_scene_color_tex, fallback_scene_color_view) =
             create_fallback_scene_color(device, w, h, config.color_format);
         let (fallback_scene_depth_tex, fallback_scene_depth_view) =
             create_fallback_scene_depth(device, w, h, config.depth_format);
-
-        // Clear fallback targets once so Metal never samples uninitialized textures.
-        {
-            let mut init_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("neptune_world_init_fallbacks"),
-            });
-            encode_clear_fallbacks(
-                &mut init_enc,
-                &fallback_scene_color_view,
-                &fallback_scene_depth_view,
-            );
-            queue.submit(Some(init_enc.finish()));
-        }
 
         let ocean = if config.enable_ocean {
             let oc = IfftOceanGpu::new(device, queue, config.ocean_config);
@@ -498,8 +524,42 @@ impl NeptuneWorld {
             None
         };
 
+        let (
+            shorebreak,
+            shorebreak_swash,
+            shorebreak_ribbon,
+            shorebreak_spindrift,
+            shorebreak_resources,
+        ) = if config.enable_shorebreak {
+            let sb = ShorebreakField::new(device, queue, config.shorebreak_config.clone())?;
+            let swash = ShorebreakSwashMap::new(device, queue, &sb)?;
+            let ribbon = ShorebreakRibbonGpu::new(device, config.color_format, config.depth_format)?;
+            let spindrift =
+                SpindriftSprayGpu::new(device, &sb, config.color_format, config.depth_format)?;
+            let res = ShorebreakWorldGpuResources::new(device, &sb)?;
+            (Some(sb), Some(swash), Some(ribbon), Some(spindrift), Some(res))
+        } else {
+            (None, None, None, None, None)
+        };
+
+        // Clear fallback targets (and 1x1 shorebreak dummy depth) once so Metal never samples uninitialized textures.
+        {
+            let mut init_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("neptune_world_init_fallbacks"),
+            });
+            encode_clear_fallbacks(
+                &mut init_enc,
+                &fallback_scene_color_view,
+                &fallback_scene_depth_view,
+            );
+            if let Some(ref res) = shorebreak_resources {
+                encode_clear_depth_only(&mut init_enc, &res.dummy_depth_view);
+            }
+            queue.submit(Some(init_enc.finish()));
+        }
+
         let swe_cells_init = if config.enable_swe {
-            Some(build_preset_swe_cells(&config))
+            Some(build_preset_swe_cells(&config, shorebreak.as_ref()))
         } else {
             None
         };
@@ -537,7 +597,11 @@ impl NeptuneWorld {
         };
 
         let particles = if config.enable_particles {
-            let emitters = default_waterfall_and_surf_emitters(config.water_level_y);
+            let emitters = if !config.enable_lip_extractor && config.enable_shorebreak {
+                Vec::new()
+            } else {
+                default_waterfall_and_surf_emitters(config.water_level_y)
+            };
             let mut p_cfg = config.particles_config;
             p_cfg.water_level_y = config.water_level_y;
             let mut p = FluidParticlesGpu::new(device, p_cfg, &emitters);
@@ -548,6 +612,10 @@ impl NeptuneWorld {
                     ext.segments_buffer(),
                     ext.segment_count_buffer(),
                 );
+            } else if let (Some(sb), Some(res)) = (&shorebreak, &shorebreak_resources)
+                && let Some(lip_buf) = sb.lip_segments_buffer()
+            {
+                p.set_lip_segments_buffer(device, queue, lip_buf, &res.lip_count_buf);
             }
             Some(p)
         } else {
@@ -617,6 +685,11 @@ impl NeptuneWorld {
             config,
             ocean,
             ocean_renderer,
+            shorebreak,
+            shorebreak_swash,
+            shorebreak_ribbon,
+            shorebreak_spindrift,
+            shorebreak_resources,
             swe,
             coastline,
             lip_extractor,
@@ -664,6 +737,42 @@ impl NeptuneWorld {
             ocean.encode_step(encoder, queue, self.elapsed_time_s, dt_s);
         }
 
+        // 1b. Curved-bay Eikonal shorebreak, hysteretic swash, and 4D offshore spindrift
+        if let Some(ref mut sb) = self.shorebreak {
+            sb.encode_update(queue, encoder, self.elapsed_time_s, false);
+            if self.lip_extractor.is_none()
+                && self.particles.is_some()
+                && let Some(ref res) = self.shorebreak_resources
+                && let Some(ref count_bg) = res.lip_count_bg
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("neptune_world_shorebreak_lip_count"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&res.lip_count_pipeline);
+                cpass.set_bind_group(0, count_bg, &[]);
+                cpass.dispatch_workgroups(1, 1, 1);
+            }
+        }
+        if let Some(ref mut swash) = self.shorebreak_swash {
+            swash.encode_step(
+                queue,
+                encoder,
+                &self.config.shorebreak_config,
+                self.elapsed_time_s,
+                dt_s,
+            );
+        }
+        if let Some(ref mut spindrift) = self.shorebreak_spindrift {
+            spindrift.encode_emit(
+                queue,
+                encoder,
+                &self.config.shorebreak_config,
+                self.elapsed_time_s,
+                dt_s,
+            );
+        }
+
         // 2. Shallow-water inflow forcing + substeps + coastline curl waves
         if let Some(ref mut swe) = self.swe {
             let (sw, sh) = self.config.swe_config.sanitized_dims();
@@ -682,7 +791,7 @@ impl NeptuneWorld {
                 }
                 NeptunePreset::OpenOceanAndCoast => {
                     let surf = CoastalWaveForcing {
-                        dir_x: -1.0,
+                        dir_x: 1.0,
                         dir_z: 0.0,
                         ..CoastalWaveForcing::default()
                     }
@@ -763,11 +872,16 @@ impl NeptuneWorld {
                 .as_ref()
                 .map(FluidParticlesGpu::indirect_args_buffer);
             let particle_fallback = self.flip.as_ref().map_or(0, FluidFlipGpu::particle_count);
+            let shorebreak_breakers = self.shorebreak.as_ref().and_then(|sb| {
+                sb.breaker_segments_buffer()
+                    .map(|buf| (buf, None, MAX_BREAKER_SEGMENTS))
+            });
 
             let sources = AcousticReduceSources {
                 lips,
                 swe_cells,
                 ocean: self.ocean.as_ref(),
+                shorebreak_breakers,
                 particle_indirect_args: particle_indirect,
                 particle_count_fallback: particle_fallback,
                 water_level_y: self.config.water_level_y,
@@ -817,6 +931,7 @@ impl NeptuneWorld {
 
         // 0. Infinite CDLOD / hexagonal aperiodic ocean surface (16 m → 50 km)
         if let (Some(ocean_ren), Some(ocean)) = (&mut self.ocean_renderer, &self.ocean) {
+            ocean_ren.bind_scene_optics(targets.scene_color, targets.scene_depth);
             if let Some(ref coastline) = self.coastline {
                 ocean_ren.update_from_coastline_curl(
                     device,
@@ -895,14 +1010,11 @@ impl NeptuneWorld {
 
         // 2. Waterfall frustum-culled glassy nappe ribbons & 262k micro-droplet streaks
         if let Some(ref wf) = self.waterfall {
-            let external_lips = self.lip_extractor.as_ref().and_then(|ext| {
-                let telem = self.acoustics.latest_telemetry();
-                let count = if telem.frame_index > 0 {
-                    telem.active_lip_count
-                } else {
-                    self.initial_lip_count
-                };
-                (count > 0).then(|| (ext.segments_buffer(), count))
+            let external_lips = self.lip_extractor.as_ref().map(|ext| {
+                (
+                    ext.segments_buffer(),
+                    ext.config().max_segments.min(self.initial_lip_count.max(64)),
+                )
             });
             let wf_cam = FluidWaterfallStreaksCamera {
                 view_proj: camera.view_proj.to_cols_array_2d(),
@@ -942,6 +1054,138 @@ impl NeptuneWorld {
                     targets.color,
                     external_lips,
                 );
+            }
+        }
+
+        // 2b. Curved-bay 3D overhanging shorebreak barrels, falling curtains, impact rollers & 4D spindrift
+        if let (Some(sb), Some(res)) = (&self.shorebreak, &mut self.shorebreak_resources)
+            && let (Some(bathy_view), Some(sampler), Some(seg_buf), Some(indirect_buf)) = (
+                sb.bathymetry_view(),
+                sb.linear_sampler(),
+                sb.breaker_segments_buffer(),
+                sb.indirect_roller_buffer(),
+            )
+        {
+            let sb_cfg = &self.config.shorebreak_config;
+            let uniforms = WorldShorebreakUniforms {
+                view_proj: camera.view_proj.to_cols_array_2d(),
+                inv_view_proj: camera.inv_view_proj.to_cols_array_2d(),
+                view: view.to_cols_array_2d(),
+                cam_time: [
+                    camera.position.x,
+                    camera.position.y,
+                    camera.position.z,
+                    self.elapsed_time_s,
+                ],
+                sun_dt: [sun_dir.x, sun_dir.y, sun_dir.z, self.last_dt_s.max(0.0)],
+                sun_color_sss: [
+                    camera.sun_color.x,
+                    camera.sun_color.y,
+                    camera.sun_color.z,
+                    sb_cfg.sss_strength,
+                ],
+                ambient_sea: [
+                    sb_cfg.sky_ambient[0],
+                    sb_cfg.sky_ambient[1],
+                    sb_cfg.sky_ambient[2],
+                    self.config.water_level_y,
+                ],
+                sky_zenith_period: [
+                    sb_cfg.sky_zenith[0],
+                    sb_cfg.sky_zenith[1],
+                    sb_cfg.sky_zenith[2],
+                    sb_cfg.wave_line_period_s,
+                ],
+                sky_horizon_tau: [
+                    sb_cfg.sky_horizon[0],
+                    sb_cfg.sky_horizon[1],
+                    sb_cfg.sky_horizon[2],
+                    sb_cfg.tau_phase_base_s,
+                ],
+                jerlov_churn: [
+                    sb_cfg.jerlov_mu[0],
+                    sb_cfg.jerlov_mu[1],
+                    sb_cfg.jerlov_mu[2],
+                    sb_cfg.sand_churn_strength,
+                ],
+                domain_rect: [
+                    sb_cfg.domain_origin_xz[0],
+                    sb_cfg.domain_origin_xz[1],
+                    sb_cfg.domain_size_xz[0],
+                    sb_cfg.domain_size_xz[1],
+                ],
+                wind_grid: [
+                    sb_cfg.offshore_wind_xz[0],
+                    sb_cfg.offshore_wind_xz[1],
+                    sb_cfg.sanitized_grid_dim() as f32,
+                    if sb_cfg.use_cove_headland { 1.0 } else { 0.0 },
+                ],
+                viewport_planes: [w as f32, h as f32, camera.near, camera.far],
+                impacts: *sb.water_impacts(),
+            };
+            queue.write_buffer(&res.uniforms_buf, 0, bytemuck::bytes_of(&uniforms));
+
+            if let Some(ref ribbon) = self.shorebreak_ribbon {
+                let ribbon_bg = res.get_or_create_ribbon_bg(
+                    device,
+                    ribbon.bind_group_layout(),
+                    bathy_view,
+                    sampler,
+                    scene_color_view,
+                    seg_buf,
+                );
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("neptune_world_shorebreak_ribbon_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: targets.color,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: scene_depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                ribbon.encode_draw(&mut rpass, ribbon_bg, indirect_buf);
+            }
+
+            if let Some(ref spindrift) = self.shorebreak_spindrift {
+                let spindrift_bg = res.get_or_create_spindrift_bg(
+                    device,
+                    spindrift.render_bind_group_layout(),
+                    spindrift.splats_buffer(),
+                    scene_depth_view,
+                    bathy_view,
+                    sampler,
+                );
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("neptune_world_shorebreak_spindrift_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: targets.color,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: scene_depth_view,
+                        depth_ops: None,
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                spindrift.encode_draw(&mut rpass, spindrift_bg);
             }
         }
 
@@ -1039,6 +1283,22 @@ impl NeptuneWorld {
                 .ocean_renderer
                 .as_ref()
                 .map_or(0, InfiniteOceanRenderer::allocated_vram_bytes)
+            + self
+                .shorebreak
+                .as_ref()
+                .map_or(0, ShorebreakField::allocated_vram_bytes)
+            + self
+                .shorebreak_swash
+                .as_ref()
+                .map_or(0, ShorebreakSwashMap::allocated_vram_bytes)
+            + self
+                .shorebreak_ribbon
+                .as_ref()
+                .map_or(0, ShorebreakRibbonGpu::allocated_vram_bytes)
+            + self
+                .shorebreak_spindrift
+                .as_ref()
+                .map_or(0, SpindriftSprayGpu::allocated_vram_bytes)
             + self.swe.as_ref().map_or(0, FluidFluxGpu::allocated_vram_bytes)
             + self
                 .coastline
@@ -1237,6 +1497,390 @@ impl NeptuneWorld {
     pub fn acoustics_mut(&mut self) -> &mut NeptuneAcousticRing {
         &mut self.acoustics
     }
+
+    /// Borrow the curved-bay Eikonal shorebreak field, if enabled.
+    #[inline]
+    #[must_use]
+    pub const fn shorebreak(&self) -> Option<&ShorebreakField> {
+        self.shorebreak.as_ref()
+    }
+
+    /// Mutably borrow the curved-bay Eikonal shorebreak field, if enabled.
+    #[inline]
+    pub fn shorebreak_mut(&mut self) -> Option<&mut ShorebreakField> {
+        self.shorebreak.as_mut()
+    }
+
+    /// Borrow the hysteretic mirror-wet shorebreak swash map, if enabled.
+    #[inline]
+    #[must_use]
+    pub const fn shorebreak_swash(&self) -> Option<&ShorebreakSwashMap> {
+        self.shorebreak_swash.as_ref()
+    }
+
+    /// Borrow the 3D overhanging shorebreak barrel ribbon & impact roller renderer, if enabled.
+    #[inline]
+    #[must_use]
+    pub const fn shorebreak_ribbon(&self) -> Option<&ShorebreakRibbonGpu> {
+        self.shorebreak_ribbon.as_ref()
+    }
+
+    /// Borrow the 4D offshore spindrift spray system, if enabled.
+    #[inline]
+    #[must_use]
+    pub const fn shorebreak_spindrift(&self) -> Option<&SpindriftSprayGpu> {
+        self.shorebreak_spindrift.as_ref()
+    }
+
+    /// Query hollow-barrel tube floor/ceiling clearance, lip thickness, air-pocket test,
+    /// inward normal, and constitutive wave zone at `(world_xz, y)` for the current frame time.
+    #[inline]
+    #[must_use]
+    pub fn query_shorebreak_tube(&self, world_xz: [f32; 2], y: f32) -> Option<TubeQueryResult> {
+        self.shorebreak
+            .as_ref()
+            .map(|sb| sb.query_shorebreak_tube(world_xz, y, self.elapsed_time_s))
+    }
+
+    /// Evaluate Foreplay / Oxide `WorldQuery::water` coastal water column state over a terrain/seabed
+    /// elevation `bed_height_y` at `(world_x, world_z)` for the current world timestamp.
+    ///
+    /// Returns `None` when dry (`surface_height <= bed_height_y + 0.002 m`) or when inputs are
+    /// non-finite.
+    #[must_use]
+    pub fn sample_water_over_bed(
+        &self,
+        world_x: f32,
+        world_z: f32,
+        bed_height_y: f32,
+    ) -> Option<CoastalWaterSample> {
+        if !world_x.is_finite() || !world_z.is_finite() || !bed_height_y.is_finite() {
+            return None;
+        }
+        if let Some(ref sb) = self.shorebreak {
+            if sb.sample_bathymetry(world_x, world_z).is_some() {
+                return sb
+                    .sample_water_at(world_x, world_z, self.elapsed_time_s, bed_height_y)
+                    .map(|s| CoastalWaterSample {
+                        surface_height: s.surface_height,
+                        depth: s.depth,
+                        normal: s.normal,
+                        flow_velocity: [s.flow_xz[0], 0.0, s.flow_xz[1]],
+                        foam_density: s.foam,
+                        breaking_intensity: s.breaking_intensity,
+                        wetness: s.wetness,
+                        domain: FluidDomain::Ocean,
+                    });
+            }
+        }
+        if self.ocean.is_some() || self.swe.is_some() {
+            let surface_height = self.config.water_level_y;
+            let depth = surface_height - bed_height_y;
+            if depth > 0.002 {
+                return Some(CoastalWaterSample {
+                    surface_height,
+                    depth,
+                    normal: [0.0, 1.0, 0.0],
+                    flow_velocity: [0.0, 0.0, 0.0],
+                    foam_density: 0.0,
+                    breaking_intensity: 0.0,
+                    wetness: 1.0,
+                    domain: if self.ocean.is_some() {
+                        FluidDomain::Ocean
+                    } else {
+                        FluidDomain::LocalFluxPool
+                    },
+                });
+            }
+        }
+        None
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+struct WorldShorebreakUniforms {
+    view_proj: [[f32; 4]; 4],
+    inv_view_proj: [[f32; 4]; 4],
+    view: [[f32; 4]; 4],
+    cam_time: [f32; 4],
+    sun_dt: [f32; 4],
+    sun_color_sss: [f32; 4],
+    ambient_sea: [f32; 4],
+    sky_zenith_period: [f32; 4],
+    sky_horizon_tau: [f32; 4],
+    jerlov_churn: [f32; 4],
+    domain_rect: [f32; 4],
+    wind_grid: [f32; 4],
+    viewport_planes: [f32; 4],
+    impacts: [WaterImpactSlot; 8],
+}
+
+const _: () = assert!(std::mem::size_of::<WorldShorebreakUniforms>() == 608);
+
+const SHOREBREAK_LIP_COUNT_WGSL: &str = r#"
+struct ShorebreakLipSegment {
+    pos_q: vec4<f32>,
+    vel_tau: vec4<f32>,
+    outward_meta: vec4<f32>,
+};
+
+@group(0) @binding(0) var<storage, read> lip_segs: array<ShorebreakLipSegment>;
+@group(0) @binding(1) var<storage, read_write> out_count: array<u32>;
+
+var<workgroup> wg_sum: array<u32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_count_shorebreak_lips(@builtin(local_invocation_index) tid: u32) {
+    let n = arrayLength(&lip_segs);
+    var local_cnt = 0u;
+    var i = tid;
+    loop {
+        if (i >= n) {
+            break;
+        }
+        if (lip_segs[i].pos_q.w > 0.0005) {
+            local_cnt += 1u;
+        }
+        i += 64u;
+    }
+    wg_sum[tid] = local_cnt;
+    workgroupBarrier();
+
+    var stride = 32u;
+    loop {
+        if (stride == 0u) {
+            break;
+        }
+        if (tid < stride) {
+            wg_sum[tid] += wg_sum[tid + stride];
+        }
+        workgroupBarrier();
+        stride >>= 1u;
+    }
+    if (tid == 0u) {
+        out_count[0] = wg_sum[0];
+        out_count[1] = wg_sum[0];
+    }
+}
+"#;
+
+struct ShorebreakWorldGpuResources {
+    uniforms_buf: wgpu::Buffer,
+    _dummy_depth_tex: wgpu::Texture,
+    dummy_depth_view: wgpu::TextureView,
+    lip_count_buf: wgpu::Buffer,
+    lip_count_pipeline: wgpu::ComputePipeline,
+    lip_count_bg: Option<wgpu::BindGroup>,
+    cached_ribbon_bg: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+    cached_spindrift_bg: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+}
+
+impl ShorebreakWorldGpuResources {
+    fn new(device: &wgpu::Device, sb: &ShorebreakField) -> Result<Self, NeptuneError> {
+        let uniforms_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("neptune_world_shorebreak_uniforms"),
+            size: std::mem::size_of::<WorldShorebreakUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let dummy_depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("neptune_world_shorebreak_dummy_depth"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: sb.config().depth_format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let dummy_depth_view = dummy_depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let lip_count_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("neptune_world_shorebreak_lip_count"),
+            contents: bytemuck::cast_slice(&[0_u32; 4]),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("neptune_world_shorebreak_lip_count_cs"),
+            source: wgpu::ShaderSource::Wgsl(SHOREBREAK_LIP_COUNT_WGSL.into()),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("neptune_world_shorebreak_lip_count_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("neptune_world_shorebreak_lip_count_pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let lip_count_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("cs_count_shorebreak_lips"),
+            layout: Some(&pl),
+            module: &module,
+            entry_point: Some("cs_count_shorebreak_lips"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
+            },
+            cache: None,
+        });
+        let lip_count_bg = sb.lip_segments_buffer().map(|lip_buf| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("neptune_world_shorebreak_lip_count_bg"),
+                layout: &bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: lip_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: lip_count_buf.as_entire_binding(),
+                    },
+                ],
+            })
+        });
+
+        Ok(Self {
+            uniforms_buf,
+            _dummy_depth_tex: dummy_depth_tex,
+            dummy_depth_view,
+            lip_count_buf,
+            lip_count_pipeline,
+            lip_count_bg,
+            cached_ribbon_bg: None,
+            cached_spindrift_bg: None,
+        })
+    }
+
+    fn get_or_create_ribbon_bg(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        bathy_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+        scene_color_view: &wgpu::TextureView,
+        seg_buf: &wgpu::Buffer,
+    ) -> &wgpu::BindGroup {
+        let needs_rebuild = !matches!(
+            &self.cached_ribbon_bg,
+            Some((cached_view, _)) if cached_view == scene_color_view
+        );
+        if needs_rebuild {
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("neptune_world_shorebreak_ribbon_bg"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.uniforms_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(bathy_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(scene_color_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&self.dummy_depth_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: seg_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            self.cached_ribbon_bg = Some((scene_color_view.clone(), bg));
+        }
+        &self
+            .cached_ribbon_bg
+            .as_ref()
+            .expect("ribbon bind group just populated")
+            .1
+    }
+
+    fn get_or_create_spindrift_bg(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        splats_buf: &wgpu::Buffer,
+        scene_depth_view: &wgpu::TextureView,
+        bathy_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> &wgpu::BindGroup {
+        let needs_rebuild = !matches!(
+            &self.cached_spindrift_bg,
+            Some((cached_view, _)) if cached_view == scene_depth_view
+        );
+        if needs_rebuild {
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("neptune_world_shorebreak_spindrift_bg"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.uniforms_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: splats_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(scene_depth_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(bathy_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                ],
+            });
+            self.cached_spindrift_bg = Some((scene_depth_view.clone(), bg));
+        }
+        &self
+            .cached_spindrift_bg
+            .as_ref()
+            .expect("spindrift bind group just populated")
+            .1
+    }
 }
 
 fn look_to_rh_mat4(eye: Vec3, forward: Vec3, up: Vec3) -> Mat4 {
@@ -1355,7 +1999,26 @@ fn encode_clear_fallbacks(
     });
 }
 
-fn build_preset_swe_cells(config: &NeptuneWorldConfig) -> Vec<GpuFluxCell> {
+fn encode_clear_depth_only(encoder: &mut wgpu::CommandEncoder, depth_view: &wgpu::TextureView) {
+    let _dpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("neptune_world_clear_shorebreak_dummy_depth"),
+        color_attachments: &[],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: depth_view,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(1.0),
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        ..Default::default()
+    });
+}
+
+fn build_preset_swe_cells(
+    config: &NeptuneWorldConfig,
+    shorebreak: Option<&ShorebreakField>,
+) -> Vec<GpuFluxCell> {
     let (w, h) = config.swe_config.sanitized_dims();
     let mut cells = vec![GpuFluxCell::default(); (w as usize) * (h as usize)];
     let water_y = config.water_level_y;
@@ -1400,26 +2063,58 @@ fn build_preset_swe_cells(config: &NeptuneWorldConfig) -> Vec<GpuFluxCell> {
             }
         }
         NeptunePreset::OpenOceanAndCoast => {
-            let shore_x = (w * 7) / 16;
+            // Curved tropical crescent cove + shallow offshore sandbar matching ShorebreakConfig::curved_emerald_cove().
+            let owned_sb;
+            let sb = if let Some(existing) = shorebreak {
+                existing
+            } else {
+                owned_sb = ShorebreakField::new_cpu(config.shorebreak_config.clone());
+                &owned_sb
+            };
+            let ox = config.swe_domain_origin_xz[0];
+            let oz = config.swe_domain_origin_xz[1];
+            let dx = config.swe_config.cell_size.max(1e-3);
+            let sea_delta = water_y - sb.config().sea_level_y;
+
             for z in 0..h {
+                let wz = oz + ((z as f32) + 0.5) * dx;
                 for x in 0..w {
+                    let wx = ox + ((x as f32) + 0.5) * dx;
                     let idx = (z * w + x) as usize;
-                    let bed = if x < shore_x {
-                        water_y + 0.06 * ((shore_x - x) as f32)
+                    if let Some(bathy) = sb.sample_bathymetry(wx, wz) {
+                        let bed = bathy.bed_height_y + sea_delta;
+                        let depth = (water_y - bed).max(0.0);
+                        let in_surf = (0.0..=24.0).contains(&bathy.shore_distance_m);
+                        let speed = if depth > 0.05 { 1.25 } else { 0.0 };
+                        cells[idx] = GpuFluxCell {
+                            terrain_height: bed,
+                            water_depth: depth,
+                            vel_x: speed * bathy.wave_dir_xz[0],
+                            vel_z: speed * bathy.wave_dir_xz[1],
+                            foam_density: if in_surf { 0.42 } else { 0.0 },
+                            breaking_crest: if in_surf { 0.30 } else { 0.0 },
+                            wetness_mask: if bathy.shore_distance_m >= -3.0 { 1.0 } else { 0.0 },
+                            ..GpuFluxCell::default()
+                        };
                     } else {
-                        water_y - 0.08 * ((x - shore_x) as f32)
-                    };
-                    let depth = (water_y - bed).max(0.0);
-                    let in_surf = x >= shore_x && x <= shore_x + 24;
-                    cells[idx] = GpuFluxCell {
-                        terrain_height: bed,
-                        water_depth: depth,
-                        vel_x: if depth > 0.05 { -1.25 } else { 0.0 },
-                        foam_density: if in_surf { 0.42 } else { 0.0 },
-                        breaking_crest: if in_surf { 0.30 } else { 0.0 },
-                        wetness_mask: if x + 6 >= shore_x { 1.0 } else { 0.0 },
-                        ..GpuFluxCell::default()
-                    };
+                        let shore_x = (w * 7) / 16;
+                        let bed = if x < shore_x {
+                            water_y - 0.08 * ((shore_x - x) as f32)
+                        } else {
+                            water_y + 0.06 * ((x - shore_x) as f32)
+                        };
+                        let depth = (water_y - bed).max(0.0);
+                        let in_surf = x <= shore_x && x + 24 >= shore_x;
+                        cells[idx] = GpuFluxCell {
+                            terrain_height: bed,
+                            water_depth: depth,
+                            vel_x: if depth > 0.05 { 1.25 } else { 0.0 },
+                            foam_density: if in_surf { 0.42 } else { 0.0 },
+                            breaking_crest: if in_surf { 0.30 } else { 0.0 },
+                            wetness_mask: if x <= shore_x + 6 { 1.0 } else { 0.0 },
+                            ..GpuFluxCell::default()
+                        };
+                    }
                 }
             }
         }
@@ -1887,8 +2582,17 @@ mod tests {
         let mut ocean_world = NeptuneWorld::open_ocean_and_coast(device, queue, w, h)
             .expect("init OpenOceanAndCoast NeptuneWorld");
         assert!(ocean_world.ocean().is_some());
+        assert!(ocean_world.ocean_renderer().is_some());
+        assert!(ocean_world.shorebreak().is_some());
+        assert!(ocean_world.shorebreak_swash().is_some());
+        assert!(ocean_world.shorebreak_ribbon().is_some());
+        assert!(ocean_world.shorebreak_spindrift().is_some());
         assert!(ocean_world.swe().is_some());
         assert!(ocean_world.coastline().is_some());
+        assert!(ocean_world.particles().is_some());
+        assert!(ocean_world.vapor().is_some());
+        assert!(ocean_world.config().ocean_render_config.clear_color_on_render);
+        assert!(ocean_world.config().ocean_render_config.clear_depth_on_render);
 
         let t_oc_0 = Instant::now();
         for _ in 0..4 {
@@ -1913,11 +2617,20 @@ mod tests {
         assert!(ocean_acoustics.swe_breaking_energy > 0.0);
         assert!(ocean_acoustics.peak_wave_height_m > 0.0);
         assert!((0.0..=1.0).contains(&ocean_acoustics.ocean_whitecap_coverage));
+        assert!(ocean_world.query_shorebreak_tube([-6.0, 0.0], 0.4).is_some());
+        assert!(ocean_world.sample_water_over_bed(-18.0, 0.0, -2.5).is_some());
+        assert!(ocean_world.sample_water_over_bed(55.0, 0.0, 3.0).is_none());
 
         let expected_ocean_vram = ocean_world.ocean().unwrap().allocated_vram_bytes()
             + ocean_world.ocean_renderer().unwrap().allocated_vram_bytes()
+            + ocean_world.shorebreak().unwrap().allocated_vram_bytes()
+            + ocean_world.shorebreak_swash().unwrap().allocated_vram_bytes()
+            + ocean_world.shorebreak_ribbon().unwrap().allocated_vram_bytes()
+            + ocean_world.shorebreak_spindrift().unwrap().allocated_vram_bytes()
             + ocean_world.swe().unwrap().allocated_vram_bytes()
             + ocean_world.coastline().unwrap().allocated_vram_bytes()
+            + ocean_world.particles().unwrap().allocated_vram_bytes()
+            + ocean_world.vapor().unwrap().allocated_vram_bytes()
             + ocean_world.acoustics().allocated_vram_bytes()
             + (w as usize) * (h as usize) * 12;
         assert_eq!(ocean_world.total_vram_bytes(), expected_ocean_vram);
@@ -1927,13 +2640,20 @@ mod tests {
             .expect("init FullConvergence NeptuneWorld");
         assert!(full_world.ocean().is_some());
         assert!(full_world.ocean_renderer().is_some());
+        assert!(full_world.shorebreak().is_some());
+        assert!(full_world.shorebreak_swash().is_some());
+        assert!(full_world.shorebreak_ribbon().is_some());
+        assert!(full_world.shorebreak_spindrift().is_some());
         assert!(full_world.swe().is_some());
+        assert!(full_world.coastline().is_some());
         assert!(full_world.lip_extractor().is_some());
         assert!(full_world.particles().is_some());
         assert!(full_world.waterfall().is_some());
         assert!(full_world.vapor().is_some());
         assert!(full_world.flip().is_some());
         assert!(full_world.ssfr().is_some());
+        assert!(!full_world.config().ocean_render_config.clear_color_on_render);
+        assert!(!full_world.config().ocean_render_config.clear_depth_on_render);
 
         let t_fc_0 = Instant::now();
         for frame in 0..4_u32 {
@@ -1974,7 +2694,12 @@ mod tests {
 
         let expected_full_vram = full_world.ocean().unwrap().allocated_vram_bytes()
             + full_world.ocean_renderer().unwrap().allocated_vram_bytes()
+            + full_world.shorebreak().unwrap().allocated_vram_bytes()
+            + full_world.shorebreak_swash().unwrap().allocated_vram_bytes()
+            + full_world.shorebreak_ribbon().unwrap().allocated_vram_bytes()
+            + full_world.shorebreak_spindrift().unwrap().allocated_vram_bytes()
             + full_world.swe().unwrap().allocated_vram_bytes()
+            + full_world.coastline().unwrap().allocated_vram_bytes()
             + full_world.lip_extractor().unwrap().allocated_vram_bytes()
             + full_world.particles().unwrap().allocated_vram_bytes()
             + full_world.waterfall().unwrap().allocated_vram_bytes()

@@ -788,9 +788,11 @@ pub fn eval_jerlov_1c_2tap_crest_sss(
 /// 3. `cs_stockham_ifft_horizontal` — Coalesced in-place shared-memory row IFFT (`256` threads, `K` rows/workgroup).
 /// 4. `cs_stockham_ifft_vertical` — Coalesced in-place tiled shared-memory column IFFT (`K = 8` @ `N <= 128`, `K = 4` @ `N = 256`).
 /// 5. `cs_merge_displacement_normal_foam` — Sign shift `(-1)^(x+y)`, exact normals, analytic `lambda_min` foam with 4-tap `±0.5` tent blur & `0.03 * U10` wind drift into `R16Float` history.
-/// 6. `cs_ocean_downsample_chain` — Single-pass shared-memory `2x2` mip pyramid (`mips 1..=4`) across all 3 cascades with normal renormalization.
-/// 7. `cs_downsample_ocean_mip` — Single-level `2x2` box-filter mip downsample fallback.
-/// 8. `cs_extract_readback_fields` — On-demand exact `f32` readback extraction for [`IfftOceanGpu::readback_cascade_fields`].
+/// 6. `cs_downsample_ocean_mip` — Single-level `2x2` box-filter mip downsample fallback.
+/// 7. `cs_extract_readback_fields` — On-demand exact `f32` readback extraction for [`IfftOceanGpu::readback_cascade_fields`].
+///
+///Note: `cs_ocean_downsample_chain` lives in [`IFFT_OCEAN_MIP_CHAIN_WGSL`] so this FFT module
+/// allocates ONLY `s_tile` (`8,192 B` `<= 8 KB` Metal threadgroup limit).
 pub const IFFT_OCEAN_WGSL: &str = r#"
 const PI: f32 = 3.14159265358979323846;
 const TAU: f32 = 6.28318530717958647692;
@@ -846,20 +848,8 @@ struct OceanUniforms {
 @group(0) @binding(17) var foam_hist_dst: texture_storage_2d_array<r16float, write>;
 @group(0) @binding(18) var foam_hist_sampler: sampler;
 
-// Additional mip pyramid outputs for single-pass shared-memory downsample chain (mips 2..=4)
-@group(0) @binding(19) var dst_disp_mip2: texture_storage_2d_array<rgba16float, write>;
-@group(0) @binding(20) var dst_nf_mip2: texture_storage_2d_array<rgba16float, write>;
-@group(0) @binding(21) var dst_disp_mip3: texture_storage_2d_array<rgba16float, write>;
-@group(0) @binding(22) var dst_nf_mip3: texture_storage_2d_array<rgba16float, write>;
-@group(0) @binding(23) var dst_disp_mip4: texture_storage_2d_array<rgba16float, write>;
-@group(0) @binding(24) var dst_nf_mip4: texture_storage_2d_array<rgba16float, write>;
-
 // Shared memory for coalesced in-place tiled 1D IFFT (8 KB = 512 x vec4<f32>, high occupancy on Metal/WebGPU)
 var<workgroup> s_tile: array<vec4<f32>, 512>;
-
-// Shared memory for single-pass 4-level mip pyramid reduction (2 KB total)
-var<workgroup> s_mip_disp: array<vec4<f32>, 64>;
-var<workgroup> s_mip_nf: array<vec4<f32>, 64>;
 
 fn pcg_hash(v_in: u32) -> u32 {
     let state = v_in * 747796405u + 2891336453u;
@@ -1467,6 +1457,72 @@ fn mip_renorm_nf(nf_avg: vec4<f32>) -> vec4<f32> {
 }
 
 // ============================================================================
+// Pass 5b: Single-Level 2x2 Box-Filter Mipmap Downsample Fallback
+// ============================================================================
+@compute @workgroup_size(8, 8, 1)
+fn cs_downsample_ocean_mip(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let dst_dim = textureDimensions(dst_displacement_mip);
+    let layer = gid.z;
+    let num_layers = textureNumLayers(dst_displacement_mip);
+    if (gid.x >= dst_dim.x || gid.y >= dst_dim.y || layer >= num_layers) {
+        return;
+    }
+
+    let src_dim = vec2<i32>(textureDimensions(src_displacement_mip, 0));
+    let sx0 = min(i32(gid.x * 2u), src_dim.x - 1);
+    let sy0 = min(i32(gid.y * 2u), src_dim.y - 1);
+    let sx1 = min(sx0 + 1, src_dim.x - 1);
+    let sy1 = min(sy0 + 1, src_dim.y - 1);
+    let l = i32(layer);
+
+    let d00 = textureLoad(src_displacement_mip, vec2<i32>(sx0, sy0), l, 0);
+    let d10 = textureLoad(src_displacement_mip, vec2<i32>(sx1, sy0), l, 0);
+    let d01 = textureLoad(src_displacement_mip, vec2<i32>(sx0, sy1), l, 0);
+    let d11 = textureLoad(src_displacement_mip, vec2<i32>(sx1, sy1), l, 0);
+    let disp_avg = 0.25 * (d00 + d10 + d01 + d11);
+
+    let nf00 = textureLoad(src_normal_foam_mip, vec2<i32>(sx0, sy0), l, 0);
+    let nf10 = textureLoad(src_normal_foam_mip, vec2<i32>(sx1, sy0), l, 0);
+    let nf01 = textureLoad(src_normal_foam_mip, vec2<i32>(sx0, sy1), l, 0);
+    let nf11 = textureLoad(src_normal_foam_mip, vec2<i32>(sx1, sy1), l, 0);
+    let nf_avg = mip_renorm_nf(0.25 * (nf00 + nf10 + nf01 + nf11));
+
+    let dst_coord = vec2<i32>(i32(gid.x), i32(gid.y));
+    textureStore(dst_displacement_mip, dst_coord, l, disp_avg);
+    textureStore(dst_normal_foam_mip, dst_coord, l, nf_avg);
+}
+"#;
+
+/// Separate WGSL compute shader for single-pass shared-memory 4-level mip pyramid reduction
+/// (`cs_ocean_downsample_chain`, `2,048 B` workgroup memory). Split from [`IFFT_OCEAN_WGSL`]
+/// so the FFT module stays `<= 8,192 B` (`s_tile` only) on Apple Metal.
+pub const IFFT_OCEAN_MIP_CHAIN_WGSL: &str = r#"
+@group(0) @binding(12) var src_displacement_mip: texture_2d_array<f32>;
+@group(0) @binding(13) var src_normal_foam_mip: texture_2d_array<f32>;
+@group(0) @binding(14) var dst_displacement_mip: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(15) var dst_normal_foam_mip: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(19) var dst_disp_mip2: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(20) var dst_nf_mip2: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(21) var dst_disp_mip3: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(22) var dst_nf_mip3: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(23) var dst_disp_mip4: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(24) var dst_nf_mip4: texture_storage_2d_array<rgba16float, write>;
+
+// Shared memory for single-pass 4-level mip pyramid reduction (2 KB total)
+var<workgroup> s_mip_disp: array<vec4<f32>, 64>;
+var<workgroup> s_mip_nf: array<vec4<f32>, 64>;
+
+fn mip_renorm_nf(nf_avg: vec4<f32>) -> vec4<f32> {
+    let n_len2 = dot(nf_avg.xyz, nf_avg.xyz);
+    let n_norm = select(
+        vec3<f32>(0.0, 1.0, 0.0),
+        nf_avg.xyz * inverseSqrt(max(n_len2, 1e-8)),
+        n_len2 > 1e-8
+    );
+    return vec4<f32>(n_norm, clamp(nf_avg.w, 0.0, 1.0));
+}
+
+// ============================================================================
 // Pass 5a: Single-Pass Shared-Memory Mip Pyramid (mip 0 -> mips 1..=4, 16x16 tiles)
 // ============================================================================
 @compute @workgroup_size(8, 8, 1)
@@ -1581,42 +1637,6 @@ fn cs_ocean_downsample_chain(
             textureStore(dst_nf_mip4, coord4, l, nf_acc);
         }
     }
-}
-
-// ============================================================================
-// Pass 5b: Single-Level 2x2 Box-Filter Mipmap Downsample Fallback
-// ============================================================================
-@compute @workgroup_size(8, 8, 1)
-fn cs_downsample_ocean_mip(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let dst_dim = textureDimensions(dst_displacement_mip);
-    let layer = gid.z;
-    let num_layers = textureNumLayers(dst_displacement_mip);
-    if (gid.x >= dst_dim.x || gid.y >= dst_dim.y || layer >= num_layers) {
-        return;
-    }
-
-    let src_dim = vec2<i32>(textureDimensions(src_displacement_mip, 0));
-    let sx0 = min(i32(gid.x * 2u), src_dim.x - 1);
-    let sy0 = min(i32(gid.y * 2u), src_dim.y - 1);
-    let sx1 = min(sx0 + 1, src_dim.x - 1);
-    let sy1 = min(sy0 + 1, src_dim.y - 1);
-    let l = i32(layer);
-
-    let d00 = textureLoad(src_displacement_mip, vec2<i32>(sx0, sy0), l, 0);
-    let d10 = textureLoad(src_displacement_mip, vec2<i32>(sx1, sy0), l, 0);
-    let d01 = textureLoad(src_displacement_mip, vec2<i32>(sx0, sy1), l, 0);
-    let d11 = textureLoad(src_displacement_mip, vec2<i32>(sx1, sy1), l, 0);
-    let disp_avg = 0.25 * (d00 + d10 + d01 + d11);
-
-    let nf00 = textureLoad(src_normal_foam_mip, vec2<i32>(sx0, sy0), l, 0);
-    let nf10 = textureLoad(src_normal_foam_mip, vec2<i32>(sx1, sy0), l, 0);
-    let nf01 = textureLoad(src_normal_foam_mip, vec2<i32>(sx0, sy1), l, 0);
-    let nf11 = textureLoad(src_normal_foam_mip, vec2<i32>(sx1, sy1), l, 0);
-    let nf_avg = mip_renorm_nf(0.25 * (nf00 + nf10 + nf01 + nf11));
-
-    let dst_coord = vec2<i32>(i32(gid.x), i32(gid.y));
-    textureStore(dst_displacement_mip, dst_coord, l, disp_avg);
-    textureStore(dst_normal_foam_mip, dst_coord, l, nf_avg);
 }
 "#;
 
@@ -2406,10 +2426,14 @@ impl IfftOceanGpu {
                 bind_group_layouts: &[Some(&bgl_chain)],
                 immediate_size: 0,
             });
+            let mip_chain_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ifft_ocean_mip_chain_wgsl"),
+                source: wgpu::ShaderSource::Wgsl(IFFT_OCEAN_MIP_CHAIN_WGSL.into()),
+            });
             let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("cs_ocean_downsample_chain"),
                 layout: Some(&pl_chain),
-                module: &shader,
+                module: &mip_chain_shader,
                 entry_point: Some("cs_ocean_downsample_chain"),
                 compilation_options: no_wg_zero,
                 cache: None,
@@ -3082,6 +3106,10 @@ mod tests {
             label: Some("validate_ifft_ocean_wgsl"),
             source: wgpu::ShaderSource::Wgsl(IFFT_OCEAN_WGSL.into()),
         });
+        let sm_mip = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("validate_ifft_ocean_mip_chain_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(IFFT_OCEAN_MIP_CHAIN_WGSL.into()),
+        });
 
         for entry in [
             "cs_init_h0_spectrum",
@@ -3089,7 +3117,6 @@ mod tests {
             "cs_stockham_ifft_horizontal",
             "cs_stockham_ifft_vertical",
             "cs_merge_displacement_normal_foam",
-            "cs_ocean_downsample_chain",
             "cs_downsample_ocean_mip",
             "cs_extract_readback_fields",
         ] {
@@ -3102,6 +3129,14 @@ mod tests {
                 cache: None,
             });
         }
+        let _pipe_mip_chain = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("cs_ocean_downsample_chain"),
+            layout: None,
+            module: &sm_mip,
+            entry_point: Some("cs_ocean_downsample_chain"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
 
         let err = pollster::block_on(scope.pop());
         assert!(
