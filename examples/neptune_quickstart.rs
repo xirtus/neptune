@@ -1,78 +1,99 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Standalone Neptune quickstart: initializes a real `wgpu 30` hardware GPU device and steps
-//! Neptune's 3-cascade IFFT Ocean, GPU SWE Cliff-Lip Extractor, 65k Weber/Air Particle Solver,
-//! and Detached Poured-Glass Waterfall + 262k Stateless Streaks Renderer.
+//! Standalone Neptune v0.2 quickstart: initializes a real `wgpu 30` hardware GPU device and runs
+//! Neptune's single-call [`NeptuneWorld::full_convergence`] facade (3-cascade IFFT Ocean +
+//! infinite CDLOD hexagonal ocean renderer + 2.5D SWE + multi-hop GPU cliff-lip extraction +
+//! live GPU two-way plunge coupling + 24k Weber/entrained-air particles + 262k frustum-culled
+//! poured-glass waterfall streaks + 32³ curl-LUT volumetric vapor with 42°/52° mist rainbow +
+//! 3D APIC/FLIP + indirect SSFR + 64-byte async hydrodynamic acoustic telemetry).
 
-use neptune::{
-    extract_lip_segments_cpu, FluidLipExtractorConfig, FluidParticleEmitter, FluidParticlesConfig,
-    FluidParticlesGpu, FluidWaterfallStreaksConfig, FluidWaterfallStreaksGpu, GpuFluxCell,
-    IfftOceanConfig, IfftOceanGpu, NeptuneDevice,
-};
+use bevy_math::Vec3;
+use neptune::{NeptuneCameraView, NeptuneDevice, NeptuneRenderTargets, NeptuneWorld};
 
 fn main() {
     let gpu = NeptuneDevice::new_headless_blocking().expect("no hardware wgpu adapter found");
     let device = gpu.device();
     let queue = gpu.queue();
+    let caps = gpu.capabilities();
     println!(
-        "Neptune GPU initialized on {} ({:?})",
+        "Neptune v0.2 initialized on {} ({:?}) | subgroups={} f16={}",
         gpu.adapter_name(),
-        gpu.backend()
+        gpu.backend(),
+        caps.has_subgroups,
+        caps.has_f16
     );
 
-    // 1. 3-Cascade GPU IFFT Ocean
-    let ocean = IfftOceanGpu::new(device, queue, IfftOceanConfig::default());
-    ocean.step_gpu(device, queue, 0.0, 1.0 / 60.0);
-    println!("  [OK] IfftOceanGpu stepped 3 spectral cascades");
+    let (w, h) = (1280u32, 720u32);
+    let mut world = NeptuneWorld::full_convergence(device, queue, w, h)
+        .expect("failed to initialize NeptuneWorld");
+    let mut camera = NeptuneCameraView::look_at(
+        Vec3::new(0.0, 12.0, 34.0),
+        Vec3::new(0.0, 4.0, 0.0),
+        Vec3::Y,
+        55.0_f32.to_radians(),
+        w,
+        h,
+        0.1,
+        50_000.0,
+    );
 
-    // 2. Synthetic cliff-lip SWE bed -> live lip extraction (48-byte GpuLipSegment)
-    let (gw, gh) = (64u32, 64u32);
-    let mut cells = vec![GpuFluxCell::default(); (gw * gh) as usize];
-    for z in 0..gh {
-        for x in 0..gw {
-            let bed_y = if z < 28 { 16.0 } else { 0.0 };
-            let depth = if z <= 28 { 0.55 } else { 1.2 };
-            let vz = if z <= 28 { 3.2 } else { 0.4 };
-            cells[(z * gw + x) as usize] = GpuFluxCell {
-                terrain_height: bed_y,
-                water_depth: depth,
-                vel_x: 0.0,
-                vel_z: vz,
-                ..GpuFluxCell::default()
-            };
+    let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("quickstart_hdr_color"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let mv_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("quickstart_motion_vectors"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rg16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let color_view = color_tex.create_view(&Default::default());
+    let mv_view = mv_tex.create_view(&Default::default());
+    let targets = NeptuneRenderTargets {
+        color: &color_view,
+        scene_depth: None,
+        scene_color: None,
+        motion_vectors: Some(&mv_view),
+    };
+
+    for frame in 0..4u32 {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        world.step(device, queue, &mut encoder, 1.0 / 60.0, &camera);
+        world.render(device, queue, &mut encoder, &camera, &targets);
+        queue.submit(Some(encoder.finish()));
+        world.notify_submitted();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        camera.advance_frame(camera.position, camera.view_proj);
+        if frame == 3 {
+            let audio = world.latest_acoustics(device);
+            println!(
+                "  [OK] FullConvergence @ {}x{} | VRAM = {:.2} MiB | lips={} | Q={:.2} m^3/s | P={:.1} kW | peak_wave={:.2} m | f_dom={:.0} Hz",
+                w,
+                h,
+                world.total_vram_bytes() as f64 / (1024.0 * 1024.0),
+                audio.active_lip_count,
+                audio.total_discharge_q,
+                audio.impact_power_watts * 1e-3,
+                audio.peak_wave_height_m,
+                audio.dominant_frequency_hz,
+            );
         }
     }
-    let lip_cfg = FluidLipExtractorConfig::from_centered_domain(gw, gh, [0.0, 0.0], 0.5, 0.0);
-    let lips = extract_lip_segments_cpu(&cells, &lip_cfg);
-    println!("  [OK] Extracted {} waterfall cliff-lip segments", lips.len());
-
-    // 3. 65k-capable Weber-breakup + 2D entrained-air ballistic particle solver
-    let emitters = vec![FluidParticleEmitter::plunge_pool_boil([0.0, 0.4, 14.0], 3.8, 2.5, 0.5)];
-    let mut particles = FluidParticlesGpu::new(
-        device,
-        FluidParticlesConfig {
-            particle_count: 16_384,
-            water_level_y: 0.0,
-            ..FluidParticlesConfig::default()
-        },
-        &emitters,
-    );
-    particles.update_lip_segments(queue, &lips);
-    particles.upload_uniforms(queue, 1.0 / 60.0);
-    let mut enc = device.create_command_encoder(&Default::default());
-    particles.encode_step(&mut enc);
-    queue.submit([enc.finish()]);
-    let _ = device.poll(wgpu::PollType::wait_indefinitely());
-    println!("  [OK] FluidParticlesGpu stepped 16,384 Weber/entrained-air packets");
-
-    // 4. Detached Poured-Glass 3D Lens Nappe + 262k Stateless Sparkling Streaks
-    let mut waterfall = FluidWaterfallStreaksGpu::new(
-        device,
-        FluidWaterfallStreaksConfig::default(),
-    )
-    .expect("failed to initialize FluidWaterfallStreaksGpu");
-    waterfall.upload_lip_segments(queue, &lips);
-    println!(
-        "  [OK] FluidWaterfallStreaksGpu ready ({} lips, 262,144 stateless streaks)",
-        lips.len()
-    );
 }

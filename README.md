@@ -1,59 +1,92 @@
-# Neptune
+# Neptune (`v0.2.0`)
 
-**Pure-Rust real-time GPU liquid, waterfall, and ocean simulation engine built on `wgpu 30` (`MPL-2.0`).**
+**Pure-Rust real-time GPU liquid, waterfall, and infinite ocean simulation engine built on `wgpu 30` (`MPL-2.0`, `#![deny(unsafe_code)]`).**
 
-Neptune is a standalone, engine-agnostic Rust fluid physics and rendering crate designed to plug directly into any `wgpu` renderer (Metal, Vulkan, DirectX 12, WebGPU) with zero game-engine lock-in. It unifies 2.5D Shallow Water Equations, 3-cascade GPU IFFT ocean spectra, narrow-band 3D APIC/FLIP, anisotropic Screen-Space Fluid Rendering, detached poured-glass multiphase waterfalls, stateless micro-droplet streaks, volumetric curl-swirled elemental vapor, and rigid-body buoyancy.
+Neptune is a standalone, engine-agnostic Rust fluid physics and rendering crate designed to plug directly into any `wgpu` renderer (Metal, Vulkan, DirectX 12, WebGPU) with zero game-engine lock-in. It unifies:
 
----
-
-## Key Capabilities
-
-| Module | What It Does | Verified Apple Silicon Metal Cost |
-|---|---|---:|
-| `neptune::swe` & `neptune::swe_exact` | 2.5D GPU Shallow Water Equations (rivers, plunge pools, coastlines, swash), Jacobian chromatic caustics, normal maps, inverse SDF masks, interaction ripples, coastline curl | `~0.21–0.35 ms/step` |
-| `neptune::ocean` | 3-cascade GPU IFFT spectral ocean (quartic chop, analytic Jacobian foam, Toksvig roughness, Jerlov 1C crest subsurface scattering) | `< 0.5 ms/frame` |
-| `neptune::lip_extractor` | Live GPU SWE cliff-lip outflow & parabolic rock-impact extractor emitting 48-byte `GpuLipSegment` records | `0.088 ms/dispatch` |
-| `neptune::waterfall` | Detached curved 3D poured-glass liquid lens nappe (`IOR = 1.333`, depth-validated refraction, speed-invariant advected octaves, collision-curated whitewater) + `262,144` stateless `1/120 s` silky motion-blurred droplet streaks | `0.32 ms` nappe + `1.26 ms` (`262k` streaks) |
-| `neptune::particles` | Up to `65,536` GPU ballistic fluid packets with physical Weber-number breakup, 3D rock-ledge outward ricochet fans, and a `32×32` 2D entrained-air downdraft velocity field | `0.215 ms/step` (`65,536` packets) |
-| `neptune::vapor` | 3-pass sun-view self-shadowing (`512²`) + half-res optical-depth thickness + 3D curl-swirled elemental vapor composite with pool-bounce lighting | `0.82–0.92 ms/frame` |
-| `neptune::flip` | Narrow-band 3D GPU APIC/FLIP solver with 2-level Multigrid Red-Black SOR pressure projection, smooth 3D SDF boulder collision, Ihmsen whitewater (`Spray`/`Foam`/`Bubble`), and Drucker-Prager granular wet sand | `< 1.0 ms/step` |
-| `neptune::ssfr` | Truong & Yuksel narrow-range bilateral + velocity-aligned anisotropic ellipsoid Screen-Space Fluid Rendering (`IOR = 1.333` Snell refraction, Beer-Lambert absorption) | `0.93 ms/frame` (`1280×720`) |
-| `neptune::water`, `surface`, `buoyancy` | Multi-cascade JONSWAP/Gerstner waves, unified `SampleFluidSurface` trait, and rigid-body Archimedes + drag + wave-torque buoyancy | CPU `< 0.05 ms` |
+- **Infinite CDLOD / Geometry-Clipmap Ocean (`ocean`, `ocean_render`):** 3-cascade GPU Stockham IFFT ocean spectrum (`8 KB` shared-memory tiled FFT, single-pass mip pyramid, `-52%` VRAM) + frustum-culled `16 m → 50 km` CDLOD ocean renderer with **HPG 2024 hexagonal aperiodic tiling** (eliminating aerial grid repetition), Toksvig roughness, Jerlov 1C crest subsurface scattering, Rayleigh/Mie horizon blend, and seamless coastal SWE transition.
+- **2.5D Shallow Water Equations & Multi-Bounce Caustics (`swe`, `swe_exact`):** Real-time rivers, plunge pools, coastlines, swash, `12×12` separable shared-memory normal maps, inverse SDF cutouts, coastline JFA SDF + 21-frame curling surf waves, and **dual-pass multi-bounce chromatic underwater caustics**.
+- **Two-Way Multiphase Poured-Glass Waterfalls (`lip_extractor`, `waterfall`):** Sub-0.09 ms GPU SWE cliff-lip extractor with **multi-hop `> 48°` cliff-ledge cascade relaunch**, **live zero-CPU-readback GPU two-way plunge-pool mass/momentum/foam coupling** (`0.028 ms`), frustum & distance-LOD culled curved 3D poured-glass lens nappes (`IOR = 1.333`), `262,144` stateless `1/120 s` sparkling streaks, read-only TBDR depth, and `Rg16Float` TAA/TSR motion vectors.
+- **Subgroup-Accelerated Ballistic Particles & Atmospheric Mist Optics (`particles`, `vapor`):** Up to `65,536` Weber-breakup + rock-ledge ricochet + `32×32` 2D entrained-air downdraft packets with hardware `SUBGROUP` compaction (plus automatic portable WebGPU fallback), feeding a 1-thread/particle compute-prepped volumetric mist renderer with a **`32³` tileable 3D curl-noise LUT (`128 KB`)**, **physical 42°/52° spectral mist rainbows**, **Mie backscatter glory**, **4-tap crepuscular sun shafts**, and `Rg16Float` motion vectors.
+- **Morton-Sorted 3D APIC/FLIP & Indirect Anisotropic SSFR (`flip`, `ssfr`):** Single-ComputePass 3D APIC/FLIP solver with 3D Morton Z-order spatial sorting (`5.9×` tighter locality), `<= 8 KB` workgroup P2G atomic reduction & bit-packed 2-level Multigrid RB-SOR (`-33.8%` VRAM), paired with liquid-only `draw_indirect` velocity-aligned anisotropic SSFR (`-23.8%` VRAM) and `Rg16Float` velocity motion vectors.
+- **64-Byte Non-Blocking Hydrodynamic Acoustics & Plug-and-Play Facade (`acoustics`, `world`):** Zero-stall 3-frame GPU-to-CPU acoustic telemetry ring (`528 B` VRAM, `0.016 ms/dispatch` — discharge `m³/s`, plunge impact power `kW`, breaking energy, whitecaps, dominant Minnaert frequency `Hz`, 3D spatial centroid) and one-line `NeptuneWorld` presets (`waterfall_and_plunge_pool`, `open_ocean_and_coast`, `full_convergence`).
 
 ---
 
-## Quickstart
+## Verified Apple M5 Metal Benchmarks (`v0.1.0` → `v0.2.0`)
 
-Add `neptune` to your `Cargo.toml`:
+Measured directly via `cargo test --release -- --nocapture --test-threads=1` on Apple M5 Metal (`104 / 104` live GPU + CPU tests passing, `0` warnings):
+
+| Subsystem | Workload | `v0.1.0` (Wave 0) | `v0.2.0` (Final) | Speedup / Savings |
+|---|---|---:|---:|---:|
+| **`IfftOceanGpu`** (`ocean.rs`) | `3×128²` cascades (`49,152` freqs) | `0.275 ms` / `7.19 MiB` | **`0.088 ms`** / **`3.44 MiB`** | **`3.13×` faster**, **`-52.2%` VRAM** |
+| **`InfiniteOceanRenderer`** (`ocean_render.rs`) | `1280×720`, `16 m → 50 km` CDLOD + Hex + MVs | — *(new)* | **`0.895 ms`** / **`48.9 KiB`** | `corr: 0.888 → -0.062`, `-50.8%` culled |
+| **`FluidFluxExactGpu`** (`swe_exact.rs`) | `1024×256` SWE waterfall | `0.304 ms` / `18.00 MiB` | **`0.188 ms`** / **`13.00 MiB`** | **`1.62×` faster**, **`-27.8%` VRAM** |
+| **`FluxCausticsGpu`** (`swe_exact.rs`) | `256²` single / dual-pass multi-bounce | `0.278 ms` | **`0.148 ms`** / **`0.252 ms`** | **`1.88×` faster** + multi-bounce |
+| **`FluidFluxGpu`** (`swe.rs`) | `512²` / `1024×256` / `128²` SWE | `0.429 ms` (`512²`) | **`0.299 ms`** / **`0.308 ms`** / **`0.083 ms`** | **`1.43×` faster**, `1.6e-10` mass err |
+| **`FluidLipExtractorGpu`** (`lip_extractor.rs`) | `128²` 2-hop multi-tier cliff lips | `0.134 ms` | **`0.078 ms`** (`48 KiB`) | **`1.72×` faster** + 2-hop ledges |
+| **GPU Two-Way Plunge Couple** (`swe`/`swe_exact`) | Zero-readback mass + momentum + foam | — *(new)* | **`0.028 ms`** (`80 B`) | Real-time 2-way waterfall ↔ pool |
+| **`FluidParticlesGpu`** (`particles.rs`) | `24,576` / `65,536` Weber + air + `SUBGROUP` | `0.185` / `0.209 ms` | **`0.047 ms`** / **`0.152 ms`** | **`3.94×`** / **`1.38×` faster** |
+| **`FluidFlipGpu`** (`flip.rs`) | `64×48×64`, `8,192` Morton + 1-pass MG | `4.352 ms` / `22.06 MiB` | **`0.658 ms`** / **`14.61 MiB`** | **`6.61×` faster**, **`-33.8%` VRAM** |
+| **`FluidSsfrGpu`** (`ssfr.rs`) | `1280×720` indirect liquid + MVs | `1.423 / 0.986 ms` / `14.50 MiB` | **`0.609 / 0.631 ms`** / **`11.05 MiB`** | **`2.34×` faster**, **`-23.8%` VRAM** |
+| **`FluidWaterfallStreaksGpu`** (`waterfall.rs`) | `1280×720`, 64 lips + `262k` streaks + cull + MVs | `1.689 ms` | **`1.353 ms`** (`55 KiB`) | **`1.25×` faster**, `0` when culled |
+| **`FluidSprayVolume`** (`vapor.rs`) | `1280×720`, `32³` curl LUT + 42°/52° bow + shafts | — *(new optics)* | **`1.969 ms`** (`4.13 MiB`) | `226×` spectral 42° bow peak |
+| **`NeptuneAcousticRing`** (`acoustics.rs`) | 64-byte 3-frame async audio telemetry | — *(new)* | **`0.016 ms`** (`528 B`) | Zero GPU stall |
+| **`NeptuneWorld` Presets** (`world.rs`, `720p`) | `OpenOcean` / `Waterfall` / `FullConvergence` | — *(new)* | **`2.23`** / **`4.58`** / **`11.30 ms`** | `16.7` / `19.2` / `48.4 MiB` total |
+
+---
+
+## 5-Line Plug-and-Play Quickstart
+
+Add `neptune` to your `Cargo.toml` (or pick individual modules with `default-features = false`):
 
 ```toml
 [dependencies]
+# Full engine (all presets, ocean, waterfalls, FLIP, SSFR, vapor, acoustics)
 neptune = { git = "https://github.com/xirtus/neptune" }
+
+# Or lightweight ocean-only build (~3.5 MiB VRAM, zero SWE/FLIP/vapor code):
+# neptune = { git = "https://github.com/xirtus/neptune", default-features = false, features = ["ocean"] }
 ```
 
-Run the standalone GPU quickstart example (initializes `IfftOceanGpu`, `FluidLipExtractorGpu`, `FluidParticlesGpu`, and `FluidWaterfallStreaksGpu` on live hardware):
+```rust
+use bevy_math::Vec3;
+use neptune::{NeptuneCameraView, NeptuneDevice, NeptuneRenderTargets, NeptuneWorld};
+
+let gpu = NeptuneDevice::new_headless_blocking()?;
+let mut world = NeptuneWorld::full_convergence(gpu.device(), gpu.queue(), 1280, 720)?;
+let camera = NeptuneCameraView::look_at(
+    Vec3::new(0.0, 12.0, 34.0), Vec3::new(0.0, 4.0, 0.0), Vec3::Y,
+    55.0_f32.to_radians(), 1280, 720, 0.1, 50_000.0,
+);
+// Inside your frame loop:
+world.step(gpu.device(), gpu.queue(), &mut encoder, dt, &camera);
+world.render(gpu.device(), gpu.queue(), &mut encoder, &camera, &targets);
+let audio = world.latest_acoustics(gpu.device()); // non-blocking 64-byte audio telemetry
+```
+
+### Granular Cargo Features
+
+| Feature | Enables |
+|---|---|
+| `default` / `full` | All modules + `NeptuneWorld` facade |
+| `ocean` | `IfftOceanGpu` + `InfiniteOceanRenderer` (zero SWE/FLIP/vapor dependencies) |
+| `swe` | `FluidFluxGpu`, `CoastlineCurlGpu`, `FluidFluxExactGpu`, `FluxNormalMapGpu`, `FluxCausticsGpu` |
+| `waterfall` | `swe` + `FluidLipExtractorGpu` (2-hop) + `FluidWaterfallStreaksGpu` |
+| `particles` | `waterfall` + `FluidParticlesGpu` (`SUBGROUP` compaction + Weber/air) |
+| `vapor` | `particles` + `FluidSprayVolume` (`32³` curl LUT + 42°/52° rainbow + shafts) |
+| `flip` | `swe` + `FluidFlipGpu` (Morton 3D APIC/FLIP + 2-level Multigrid) |
+| `ssfr` | `flip` + `FluidSsfrGpu` (indirect liquid anisotropic SSFR + MVs) |
+| `acoustics` | `ocean` + `waterfall` + `NeptuneAcousticRing` (64-byte async telemetry) |
+| `world` | All modules + `NeptuneWorld` presets |
+
+### Running Examples & Tests
 
 ```bash
 cargo run --release --example neptune_quickstart
-```
-
-Run the full hardware GPU + CPU test suite:
-
-```bash
 cargo test --release -- --test-threads=1
+cargo test --release --no-default-features --features ocean -- --test-threads=1
 ```
-
----
-
-## Architecture: 5-Phase Real-World Multiphase Waterfalls
-
-Unlike 2.5D heightfield-only water systems that shrink-wrap onto steep cliffs and suffer from corrugated stair-stepping when viewed from underneath, Neptune decouples every fluid phase into its optimal GPU representation:
-
-1. **Upper River & Plunge Basin (`neptune::swe_exact`):** 2.5D Shallow Water Equations run strictly on the river shelf and plunge pool; `neptune::lip_extractor` detects live brink cells (`q = h₀ |v₀|`, parabolic `impact_tau`) in `< 0.1 ms`.
-2. **Detached Poured-Glass Core (`neptune::waterfall` — Nappe):** Fused variable-width parabolic ribbons arc freely into 3D air with cylindrical/multi-scale curved lens normals, depth-validated `IOR = 1.333` refraction, subtle chromatic edge dispersion, and collision-curated whitewater that ignites specifically at rock impacts, boulder grazes, and the plunge boil.
-3. **Stateless Sparkling Droplet Curtain (`neptune::waterfall` — Streaks):** `262,144` zero-compute-cost ballistic droplets evaluated closed-form in the vertex shader with tumbling dash-length variance, perspective sub-pixel softening, GGX diamond glints, and analytical 3D rock-ledge bounce fans.
-4. **3D Core Splashes (`neptune::flip` + `neptune::ssfr`):** Narrow-band 3D APIC/FLIP splashes rendered via velocity-aligned anisotropic ellipsoids and Truong–Yuksel narrow-range bilateral depth smoothing.
-5. **Swirling Elemental Vapor (`neptune::particles` + `neptune::vapor`):** Physical Weber-number breakup and a `32×32` 2D entrained-air downdraft flaring radially over the plunge pool feed a 3-pass self-shadowed, curl-swirled translucent vapor volume.
 
 ---
 

@@ -1,0 +1,3005 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Infinite CDLOD / Geometry-Clipmap GPU ocean renderer (`MPL-2.0`).
+//!
+//! Renders an effectively infinite (`16 m → 50 km+`) ocean surface from [`IfftOceanGpu`]'s
+//! 3-cascade mipmapped displacement and normal/foam textures using:
+//!
+//! - **GPU Frustum-Culled Concentric Clipmap Rings (`cs_ocean_cdlod_cull`)**: Snaps each LOD
+//!   ring (`0..ring_count`) to twice its tile stride so vertices stay world-locked with zero
+//!   swimming, applies 6-plane AABB frustum culling with `zero_initialize_workgroup_memory: false`,
+//!   preserves deterministic ring order, and emits `DrawIndexedIndirectArgs` (`draw_indexed_indirect`).
+//! - **Zero-Crack Continuous CDLOD Border Morphing**: Smoothly slides odd boundary vertices onto
+//!   even coarse-ring vertices along each ring perimeter before displacement evaluation so adjacent
+//!   rings share bit-identical coordinates and mip levels with zero T-junction cracks.
+//! - **HPG 2024 Hexagonal Barycentric Aperiodic Tiling**: Samples Cascade-0 (and Cascades 1–2)
+//!   via 3 hashed rotated/offset taps over a triangular simplex dual grid with variance-preserving
+//!   weight normalization (`sum(vp_i^2) = 1`) and world-space vector back-rotation, breaking visible
+//!   square tiling from aerial altitudes while keeping a tunable `hex_tiling_strength` uniform.
+//! - **Photorealistic Ocean Optics & Aerial Horizon**: Schlick Fresnel (`IOR = 1.333`, `F0 = 0.02`),
+//!   GGX sun specular glint with Toksvig variance-preserving distant roughness, Solonenko-Mobley
+//!   Jerlov `1C` turquoise crest subsurface scattering, foam whitecaps, Rayleigh/Mie sky
+//!   reflection & horizon fade, optional `Rgba16Float` coastal SWE / [`CoastlineCurlGpu`] shore
+//!   blending, and optional `Rg16Float` TAA motion vectors.
+
+use std::sync::Mutex;
+
+use bevy_math::{Mat4, Vec3};
+use bytemuck::{Pod, Zeroable};
+use wgpu::util::DeviceExt;
+
+use crate::error::NeptuneError;
+use crate::ocean::{solonenko_mobley_jerlov_1c_mu, IfftOceanGpu};
+#[cfg(feature = "swe")]
+use crate::swe::CoastlineCurlGpu;
+
+/// Default local quad resolution per CDLOD ocean tile (`32×32` quads = `1,089` vertices, `6,144` indices).
+pub const OCEAN_TILE_GRID_SIZE: u32 = 32;
+
+/// Default world size in meters of an innermost Ring-0 tile (`8.0 m` -> `0.25 m` vertex spacing,
+/// covering at least `16 m` around the camera in every horizontal direction).
+pub const OCEAN_DEFAULT_INNER_TILE_SIZE_M: f32 = 8.0;
+
+/// Default concentric clipmap ring count (`13` rings covering `16 m` out to `65.5 km > 50 km`).
+pub const OCEAN_DEFAULT_RING_COUNT: u32 = 13;
+
+/// Maximum supported ring count (`512` candidate slots in shared-memory prefix compaction).
+pub const OCEAN_MAX_RING_COUNT: u32 = 18;
+
+/// Maximum candidate tiles handled by `cs_ocean_cdlod_cull`.
+const OCEAN_MAX_CANDIDATE_PATCHES: u32 = 512;
+
+/// Default aerial horizon distance in meters (`50 km`).
+pub const OCEAN_DEFAULT_HORIZON_M: f32 = 50_000.0;
+
+/// Default motion-vector render target format matching Neptune's TAA velocity buffer.
+pub const OCEAN_MOTION_VECTOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+
+/// Configuration for [`InfiniteOceanRenderer`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InfiniteOceanConfig {
+    /// Target color buffer format (default `Rgba16Float` HDR).
+    pub color_format: wgpu::TextureFormat,
+    /// Optional depth buffer format (default `Some(Depth32Float)`).
+    pub depth_format: Option<wgpu::TextureFormat>,
+    /// Motion-vector attachment format for [`InfiniteOceanRenderer::encode_render_with_motion_vectors`]
+    /// (default `Rg16Float`).
+    pub motion_vector_format: wgpu::TextureFormat,
+    /// Quads per tile edge (even, clamped to `[8, 64]`, default `32`).
+    pub tile_grid_size: u32,
+    /// Ring-0 tile width in meters (default `8.0`, guaranteeing `>= 16 m` finest-ring reach).
+    pub inner_tile_size_m: f32,
+    /// Concentric ring count (default `13`, covering `16 m → 65.5 km`).
+    pub ring_count: u32,
+    /// Atmospheric horizon blend distance in meters (default `50_000.0`).
+    pub horizon_distance_m: f32,
+    /// World sea-level elevation in meters (default `0.0`).
+    pub sea_level_y: f32,
+    /// Conservative horizontal chop padding in meters for 6-plane AABB frustum culling (default `6.0`).
+    pub max_horiz_chop_m: f32,
+    /// Conservative vertical wave half-height in meters for 6-plane AABB frustum culling (default `6.0`).
+    pub max_vert_amp_m: f32,
+    /// Surface-to-sun unit direction (default `[0.42, 0.36, -0.83]` normalized).
+    pub sun_dir: [f32; 3],
+    /// Linear HDR sun radiance color (default `[3.4, 3.05, 2.55]`).
+    pub sun_color: [f32; 3],
+    /// Sky zenith RGB radiance (default `[0.12, 0.32, 0.68]`).
+    pub sky_zenith: [f32; 3],
+    /// Sky horizon RGB radiance (default `[0.62, 0.78, 0.92]`).
+    pub sky_horizon: [f32; 3],
+    /// Deep-water volume upwelling scatter RGB color (default `[0.012, 0.085, 0.145]`).
+    pub deep_scatter_color: [f32; 3],
+    /// Solonenko-Mobley Jerlov `1C` RGB transport attenuation `mu` (`1/m`).
+    pub jerlov_absorption: [f32; 3],
+    /// Jerlov `1C` backlit crest subsurface scattering strength (default `1.0`).
+    pub sss_strength: f32,
+    /// Dielectric water Schlick `F0` (`((1 - 1.333)/(1 + 1.333))^2 ≈ 0.02`).
+    pub fresnel_f0: f32,
+    /// Foam whitecap albedo contribution scale (default `1.15`).
+    pub foam_strength: f32,
+    /// HPG 2024 hexagonal aperiodic tiling strength in `[0.0, 1.0]` (default `1.0`).
+    pub hex_tiling_strength: f32,
+    /// Hexagonal lattice scale relative to cascade patch length (default `1.15`).
+    pub hex_scale: f32,
+    /// Hexagonal barycentric weight sharpening exponent in `[1.0, 8.0]` (default `4.0`).
+    pub hex_sharpness: f32,
+    /// Rayleigh/Mie aerial perspective extinction coefficient in `1/m` (default `0.000042`).
+    pub aerial_haze_density: f32,
+    /// Coastal SWE domain XZ bounds `[origin_x, origin_z, size_x, size_z]` in meters.
+    pub swe_shore_bounds: [f32; 4],
+    /// Edge feather width in meters for blending coastal SWE into open ocean (default `12.0`).
+    pub swe_blend_width_m: f32,
+    /// Coastal shoaling distance scale in meters (default `24.0`).
+    pub swe_shore_fade_m: f32,
+    /// Coastal whitewater foam boost multiplier (default `1.0`).
+    pub swe_coastal_foam_boost: f32,
+    /// Whether `encode_render` draws the fullscreen Rayleigh/Mie sky backdrop before ocean tiles.
+    pub render_sky_backdrop: bool,
+    /// Whether `encode_render` clears the color attachment before drawing (set `false` when compositing).
+    pub clear_color_on_render: bool,
+    /// Whether `encode_render` clears the depth attachment to `1.0` before drawing.
+    pub clear_depth_on_render: bool,
+    /// Enable 6-plane frustum culling in `cs_ocean_cdlod_cull` (set `false` for full 360° reference).
+    pub enable_frustum_cull: bool,
+}
+
+impl Default for InfiniteOceanConfig {
+    fn default() -> Self {
+        let sun = Vec3::new(0.42, 0.36, -0.83).normalize();
+        Self {
+            color_format: wgpu::TextureFormat::Rgba16Float,
+            depth_format: Some(wgpu::TextureFormat::Depth32Float),
+            motion_vector_format: OCEAN_MOTION_VECTOR_FORMAT,
+            tile_grid_size: OCEAN_TILE_GRID_SIZE,
+            inner_tile_size_m: OCEAN_DEFAULT_INNER_TILE_SIZE_M,
+            ring_count: OCEAN_DEFAULT_RING_COUNT,
+            horizon_distance_m: OCEAN_DEFAULT_HORIZON_M,
+            sea_level_y: 0.0,
+            max_horiz_chop_m: 6.0,
+            max_vert_amp_m: 6.0,
+            sun_dir: sun.to_array(),
+            sun_color: [3.4, 3.05, 2.55],
+            sky_zenith: [0.12, 0.32, 0.68],
+            sky_horizon: [0.62, 0.78, 0.92],
+            deep_scatter_color: [0.012, 0.085, 0.145],
+            jerlov_absorption: solonenko_mobley_jerlov_1c_mu(),
+            sss_strength: 1.0,
+            fresnel_f0: 0.02,
+            foam_strength: 1.15,
+            hex_tiling_strength: 1.0,
+            hex_scale: 1.15,
+            hex_sharpness: 4.0,
+            aerial_haze_density: 0.000042,
+            swe_shore_bounds: [0.0, 0.0, 0.0, 0.0],
+            swe_blend_width_m: 12.0,
+            swe_shore_fade_m: 24.0,
+            swe_coastal_foam_boost: 1.0,
+            render_sky_backdrop: true,
+            clear_color_on_render: true,
+            clear_depth_on_render: true,
+            enable_frustum_cull: true,
+        }
+    }
+}
+
+impl InfiniteOceanConfig {
+    /// Sanitized even tile grid resolution in `[8, 64]`.
+    #[inline]
+    #[must_use]
+    pub const fn sanitized_tile_grid_size(&self) -> u32 {
+        let clamped = if self.tile_grid_size < 8 {
+            8
+        } else if self.tile_grid_size > 64 {
+            64
+        } else {
+            self.tile_grid_size
+        };
+        // Even grid size guarantees shared parity across adjacent CDLOD ring borders.
+        clamped & !1u32
+    }
+
+    /// Sanitized concentric ring count clamped to `[1, OCEAN_MAX_RING_COUNT]`.
+    #[inline]
+    #[must_use]
+    pub const fn sanitized_ring_count(&self) -> u32 {
+        if self.ring_count < 1 {
+            1
+        } else if self.ring_count > OCEAN_MAX_RING_COUNT {
+            OCEAN_MAX_RING_COUNT
+        } else {
+            self.ring_count
+        }
+    }
+
+    /// Total candidate tile count emitted before frustum culling (`36 + (rings - 1) * 27`).
+    #[inline]
+    #[must_use]
+    pub const fn total_candidate_patches(&self) -> u32 {
+        36 + (self.sanitized_ring_count() - 1) * 27
+    }
+}
+
+/// Camera and temporal state passed to [`InfiniteOceanRenderer`] per frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InfiniteOceanCamera {
+    /// World camera position `[x, y, z]` in meters.
+    pub position: [f32; 3],
+    /// Column-major `proj * view` matrix for current frame (`wgpu` NDC `z in [0, 1]`).
+    pub view_proj: [[f32; 4]; 4],
+    /// Column-major `proj * view` matrix from previous frame (for `Rg16Float` TAA motion vectors).
+    pub prev_view_proj: [[f32; 4]; 4],
+    /// Current simulation time in seconds.
+    pub time_secs: f32,
+}
+
+impl InfiniteOceanCamera {
+    /// Create a camera with `prev_view_proj == view_proj`.
+    #[must_use]
+    pub const fn new(position: [f32; 3], view_proj: [[f32; 4]; 4], time_secs: f32) -> Self {
+        Self {
+            position,
+            view_proj,
+            prev_view_proj: view_proj,
+            time_secs,
+        }
+    }
+
+    /// Construct from separate `view` and `proj` matrices.
+    #[must_use]
+    pub fn from_view_proj(
+        view: Mat4,
+        proj: Mat4,
+        position: [f32; 3],
+        time_secs: f32,
+    ) -> Self {
+        let vp = (proj * view).to_cols_array_2d();
+        Self::new(position, vp, time_secs)
+    }
+
+    /// Attach previous frame's `view_proj` matrix for `Rg16Float` motion vectors.
+    #[must_use]
+    pub const fn with_prev_view_proj(mut self, prev_view_proj: [[f32; 4]; 4]) -> Self {
+        self.prev_view_proj = prev_view_proj;
+        self
+    }
+}
+
+/// GPU-packed uniform buffer for CDLOD culling, ocean vertex displacement, hexagonal tiling,
+/// coastal SWE blending, and sky/ocean PBR shading (`400` bytes, 16-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct InfiniteOceanUniforms {
+    /// Current frame `proj * view` matrix (`64` B).
+    pub view_proj: [[f32; 4]; 4],
+    /// Previous frame `proj * view` matrix (`64` B).
+    pub prev_view_proj: [[f32; 4]; 4],
+    /// Inverse `view_proj` matrix for analytical sky rays & sky motion vectors (`64` B).
+    pub inv_view_proj: [[f32; 4]; 4],
+    /// `[cam_x, cam_y, cam_z, sea_level_y]`
+    pub cam_pos_sea_level: [f32; 4],
+    /// `[sun_dir_x, sun_dir_y, sun_dir_z, fresnel_f0]`
+    pub sun_dir_f0: [f32; 4],
+    /// `[sun_r, sun_g, sun_b, sss_strength]`
+    pub sun_color_sss: [f32; 4],
+    /// `[sky_zenith_r, sky_zenith_g, sky_zenith_b, aerial_haze_density]`
+    pub sky_zenith_haze: [f32; 4],
+    /// `[sky_horizon_r, sky_horizon_g, sky_horizon_b, horizon_distance_m]`
+    pub sky_horizon_dist: [f32; 4],
+    /// `[L0_m, L1_m, L2_m, fft_grid_size]`
+    pub cascade_patch_sizes: [f32; 4],
+    /// `[jerlov_mu_r, jerlov_mu_g, jerlov_mu_b, water_ior]`
+    pub jerlov_absorption_ior: [f32; 4],
+    /// `[deep_r, deep_g, deep_b, foam_strength]`
+    pub deep_color_foam: [f32; 4],
+    /// `[hex_tiling_strength, hex_scale, hex_sharpness, time_secs]`
+    pub hex_params: [f32; 4],
+    /// `[swe_origin_x, swe_origin_z, swe_size_x, swe_size_z]`
+    pub swe_shore_bounds: [f32; 4],
+    /// `[blend_width_m, shore_fade_m, swe_enabled (0/1), coastal_foam_boost]`
+    pub swe_blend_params: [f32; 4],
+    /// `[inner_tile_size_m, tile_grid_size, max_horiz_chop_m, max_vert_amp_m]`
+    pub cdlod_params: [f32; 4],
+    /// `[ring_count, tile_index_count, back_to_front, enable_frustum_cull]`
+    pub cdlod_counts: [u32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<InfiniteOceanUniforms>() == 400);
+
+/// GPU per-visible-tile descriptor emitted by `cs_ocean_cdlod_cull` (`32` bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct GpuOceanPatchInstance {
+    /// `[tile_min_x, tile_min_z, tile_size_m, ring_level_f32]`
+    pub origin_size_ring: [f32; 4],
+    /// `[ring_box_center_x, ring_box_center_z, ring_half_extent_m, morph_width_m]`
+    pub ring_box_center_half: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<GpuOceanPatchInstance>() == 32);
+
+/// GPU indirect draw + visible patch readback snapshot for diagnostics & frustum-cull tests.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OceanCullReadback {
+    /// Indices per tile (`tile_grid_size * tile_grid_size * 6`).
+    pub index_count: u32,
+    /// Surviving visible tile instance count written to `DrawIndexedIndirectArgs`.
+    pub instance_count: u32,
+    /// First index (`0`).
+    pub first_index: u32,
+    /// Base vertex (`0`).
+    pub base_vertex: i32,
+    /// First instance (`0`).
+    pub first_instance: u32,
+    /// Total candidate tile patches before culling.
+    pub total_candidates: u32,
+    /// Visible tile descriptors emitted by the GPU compute cull kernel.
+    pub patches: Vec<GpuOceanPatchInstance>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct CoastlinePackUniforms {
+    dims: [u32; 4],
+}
+
+const OCEAN_PACK_COASTLINE_WGSL: &str = r#"
+struct PackUniforms {
+    dims: vec4<u32>, // [width, height, 0, 0]
+};
+
+struct CoastlineSdfCell {
+    signed_distance_m: f32,
+    shore_dir_x: f32,
+    shore_dir_z: f32,
+    wave_scale: f32,
+};
+
+struct CoastlineWaveSample {
+    disp_x: f32,
+    disp_y: f32,
+    disp_z: f32,
+    foam_intensity: f32,
+};
+
+@group(0) @binding(0) var<uniform> u_pack: PackUniforms;
+@group(0) @binding(1) var<storage, read> waves_in: array<CoastlineWaveSample>;
+@group(0) @binding(2) var<storage, read> sdf_in: array<CoastlineSdfCell>;
+@group(0) @binding(3) var coastal_out: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_pack_coastline_curl(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u_pack.dims.x;
+    let h = u_pack.dims.y;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let idx = gid.y * w + gid.x;
+    let wave = waves_in[idx];
+    let sdf = sdf_in[idx];
+    let surf_active = smoothstep(-36.0, 2.0, sdf.signed_distance_m) * clamp(sdf.wave_scale + 0.15, 0.0, 1.0);
+    let foam = clamp(wave.foam_intensity * max(surf_active, 0.25), 0.0, 1.0);
+    textureStore(
+        coastal_out,
+        vec2<i32>(i32(gid.x), i32(gid.y)),
+        vec4<f32>(wave.disp_x, wave.disp_y, wave.disp_z, foam),
+    );
+}
+"#;
+
+const OCEAN_CDLOD_CULL_WGSL: &str = r#"
+struct OceanUniforms {
+    view_proj: mat4x4<f32>,
+    prev_view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    cam_pos_sea_level: vec4<f32>,
+    sun_dir_f0: vec4<f32>,
+    sun_color_sss: vec4<f32>,
+    sky_zenith_haze: vec4<f32>,
+    sky_horizon_dist: vec4<f32>,
+    cascade_patch_sizes: vec4<f32>,
+    jerlov_absorption_ior: vec4<f32>,
+    deep_color_foam: vec4<f32>,
+    hex_params: vec4<f32>,
+    swe_shore_bounds: vec4<f32>,
+    swe_blend_params: vec4<f32>,
+    cdlod_params: vec4<f32>,
+    cdlod_counts: vec4<u32>,
+};
+
+struct OceanPatchInstance {
+    origin_size_ring: vec4<f32>,
+    ring_box_center_half: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: OceanUniforms;
+@group(0) @binding(1) var<storage, read_write> indirect_args: array<u32>;
+@group(0) @binding(2) var<storage, read_write> visible_patches: array<OceanPatchInstance>;
+
+const MAX_CANDIDATES: u32 = 512u;
+
+var<workgroup> wg_keep: array<u32, 512>;
+var<workgroup> wg_offsets: array<u32, 512>;
+
+fn norm_plane(p: vec4<f32>) -> vec4<f32> {
+    let l2 = dot(p.xyz, p.xyz);
+    if (l2 > 1e-12) {
+        return p * inverseSqrt(l2);
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+
+fn extract_planes(m: mat4x4<f32>) -> array<vec4<f32>, 6> {
+    let row0 = vec4<f32>(m[0].x, m[1].x, m[2].x, m[3].x);
+    let row1 = vec4<f32>(m[0].y, m[1].y, m[2].y, m[3].y);
+    let row2 = vec4<f32>(m[0].z, m[1].z, m[2].z, m[3].z);
+    let row3 = vec4<f32>(m[0].w, m[1].w, m[2].w, m[3].w);
+    return array<vec4<f32>, 6>(
+        norm_plane(row3 + row0),
+        norm_plane(row3 - row0),
+        norm_plane(row3 + row1),
+        norm_plane(row3 - row1),
+        norm_plane(row2),
+        norm_plane(row3 - row2),
+    );
+}
+
+fn aabb_in_frustum(bmin: vec3<f32>, bmax: vec3<f32>, planes: array<vec4<f32>, 6>) -> bool {
+    for (var i: u32 = 0u; i < 6u; i = i + 1u) {
+        let pl = planes[i];
+        let p_vert = vec3<f32>(
+            select(bmin.x, bmax.x, pl.x >= 0.0),
+            select(bmin.y, bmax.y, pl.y >= 0.0),
+            select(bmin.z, bmax.z, pl.z >= 0.0),
+        );
+        if (dot(pl.xyz, p_vert) + pl.w < 0.0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn build_candidate_patch(
+    cand_idx: u32,
+    cam_xz: vec2<f32>,
+    inner_tile_m: f32,
+    ring_count: u32,
+) -> OceanPatchInstance {
+    var ring: u32 = 0u;
+    var gx: i32 = 0;
+    var gz: i32 = 0;
+
+    if (cand_idx < 36u) {
+        ring = 0u;
+        gx = i32(cand_idx % 6u) - 2;
+        gz = i32(cand_idx / 6u) - 2;
+    } else {
+        let rem = cand_idx - 36u;
+        ring = 1u + rem / 27u;
+        let slot = rem % 27u;
+
+        let tile_size_r = inner_tile_m * exp2(f32(ring));
+        let next_size_r = 2.0 * tile_size_r;
+        let origin_prev = floor(cam_xz / tile_size_r) * tile_size_r;
+        let origin_cur = floor(cam_xz / next_size_r) * next_size_r;
+        let delta_x = i32(round((origin_prev.x - origin_cur.x) / tile_size_r));
+        let delta_z = i32(round((origin_prev.y - origin_cur.y) / tile_size_r));
+        let hole_min_x = delta_x - 1;
+        let hole_max_x = delta_x + 2;
+        let hole_min_z = delta_z - 1;
+        let hole_max_z = delta_z + 2;
+
+        var count: u32 = 0u;
+        for (var kz: i32 = -2; kz < 4; kz = kz + 1) {
+            for (var kx: i32 = -2; kx < 4; kx = kx + 1) {
+                let in_hole = (kx >= hole_min_x && kx < hole_max_x && kz >= hole_min_z && kz < hole_max_z);
+                if (!in_hole) {
+                    if (count == slot) {
+                        gx = kx;
+                        gz = kz;
+                    }
+                    count = count + 1u;
+                }
+            }
+        }
+    }
+
+    let tile_size = inner_tile_m * exp2(f32(ring));
+    let next_tile_size = 2.0 * tile_size;
+    let ring_origin = floor(cam_xz / next_tile_size) * next_tile_size;
+    let tile_origin = ring_origin + vec2<f32>(f32(gx), f32(gz)) * tile_size;
+    let box_center = ring_origin + vec2<f32>(tile_size, tile_size);
+    let half_extent = 3.0 * tile_size;
+    let morph_width = select(0.58 * tile_size, 0.0, ring + 1u >= ring_count);
+
+    return OceanPatchInstance(
+        vec4<f32>(tile_origin.x, tile_origin.y, tile_size, f32(ring)),
+        vec4<f32>(box_center.x, box_center.y, half_extent, morph_width),
+    );
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn cs_ocean_cdlod_cull(@builtin(local_invocation_index) lid: u32) {
+    let ring_count = max(u.cdlod_counts.x, 1u);
+    let total_candidates = min(36u + (ring_count - 1u) * 27u, MAX_CANDIDATES);
+    let back_to_front = u.cdlod_counts.z != 0u;
+    let do_cull = u.cdlod_counts.w != 0u;
+
+    let cam_xz = u.cam_pos_sea_level.xz;
+    let sea_y = u.cam_pos_sea_level.w;
+    let inner_tile_m = max(u.cdlod_params.x, 1.0);
+    let horiz_pad = max(u.cdlod_params.z, 0.0);
+    let vert_pad = max(u.cdlod_params.w, 0.1);
+    let horizon_m = max(u.sky_horizon_dist.w, 100.0);
+    let planes = extract_planes(u.view_proj);
+
+    for (var i: u32 = lid; i < MAX_CANDIDATES; i = i + 256u) {
+        var keep: u32 = 0u;
+        if (i < total_candidates) {
+            let cand_idx = select(i, total_candidates - 1u - i, back_to_front);
+            let tile_patch = build_candidate_patch(cand_idx, cam_xz, inner_tile_m, ring_count);
+            let tmin = tile_patch.origin_size_ring.xy;
+            let tsize = tile_patch.origin_size_ring.z;
+            let tmax = tmin + vec2<f32>(tsize, tsize);
+
+            // Distance from camera XZ to tile AABB
+            let nearest_xz = clamp(cam_xz, tmin, tmax);
+            let min_dist = length(nearest_xz - cam_xz);
+
+            var visible = true;
+            if (do_cull) {
+                if (min_dist > horizon_m) {
+                    visible = false;
+                } else {
+                    let bmin = vec3<f32>(tmin.x - horiz_pad, sea_y - vert_pad, tmin.y - horiz_pad);
+                    let bmax = vec3<f32>(tmax.x + horiz_pad, sea_y + vert_pad, tmax.y + horiz_pad);
+                    visible = aabb_in_frustum(bmin, bmax, planes);
+                }
+            }
+            keep = select(0u, 1u, visible);
+        }
+        wg_keep[i] = keep;
+    }
+    workgroupBarrier();
+
+    if (lid == 0u) {
+        var running: u32 = 0u;
+        for (var i: u32 = 0u; i < total_candidates; i = i + 1u) {
+            wg_offsets[i] = running;
+            running = running + wg_keep[i];
+        }
+        indirect_args[0u] = u.cdlod_counts.y;
+        indirect_args[1u] = running;
+        indirect_args[2u] = 0u;
+        indirect_args[3u] = 0u;
+        indirect_args[4u] = 0u;
+    }
+    workgroupBarrier();
+
+    for (var i: u32 = lid; i < total_candidates; i = i + 256u) {
+        if (wg_keep[i] != 0u) {
+            let cand_idx = select(i, total_candidates - 1u - i, back_to_front);
+            let tile_patch = build_candidate_patch(cand_idx, cam_xz, inner_tile_m, ring_count);
+            visible_patches[wg_offsets[i]] = tile_patch;
+        }
+    }
+}
+"#;
+
+const OCEAN_RENDER_WGSL: &str = r#"
+struct OceanUniforms {
+    view_proj: mat4x4<f32>,
+    prev_view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    cam_pos_sea_level: vec4<f32>,
+    sun_dir_f0: vec4<f32>,
+    sun_color_sss: vec4<f32>,
+    sky_zenith_haze: vec4<f32>,
+    sky_horizon_dist: vec4<f32>,
+    cascade_patch_sizes: vec4<f32>,
+    jerlov_absorption_ior: vec4<f32>,
+    deep_color_foam: vec4<f32>,
+    hex_params: vec4<f32>,
+    swe_shore_bounds: vec4<f32>,
+    swe_blend_params: vec4<f32>,
+    cdlod_params: vec4<f32>,
+    cdlod_counts: vec4<u32>,
+};
+
+struct OceanPatchInstance {
+    origin_size_ring: vec4<f32>,
+    ring_box_center_half: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: OceanUniforms;
+@group(0) @binding(1) var<storage, read> visible_patches: array<OceanPatchInstance>;
+@group(0) @binding(2) var disp_tex: texture_2d_array<f32>;
+@group(0) @binding(3) var nf_tex: texture_2d_array<f32>;
+@group(0) @binding(4) var ocean_samp: sampler;
+@group(0) @binding(5) var coastal_swe_tex: texture_2d<f32>;
+@group(0) @binding(6) var coastal_samp: sampler;
+
+const PI: f32 = 3.14159265359;
+const SHADE_FEATURE_DIV: f32 = 45.0;
+const SHADE_ROUGH_FLOOR: f32 = 0.075;
+const SHADE_ROUGH_FROM_VAR: f32 = 0.60;
+const SHADE_ROUGH_FROM_FOOT: f32 = 0.30;
+const SHADE_ROUGH_FOOT_SCALE: f32 = 0.55;
+const SHADE_ROUGH_MAX: f32 = 0.60;
+const SHADE_SPEC_ROUGH_MIN: f32 = 0.12;
+const SHADE_SPEC_ROUGH_MAX: f32 = 0.45;
+const SHADE_SPEC_SPREAD_RANGE: f32 = 4000.0;
+const SHADE_SPEC_SPREAD: f32 = 0.040;
+const SHADE_CREST_RADIUS: f32 = 5.0;
+const SHADE_SSS_DEPTH: f32 = 0.80;
+const SHADE_SSS_GAIN: f32 = 1.7;
+const SHADE_SSS_MAX: f32 = 0.75;
+const SHADE_SSS_G: f32 = 0.62;
+const SHADE_LIP_TIP: f32 = 0.60;
+const SHADE_LIP_BASE: f32 = 3.00;
+
+struct OceanVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) rest_xz: vec2<f32>,
+    @location(2) prev_clip: vec4<f32>,
+    @location(3) curr_clip: vec4<f32>,
+    @location(4) coastal_meta: vec4<f32>, // [swe_disp_x, swe_disp_y, swe_disp_z, swe_blend_w]
+};
+
+struct OceanMvOut {
+    @location(0) color: vec4<f32>,
+    @location(1) motion: vec4<f32>,
+};
+
+struct SkyVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) ndc: vec2<f32>,
+};
+
+struct HexBasis {
+    id0: vec2<f32>,
+    id1: vec2<f32>,
+    id2: vec2<f32>,
+    b: vec3<f32>,
+    vp: vec3<f32>,
+};
+
+fn ocean_rot2(theta: f32, v: vec2<f32>) -> vec2<f32> {
+    let c = cos(theta);
+    let s = sin(theta);
+    return vec2<f32>(c * v.x - s * v.y, s * v.x + c * v.y);
+}
+
+fn ocean_hash3(cell: vec2<f32>, cascade_seed: f32) -> vec3<f32> {
+    var p = vec3<f32>(
+        cell.x + cascade_seed * 13.7,
+        cell.y - cascade_seed * 29.3,
+        cell.x + cell.y + cascade_seed * 7.1,
+    );
+    p = fract(p * vec3<f32>(0.1031, 0.1030, 0.0973));
+    p = p + dot(p, p.yxz + 33.33);
+    return fract((p.xxy + p.yxx) * p.zyx);
+}
+
+fn compute_hex_basis(tile_uv: vec2<f32>, hex_scale: f32, hex_sharpness: f32) -> HexBasis {
+    let p = tile_uv * max(hex_scale, 0.1);
+    let skew = vec2<f32>(p.x - 0.57735027 * p.y, 1.15470054 * p.y);
+    let v = floor(skew);
+    let f = fract(skew);
+    var id0: vec2<f32>;
+    var id1: vec2<f32>;
+    var id2: vec2<f32>;
+    var w: vec3<f32>;
+    if (f.x + f.y <= 1.0) {
+        id0 = v;
+        id1 = v + vec2<f32>(1.0, 0.0);
+        id2 = v + vec2<f32>(0.0, 1.0);
+        w = vec3<f32>(1.0 - f.x - f.y, f.x, f.y);
+    } else {
+        id0 = v + vec2<f32>(1.0, 1.0);
+        id1 = v + vec2<f32>(1.0, 0.0);
+        id2 = v + vec2<f32>(0.0, 1.0);
+        w = vec3<f32>(f.x + f.y - 1.0, 1.0 - f.y, 1.0 - f.x);
+    }
+    let sharp = clamp(hex_sharpness, 1.0, 8.0);
+    let pw = pow(max(w, vec3<f32>(1e-5)), vec3<f32>(sharp));
+    let b = pw / max(pw.x + pw.y + pw.z, 1e-6);
+    let vp = b * inverseSqrt(max(dot(b, b), 1e-6));
+    return HexBasis(id0, id1, id2, b, vp);
+}
+
+fn hex_tap_uv_and_angle(
+    cell_id: vec2<f32>,
+    tile_uv: vec2<f32>,
+    hex_scale: f32,
+    cascade_seed: f32,
+) -> vec3<f32> {
+    let h = ocean_hash3(cell_id, cascade_seed);
+    let theta = (h.x - 0.5) * 1.90;
+    let inv_s = 1.0 / max(hex_scale, 0.1);
+    let center_uv = vec2<f32>(
+        (cell_id.x + 0.5 * cell_id.y) * inv_s,
+        (0.86602540 * cell_id.y) * inv_s,
+    );
+    let uv = fract(ocean_rot2(theta, tile_uv - center_uv) + h.yz);
+    return vec3<f32>(uv.x, uv.y, theta);
+}
+
+fn sample_cascade_disp(
+    world_xz: vec2<f32>,
+    patch_l: f32,
+    cascade_idx: i32,
+    lod: f32,
+) -> vec3<f32> {
+    let tile_uv = world_xz / max(patch_l, 1.0);
+    let hex_str = clamp(u.hex_params.x, 0.0, 1.0);
+    if (hex_str <= 1e-4) {
+        return textureSampleLevel(disp_tex, ocean_samp, fract(tile_uv), cascade_idx, lod).xyz;
+    }
+
+    let hb = compute_hex_basis(tile_uv, u.hex_params.y, u.hex_params.z);
+    let cseed = f32(cascade_idx) + 1.0;
+    let t0 = hex_tap_uv_and_angle(hb.id0, tile_uv, u.hex_params.y, cseed);
+    let t1 = hex_tap_uv_and_angle(hb.id1, tile_uv, u.hex_params.y, cseed);
+    let t2 = hex_tap_uv_and_angle(hb.id2, tile_uv, u.hex_params.y, cseed);
+
+    let d0 = textureSampleLevel(disp_tex, ocean_samp, t0.xy, cascade_idx, lod).xyz;
+    let d1 = textureSampleLevel(disp_tex, ocean_samp, t1.xy, cascade_idx, lod).xyz;
+    let d2 = textureSampleLevel(disp_tex, ocean_samp, t2.xy, cascade_idx, lod).xyz;
+
+    let w0 = ocean_rot2(-t0.z, d0.xz);
+    let w1 = ocean_rot2(-t1.z, d1.xz);
+    let w2 = ocean_rot2(-t2.z, d2.xz);
+
+    let hex_disp = vec3<f32>(w0.x, d0.y, w0.y) * hb.vp.x
+        + vec3<f32>(w1.x, d1.y, w1.y) * hb.vp.y
+        + vec3<f32>(w2.x, d2.y, w2.y) * hb.vp.z;
+
+    if (hex_str >= 0.9999) {
+        return hex_disp;
+    }
+    let single = textureSampleLevel(disp_tex, ocean_samp, fract(tile_uv), cascade_idx, lod).xyz;
+    return mix(single, hex_disp, hex_str);
+}
+
+struct CascadeShadeSample {
+    nf: vec4<f32>,
+    crest_delta_m: f32,
+};
+
+fn sample_cascade_shading(
+    world_xz: vec2<f32>,
+    patch_l: f32,
+    cascade_idx: i32,
+    lod: f32,
+    blur_lod: f32,
+    sample_crest: bool,
+) -> CascadeShadeSample {
+    let tile_uv = world_xz / max(patch_l, 1.0);
+    let hex_str = clamp(u.hex_params.x, 0.0, 1.0);
+    var crest_delta = 0.0;
+
+    if (hex_str <= 1e-4) {
+        let uv = fract(tile_uv);
+        let nf = textureSampleLevel(nf_tex, ocean_samp, uv, cascade_idx, lod);
+        if (sample_crest) {
+            let h_sharp = textureSampleLevel(disp_tex, ocean_samp, uv, cascade_idx, lod).y;
+            let h_wide = textureSampleLevel(disp_tex, ocean_samp, uv, cascade_idx, max(lod, blur_lod)).y;
+            crest_delta = h_sharp - h_wide;
+        }
+        return CascadeShadeSample(nf, crest_delta);
+    }
+
+    let hb = compute_hex_basis(tile_uv, u.hex_params.y, u.hex_params.z);
+    let cseed = f32(cascade_idx) + 1.0;
+    let t0 = hex_tap_uv_and_angle(hb.id0, tile_uv, u.hex_params.y, cseed);
+    let t1 = hex_tap_uv_and_angle(hb.id1, tile_uv, u.hex_params.y, cseed);
+    let t2 = hex_tap_uv_and_angle(hb.id2, tile_uv, u.hex_params.y, cseed);
+
+    let s0 = textureSampleLevel(nf_tex, ocean_samp, t0.xy, cascade_idx, lod);
+    let s1 = textureSampleLevel(nf_tex, ocean_samp, t1.xy, cascade_idx, lod);
+    let s2 = textureSampleLevel(nf_tex, ocean_samp, t2.xy, cascade_idx, lod);
+
+    let n0 = ocean_rot2(-t0.z, s0.xz);
+    let n1 = ocean_rot2(-t1.z, s1.xz);
+    let n2 = ocean_rot2(-t2.z, s2.xz);
+
+    let n_hex_xz = n0 * hb.vp.x + n1 * hb.vp.y + n2 * hb.vp.z;
+    let n_hex_y = s0.y * hb.b.x + s1.y * hb.b.y + s2.y * hb.b.z;
+    let foam_hex = s0.w * hb.b.x + s1.w * hb.b.y + s2.w * hb.b.z;
+    var nf_out = vec4<f32>(n_hex_xz.x, n_hex_y, n_hex_xz.y, foam_hex);
+
+    if (sample_crest) {
+        let h0 = textureSampleLevel(disp_tex, ocean_samp, t0.xy, cascade_idx, lod).y;
+        let h1 = textureSampleLevel(disp_tex, ocean_samp, t1.xy, cascade_idx, lod).y;
+        let h2 = textureSampleLevel(disp_tex, ocean_samp, t2.xy, cascade_idx, lod).y;
+        let h_sharp_hex = h0 * hb.vp.x + h1 * hb.vp.y + h2 * hb.vp.z;
+
+        let w_lod = max(lod, blur_lod);
+        let hw0 = textureSampleLevel(disp_tex, ocean_samp, t0.xy, cascade_idx, w_lod).y;
+        let hw1 = textureSampleLevel(disp_tex, ocean_samp, t1.xy, cascade_idx, w_lod).y;
+        let hw2 = textureSampleLevel(disp_tex, ocean_samp, t2.xy, cascade_idx, w_lod).y;
+        let h_wide_hex = hw0 * hb.vp.x + hw1 * hb.vp.y + hw2 * hb.vp.z;
+        crest_delta = h_sharp_hex - h_wide_hex;
+    }
+
+    if (hex_str < 0.9999) {
+        let uv = fract(tile_uv);
+        let nf_s = textureSampleLevel(nf_tex, ocean_samp, uv, cascade_idx, lod);
+        nf_out = mix(nf_s, nf_out, hex_str);
+        if (sample_crest) {
+            let h_s = textureSampleLevel(disp_tex, ocean_samp, uv, cascade_idx, lod).y;
+            let hw_s = textureSampleLevel(disp_tex, ocean_samp, uv, cascade_idx, max(lod, blur_lod)).y;
+            crest_delta = mix(h_s - hw_s, crest_delta, hex_str);
+        }
+    }
+    return CascadeShadeSample(nf_out, crest_delta);
+}
+
+fn eval_coastal_swe_blend(world_xz: vec2<f32>) -> vec4<f32> {
+    if (u.swe_blend_params.z < 0.5 || u.swe_shore_bounds.z <= 0.1 || u.swe_shore_bounds.w <= 0.1) {
+        return vec4<f32>(0.0);
+    }
+    let rel = world_xz - u.swe_shore_bounds.xy;
+    let size = u.swe_shore_bounds.zw;
+    if (rel.x <= 0.0 || rel.y <= 0.0 || rel.x >= size.x || rel.y >= size.y) {
+        return vec4<f32>(0.0);
+    }
+    let uv = rel / size;
+    let edge_d = min(min(rel.x, size.x - rel.x), min(rel.y, size.y - rel.y));
+    let edge_w = smoothstep(0.0, max(u.swe_blend_params.x, 0.5), edge_d);
+    let coastal = textureSampleLevel(coastal_swe_tex, coastal_samp, uv, 0.0);
+    return vec4<f32>(coastal.xyz * edge_w, clamp(coastal.w * edge_w, 0.0, 1.0));
+}
+
+@vertex
+fn vs_ocean_cdlod(
+    @location(0) local_grid: vec2<f32>,
+    @builtin(instance_index) iid: u32,
+) -> OceanVsOut {
+    let tile_patch = visible_patches[iid];
+    let tile_origin = tile_patch.origin_size_ring.xy;
+    let tile_size = tile_patch.origin_size_ring.z;
+    let grid_n = max(u.cdlod_params.y, 2.0);
+    let d_fine = tile_size / grid_n;
+    let raw_xz = tile_origin + local_grid * d_fine;
+
+    let box_center = tile_patch.ring_box_center_half.xy;
+    let half_extent = tile_patch.ring_box_center_half.z;
+    let morph_width = tile_patch.ring_box_center_half.w;
+
+    var morph = 0.0;
+    if (morph_width > 1e-4) {
+        let dist_center = max(abs(raw_xz.x - box_center.x), abs(raw_xz.y - box_center.y));
+        let d_edge = half_extent - dist_center;
+        morph = 1.0 - smoothstep(0.02 * tile_size, morph_width, d_edge);
+    }
+
+    let vx_i = u32(round(local_grid.x));
+    let vz_i = u32(round(local_grid.y));
+    let odd_xz = vec2<f32>(f32(vx_i & 1u), f32(vz_i & 1u));
+    let rest_xz = raw_xz - odd_xz * (morph * d_fine);
+
+    let d_eff = d_fine * (1.0 + morph);
+    let fft_grid = max(u.cascade_patch_sizes.w, 16.0);
+    let lens = array<f32, 3>(
+        u.cascade_patch_sizes.x,
+        u.cascade_patch_sizes.y,
+        u.cascade_patch_sizes.z,
+    );
+
+    var disp = vec3<f32>(0.0);
+    for (var c: i32 = 0; c < 3; c = c + 1) {
+        let patch_l = lens[c];
+        let texel_m = patch_l / fft_grid;
+        let lod = max(log2(d_eff / max(texel_m, 1e-4)), 0.0);
+        disp = disp + sample_cascade_disp(rest_xz, patch_l, c, lod);
+    }
+
+    let coastal = eval_coastal_swe_blend(rest_xz);
+    if (coastal.w > 1e-4) {
+        let swe_w = coastal.w;
+        disp = disp * (1.0 - 0.72 * swe_w) + coastal.xyz;
+    }
+
+    let horiz_dist = length(rest_xz - u.cam_pos_sea_level.xz);
+    let horizon_m = max(u.sky_horizon_dist.w, 100.0);
+    let disp_fade = 1.0 - smoothstep(horizon_m * 0.45, horizon_m * 0.92, horiz_dist);
+    disp = disp * disp_fade;
+
+    let world_pos = vec3<f32>(
+        rest_xz.x + disp.x,
+        u.cam_pos_sea_level.w + disp.y,
+        rest_xz.y + disp.z,
+    );
+
+    let curr_clip = u.view_proj * vec4<f32>(world_pos, 1.0);
+    let prev_clip = u.prev_view_proj * vec4<f32>(world_pos, 1.0);
+
+    return OceanVsOut(curr_clip, world_pos, rest_xz, prev_clip, curr_clip, coastal);
+}
+
+fn hg_phase(g: f32, cos_theta: f32) -> f32 {
+    let g2 = g * g;
+    let denom = max(1.0 + g2 - 2.0 * g * cos_theta, 1e-4);
+    return (1.0 - g2) / (4.0 * PI * denom * sqrt(denom));
+}
+
+fn hg_forward_peak_norm(g: f32, cos_theta: f32) -> f32 {
+    let omg = 1.0 - g;
+    let r = (omg * omg) / max(1.0 + g * g - 2.0 * g * cos_theta, 1e-4);
+    return r * sqrt(r);
+}
+
+fn eval_ocean_sky(ray_dir: vec3<f32>, sun_dir: vec3<f32>, sun_color: vec3<f32>) -> vec3<f32> {
+    let d = normalize(ray_dir);
+    let up_y = clamp(d.y, 0.0, 1.0);
+    let t_rayleigh = 1.0 - exp(-3.4 * up_y);
+    var sky = mix(u.sky_horizon_dist.xyz, u.sky_zenith_haze.xyz, pow(t_rayleigh, 0.85));
+
+    let cos_sun = clamp(dot(d, sun_dir), -1.0, 1.0);
+    let mie = hg_phase(0.76, cos_sun);
+    let sun_disc = smoothstep(0.9993, 0.99985, cos_sun);
+    sky = sky + sun_color * (mie * 0.42 + sun_disc * 14.0);
+    return sky;
+}
+
+fn fresnel_dielectric(cos_i: f32, eta: f32) -> f32 {
+    let ci = clamp(abs(cos_i), 0.0, 1.0);
+    let k = 1.0 - eta * eta * (1.0 - ci * ci);
+    let ct = sqrt(max(k, 0.0));
+    let ec = eta * ci;
+    let et = eta * ct;
+    let rs = (ec - ct) / max(ec + ct, 1e-5);
+    let rp = (et - ci) / max(et + ci, 1e-5);
+    return 0.5 * (rs * rs + rp * rp);
+}
+
+fn eval_crest_sss(
+    crest_rel_m: f32,
+    world_height_m: f32,
+    normal: vec3<f32>,
+    view_dir_to_cam: vec3<f32>,
+    sun_dir: vec3<f32>,
+    sun_color: vec3<f32>,
+    sss_strength: f32,
+) -> vec3<f32> {
+    let crest_n = crest_rel_m / SHADE_SSS_DEPTH;
+    let crest_p = 0.5 * (crest_n + sqrt(crest_n * crest_n + 0.15 * 0.15));
+    let thin_p = crest_p / (crest_p + 0.70);
+
+    let h_n = world_height_m / 2.6;
+    let lift = (h_n / (abs(h_n) + 1.3)) * 0.5 + 0.5;
+    let thin = thin_p * (0.25 + 0.90 * lift);
+
+    let cos_in = clamp(-dot(normal, sun_dir), 0.0, 1.0);
+    let eta_aw = 1.0 / max(u.jerlov_absorption_ior.w, 1.05);
+    let t_in = 1.0 - fresnel_dielectric(cos_in, eta_aw);
+
+    let fwd = hg_forward_peak_norm(SHADE_SSS_G, clamp(dot(view_dir_to_cam, -sun_dir), 0.0, 1.0));
+    let nov = clamp(dot(normal, view_dir_to_cam), 0.0, 1.0);
+    let eta2 = eta_aw * eta_aw;
+    let cos_t = sqrt(max(1.0 - eta2 * (1.0 - nov * nov), 0.0));
+    let lip_d = mix(SHADE_LIP_BASE, SHADE_LIP_TIP, thin_p) / max(cos_t, 0.1);
+
+    let mu = u.jerlov_absorption_ior.xyz;
+    let t_vol = exp(-mu * lip_d);
+    let sss = fwd * cos_in * t_in * thin * max(sss_strength, 0.0) * SHADE_SSS_GAIN;
+    return t_vol * sun_color * ((sss / (sss + 1.0)) * SHADE_SSS_MAX);
+}
+
+fn eval_ocean_fragment_hdr(fin: OceanVsOut) -> vec4<f32> {
+    let to_cam = u.cam_pos_sea_level.xyz - fin.world_pos;
+    let view_dist = max(length(to_cam), 1e-3);
+    let V = to_cam / view_dist;
+    let sun_dir = normalize(u.sun_dir_f0.xyz);
+    let sun_color = u.sun_color_sss.xyz;
+
+    let dpx = dpdx(fin.world_pos.xz);
+    let dpy = dpdy(fin.world_pos.xz);
+    let foot = max(max(length(dpx), length(dpy)), 0.02);
+
+    let fft_grid = max(u.cascade_patch_sizes.w, 16.0);
+    let lens = array<f32, 3>(
+        u.cascade_patch_sizes.x,
+        u.cascade_patch_sizes.y,
+        u.cascade_patch_sizes.z,
+    );
+
+    var slope_sum = vec2<f32>(0.0);
+    var lost_var = 0.0;
+    var foam = 0.0;
+    var crest_rel_m = 0.0;
+
+    for (var c: i32 = 0; c < 3; c = c + 1) {
+        let patch_l = lens[c];
+        let texel_m = patch_l / fft_grid;
+        let lod = max(log2(foot / max(texel_m, 1e-4)), 0.0);
+        let blur_lod = max(0.0, log2(SHADE_CREST_RADIUS / max(texel_m, 1e-4)));
+        let samp = sample_cascade_shading(fin.rest_xz, patch_l, c, lod, blur_lod, c < 2);
+        crest_rel_m = crest_rel_m + samp.crest_delta_m;
+
+        let nf_c = samp.nf;
+        let n_len = length(nf_c.xyz);
+        let toksvig_len_var = select(0.0, max((1.0 - min(n_len, 1.0)) / n_len, 0.0), n_len > 1e-4);
+        let slope_c = -nf_c.xz / max(nf_c.y, 0.25);
+        let w = clamp((patch_l / SHADE_FEATURE_DIV) / foot, 0.0, 1.0);
+
+        slope_sum = slope_sum + slope_c * w;
+        lost_var = lost_var + dot(slope_c, slope_c) * (1.0 - w * w) + toksvig_len_var;
+        foam = max(foam, nf_c.w);
+    }
+
+    // Coastal SWE normal/foam transition
+    let coastal = eval_coastal_swe_blend(fin.rest_xz);
+    if (coastal.w > 1e-4) {
+        slope_sum = slope_sum * (1.0 - 0.55 * coastal.w);
+        foam = clamp(foam * (1.0 - 0.35 * coastal.w) + coastal.w * u.swe_blend_params.w, 0.0, 1.0);
+    }
+
+    let N = normalize(vec3<f32>(-slope_sum.x, 1.0, -slope_sum.y));
+    let foot_term = clamp(foot * SHADE_ROUGH_FOOT_SCALE, 0.0, 1.0) * SHADE_ROUGH_FROM_FOOT;
+    let roughness = min(
+        sqrt(SHADE_ROUGH_FLOOR * SHADE_ROUGH_FLOOR + lost_var * SHADE_ROUGH_FROM_VAR + foot_term),
+        SHADE_ROUGH_MAX,
+    );
+    let dist_spread = clamp(view_dist / SHADE_SPEC_SPREAD_RANGE, 0.0, 1.0) * SHADE_SPEC_SPREAD;
+    let spec_roughness = clamp(
+        sqrt(roughness * roughness + dist_spread + clamp(foam, 0.0, 1.0) * 0.22),
+        SHADE_SPEC_ROUGH_MIN,
+        SHADE_SPEC_ROUGH_MAX,
+    );
+
+    // Schlick Fresnel (IOR = 1.333 -> F0 = 0.02)
+    let NdotV = max(dot(N, V), 0.001);
+    let f0 = u.sun_dir_f0.w;
+    let fresnel = f0 + (1.0 - f0) * pow(clamp(1.0 - NdotV, 0.0, 1.0), 5.0);
+
+    // Sky reflection
+    var R = reflect(-V, N);
+    R.y = max(R.y, 0.004);
+    let sky_refl = eval_ocean_sky(R, sun_dir, sun_color);
+
+    // GGX specular sun glint with analytical Toksvig distant roughness
+    let H = normalize(V + sun_dir);
+    let NdotL = max(dot(N, sun_dir), 0.0);
+    let NdotH = max(dot(N, H), 0.0);
+    let VdotH = max(dot(V, H), 0.0);
+    let alpha = spec_roughness * spec_roughness;
+    let a2 = alpha * alpha;
+    let denom_ndf = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    let D = a2 / max(PI * denom_ndf * denom_ndf, 1e-5);
+    let k = alpha * 0.5;
+    let gv = NdotV / max(NdotV * (1.0 - k) + k, 1e-5);
+    let gl = NdotL / max(NdotL * (1.0 - k) + k, 1e-5);
+    let vis = (gv * gl) / max(4.0 * NdotV * max(NdotL, 1e-4), 1e-5);
+    let F_sun = f0 + (1.0 - f0) * pow(clamp(1.0 - VdotH, 0.0, 1.0), 5.0);
+    let sun_spec = sun_color * (D * vis * F_sun * NdotL) * (1.0 - 0.75 * clamp(foam, 0.0, 1.0));
+
+    // Jerlov 1C subsurface scattering + deep water upwelling
+    let sss_glow = eval_crest_sss(
+        crest_rel_m,
+        fin.world_pos.y - u.cam_pos_sea_level.w,
+        N,
+        V,
+        sun_dir,
+        sun_color,
+        u.sun_color_sss.w,
+    );
+    let sky_amb = mix(u.sky_horizon_dist.xyz, u.sky_zenith_haze.xyz, 0.45);
+    let diffuse_sun = sun_color * (0.06 + 0.16 * NdotL) + sky_amb * 0.25;
+    let water_body = u.deep_color_foam.xyz * diffuse_sun + sss_glow;
+
+    var ocean_rgb = mix(water_body, sky_refl, clamp(fresnel, 0.0, 1.0)) + sun_spec;
+
+    // Whitecap & coastal foam
+    let foam_factor = clamp(foam * u.deep_color_foam.w, 0.0, 1.0);
+    let foam_lit = vec3<f32>(0.88, 0.93, 0.96) * (sun_color * (0.28 * NdotL + 0.08) + sky_amb * 0.48);
+    ocean_rgb = mix(ocean_rgb, foam_lit, foam_factor);
+
+    // Smooth Rayleigh/Mie aerial perspective horizon fade (16 m -> 50 km)
+    let view_ray = normalize(fin.world_pos - u.cam_pos_sea_level.xyz);
+    let horizon_ray = normalize(vec3<f32>(view_ray.x, max(view_ray.y, 0.0002), view_ray.z));
+    let horizon_sky = eval_ocean_sky(horizon_ray, sun_dir, sun_color);
+
+    let horizon_m = max(u.sky_horizon_dist.w, 100.0);
+    let exp_fog = 1.0 - exp(-view_dist * max(u.sky_zenith_haze.w, 0.0));
+    let edge_fade = smoothstep(horizon_m * 0.62, horizon_m * 0.96, view_dist);
+    let fog = clamp(max(exp_fog, edge_fade), 0.0, 1.0);
+
+    let final_rgb = mix(ocean_rgb, horizon_sky, fog);
+    return vec4<f32>(final_rgb, 1.0);
+}
+
+@fragment
+fn fs_ocean_cdlod(fin: OceanVsOut) -> @location(0) vec4<f32> {
+    return eval_ocean_fragment_hdr(fin);
+}
+
+@fragment
+fn fs_ocean_cdlod_mv(fin: OceanVsOut) -> OceanMvOut {
+    let col = eval_ocean_fragment_hdr(fin);
+    var mv = vec2<f32>(0.0);
+    if (fin.curr_clip.w > 1e-4 && fin.prev_clip.w > 1e-4) {
+        let curr_ndc = fin.curr_clip.xy / fin.curr_clip.w;
+        let prev_ndc = fin.prev_clip.xy / fin.prev_clip.w;
+        let curr_uv = vec2<f32>(curr_ndc.x * 0.5 + 0.5, 0.5 - curr_ndc.y * 0.5);
+        let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+        mv = clamp(curr_uv - prev_uv, vec2<f32>(-2.0), vec2<f32>(2.0));
+    }
+    return OceanMvOut(col, vec4<f32>(mv, 0.0, 1.0));
+}
+
+@vertex
+fn vs_ocean_sky(@builtin(vertex_index) vid: u32) -> SkyVsOut {
+    let pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    let p = pos[vid];
+    return SkyVsOut(vec4<f32>(p.x, p.y, 1.0, 1.0), p);
+}
+
+fn eval_sky_fragment(fin: SkyVsOut) -> vec4<f32> {
+    let world_h = u.inv_view_proj * vec4<f32>(fin.ndc.x, fin.ndc.y, 1.0, 1.0);
+    let world_pt = world_h.xyz / max(abs(world_h.w), 1e-5);
+    let ray_dir = normalize(world_pt - u.cam_pos_sea_level.xyz);
+    let sun_dir = normalize(u.sun_dir_f0.xyz);
+    let sky = eval_ocean_sky(ray_dir, sun_dir, u.sun_color_sss.xyz);
+    return vec4<f32>(sky, 1.0);
+}
+
+@fragment
+fn fs_ocean_sky(fin: SkyVsOut) -> @location(0) vec4<f32> {
+    return eval_sky_fragment(fin);
+}
+
+@fragment
+fn fs_ocean_sky_mv(fin: SkyVsOut) -> OceanMvOut {
+    let sky = eval_sky_fragment(fin);
+    let world_h = u.inv_view_proj * vec4<f32>(fin.ndc.x, fin.ndc.y, 1.0, 1.0);
+    let world_pt = world_h.xyz / max(abs(world_h.w), 1e-5);
+    let ray_dir = normalize(world_pt - u.cam_pos_sea_level.xyz);
+    let far_world = u.cam_pos_sea_level.xyz + ray_dir * max(u.sky_horizon_dist.w, 1000.0);
+    let prev_clip = u.prev_view_proj * vec4<f32>(far_world, 1.0);
+    var mv = vec2<f32>(0.0);
+    if (prev_clip.w > 1e-4) {
+        let curr_uv = vec2<f32>(fin.ndc.x * 0.5 + 0.5, 0.5 - fin.ndc.y * 0.5);
+        let prev_ndc = prev_clip.xy / prev_clip.w;
+        let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+        mv = clamp(curr_uv - prev_uv, vec2<f32>(-2.0), vec2<f32>(2.0));
+    }
+    return OceanMvOut(sky, vec4<f32>(mv, 0.0, 1.0));
+}
+"#;
+
+#[allow(dead_code)]
+#[derive(Debug)]
+struct CoastalTextureState {
+    _tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    width: u32,
+    height: u32,
+    pack_uniform_buf: wgpu::Buffer,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Default)]
+struct OceanBgCache {
+    render_entries: Vec<(wgpu::TextureView, wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup)>,
+    pack_entries: Vec<(wgpu::Buffer, wgpu::Buffer, wgpu::TextureView, wgpu::BindGroup)>,
+}
+
+/// Hardware `wgpu 30` GPU frustum-culled CDLOD / geometry-clipmap infinite ocean renderer.
+#[derive(Debug)]
+pub struct InfiniteOceanRenderer {
+    config: InfiniteOceanConfig,
+    uniform_buf: wgpu::Buffer,
+    tile_vertex_buf: wgpu::Buffer,
+    tile_index_buf: wgpu::Buffer,
+    tile_index_count: u32,
+    indirect_args_buf: wgpu::Buffer,
+    visible_patches_buf: wgpu::Buffer,
+    ocean_sampler: wgpu::Sampler,
+    coastal_sampler: wgpu::Sampler,
+    _fallback_coastal_tex: wgpu::Texture,
+    fallback_coastal_view: wgpu::TextureView,
+    bound_coastal_view: Option<wgpu::TextureView>,
+    coastal_state: Option<CoastalTextureState>,
+    cull_pipeline: wgpu::ComputePipeline,
+    cull_bg: wgpu::BindGroup,
+    #[allow(dead_code)]
+    pack_bgl: wgpu::BindGroupLayout,
+    #[allow(dead_code)]
+    pack_pipeline: wgpu::ComputePipeline,
+    render_bgl: wgpu::BindGroupLayout,
+    ocean_pipeline_depth: Option<wgpu::RenderPipeline>,
+    ocean_pipeline_nodepth: wgpu::RenderPipeline,
+    ocean_mv_pipeline_depth: Option<wgpu::RenderPipeline>,
+    ocean_mv_pipeline_nodepth: wgpu::RenderPipeline,
+    sky_pipeline_depth: Option<wgpu::RenderPipeline>,
+    sky_pipeline_nodepth: wgpu::RenderPipeline,
+    sky_mv_pipeline_depth: Option<wgpu::RenderPipeline>,
+    sky_mv_pipeline_nodepth: wgpu::RenderPipeline,
+    bg_cache: Mutex<OceanBgCache>,
+}
+
+impl InfiniteOceanRenderer {
+    /// Allocate the reusable `N×N` CDLOD patch mesh, indirect cull buffers, samplers,
+    /// fallback coastal texture, and compute/render pipelines.
+    pub fn new(device: &wgpu::Device, config: InfiniteOceanConfig) -> Result<Self, NeptuneError> {
+        let tile_grid_size = config.sanitized_tile_grid_size();
+        let verts_per_side = tile_grid_size + 1;
+        let mut vertices = Vec::with_capacity((verts_per_side * verts_per_side) as usize);
+        for z in 0..verts_per_side {
+            for x in 0..verts_per_side {
+                vertices.push([x as f32, z as f32]);
+            }
+        }
+        let mut indices = Vec::with_capacity((tile_grid_size * tile_grid_size * 6) as usize);
+        for z in 0..tile_grid_size {
+            for x in 0..tile_grid_size {
+                let i00 = z * verts_per_side + x;
+                let i10 = i00 + 1;
+                let i01 = i00 + verts_per_side;
+                let i11 = i01 + 1;
+                // Diagonal (0,0)-(1,1) matches CDLOD odd-vertex border morphing with zero flips.
+                indices.extend_from_slice(&[i00, i01, i11, i00, i11, i10]);
+            }
+        }
+        let tile_index_count = indices.len() as u32;
+
+        let tile_vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ocean_cdlod_tile_vertices"),
+            contents: bytemuck::cast_slice(&vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let tile_index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ocean_cdlod_tile_indices"),
+            contents: bytemuck::cast_slice(&indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+
+        let init_uniforms = InfiniteOceanUniforms::default();
+        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ocean_cdlod_uniforms"),
+            contents: bytemuck::bytes_of(&init_uniforms),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let indirect_args_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ocean_cdlod_indirect_args"),
+            contents: &[0u8; 32],
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_SRC,
+        });
+        let visible_patches_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ocean_cdlod_visible_patches"),
+            size: u64::from(OCEAN_MAX_CANDIDATE_PATCHES)
+                * (std::mem::size_of::<GpuOceanPatchInstance>() as u64),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+
+        let ocean_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ocean_ifft_trilinear_repeat"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let coastal_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ocean_coastal_swe_linear_clamp"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let fallback_coastal_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ocean_fallback_coastal_1x1"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let fallback_coastal_view =
+            fallback_coastal_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Compute pipeline: CDLOD frustum culling & DrawIndexedIndirectArgs emission
+        let cull_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ocean_cdlod_cull_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(OCEAN_CDLOD_CULL_WGSL.into()),
+        });
+        let cull_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ocean_cdlod_cull_bgl"),
+            entries: &[
+                bgl_uniform_entry(0, wgpu::ShaderStages::COMPUTE),
+                bgl_storage_entry(1, wgpu::ShaderStages::COMPUTE, false),
+                bgl_storage_entry(2, wgpu::ShaderStages::COMPUTE, false),
+            ],
+        });
+        let cull_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ocean_cdlod_cull_pl"),
+            bind_group_layouts: &[Some(&cull_bgl)],
+            immediate_size: 0,
+        });
+        let cull_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("cs_ocean_cdlod_cull"),
+            layout: Some(&cull_pl),
+            module: &cull_shader,
+            entry_point: Some("cs_ocean_cdlod_cull"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
+            },
+            cache: None,
+        });
+        let cull_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ocean_cdlod_cull_bg"),
+            layout: &cull_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: indirect_args_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: visible_patches_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        // Compute pipeline: optional CoastlineCurlGpu -> Rgba16Float shore texture adapter
+        let pack_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ocean_pack_coastline_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(OCEAN_PACK_COASTLINE_WGSL.into()),
+        });
+        let pack_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ocean_pack_coastline_bgl"),
+            entries: &[
+                bgl_uniform_entry(0, wgpu::ShaderStages::COMPUTE),
+                bgl_storage_entry(1, wgpu::ShaderStages::COMPUTE, true),
+                bgl_storage_entry(2, wgpu::ShaderStages::COMPUTE, true),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pack_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ocean_pack_coastline_pl"),
+            bind_group_layouts: &[Some(&pack_bgl)],
+            immediate_size: 0,
+        });
+        let pack_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("cs_pack_coastline_curl"),
+            layout: Some(&pack_pl),
+            module: &pack_shader,
+            entry_point: Some("cs_pack_coastline_curl"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
+            },
+            cache: None,
+        });
+
+        // Render pipelines: CDLOD ocean + sky backdrop (with/without depth, with/without Rg16Float MV)
+        let render_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ocean_render_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(OCEAN_RENDER_WGSL.into()),
+        });
+        let vf_stages = wgpu::ShaderStages::VERTEX_FRAGMENT;
+        let render_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ocean_render_bgl"),
+            entries: &[
+                bgl_uniform_entry(0, vf_stages),
+                bgl_storage_entry(1, wgpu::ShaderStages::VERTEX, true),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: vf_stages,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: vf_stages,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: vf_stages,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: vf_stages,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: vf_stages,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let render_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ocean_render_pl"),
+            bind_group_layouts: &[Some(&render_bgl)],
+            immediate_size: 0,
+        });
+
+        let vertex_buffers = [Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<[f32; 2]>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 0,
+                shader_location: 0,
+            }],
+        })];
+
+        let make_ocean_pipe = |label: &str,
+                               depth_fmt: Option<wgpu::TextureFormat>,
+                               with_mv: bool| {
+            let targets_no_mv = [Some(wgpu::ColorTargetState {
+                format: config.color_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })];
+            let targets_mv = [
+                Some(wgpu::ColorTargetState {
+                    format: config.color_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                Some(wgpu::ColorTargetState {
+                    format: config.motion_vector_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::RED | wgpu::ColorWrites::GREEN,
+                }),
+            ];
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&render_pl),
+                vertex: wgpu::VertexState {
+                    module: &render_shader,
+                    entry_point: Some("vs_ocean_cdlod"),
+                    buffers: &vertex_buffers,
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &render_shader,
+                    entry_point: Some(if with_mv {
+                        "fs_ocean_cdlod_mv"
+                    } else {
+                        "fs_ocean_cdlod"
+                    }),
+                    targets: if with_mv { &targets_mv } else { &targets_no_mv },
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: depth_fmt.map(|format| wgpu::DepthStencilState {
+                    format,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+
+        let make_sky_pipe = |label: &str,
+                             depth_fmt: Option<wgpu::TextureFormat>,
+                             with_mv: bool| {
+            let targets_no_mv = [Some(wgpu::ColorTargetState {
+                format: config.color_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })];
+            let targets_mv = [
+                Some(wgpu::ColorTargetState {
+                    format: config.color_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                Some(wgpu::ColorTargetState {
+                    format: config.motion_vector_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::RED | wgpu::ColorWrites::GREEN,
+                }),
+            ];
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&render_pl),
+                vertex: wgpu::VertexState {
+                    module: &render_shader,
+                    entry_point: Some("vs_ocean_sky"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &render_shader,
+                    entry_point: Some(if with_mv {
+                        "fs_ocean_sky_mv"
+                    } else {
+                        "fs_ocean_sky"
+                    }),
+                    targets: if with_mv { &targets_mv } else { &targets_no_mv },
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: depth_fmt.map(|format| wgpu::DepthStencilState {
+                    format,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+
+        let ocean_pipeline_depth = config
+            .depth_format
+            .map(|fmt| make_ocean_pipe("ocean_cdlod_pipeline_depth", Some(fmt), false));
+        let ocean_pipeline_nodepth = make_ocean_pipe("ocean_cdlod_pipeline_nodepth", None, false);
+        let ocean_mv_pipeline_depth = config
+            .depth_format
+            .map(|fmt| make_ocean_pipe("ocean_cdlod_mv_pipeline_depth", Some(fmt), true));
+        let ocean_mv_pipeline_nodepth =
+            make_ocean_pipe("ocean_cdlod_mv_pipeline_nodepth", None, true);
+
+        let sky_pipeline_depth = config
+            .depth_format
+            .map(|fmt| make_sky_pipe("ocean_sky_pipeline_depth", Some(fmt), false));
+        let sky_pipeline_nodepth = make_sky_pipe("ocean_sky_pipeline_nodepth", None, false);
+        let sky_mv_pipeline_depth = config
+            .depth_format
+            .map(|fmt| make_sky_pipe("ocean_sky_mv_pipeline_depth", Some(fmt), true));
+        let sky_mv_pipeline_nodepth = make_sky_pipe("ocean_sky_mv_pipeline_nodepth", None, true);
+
+        Ok(Self {
+            config,
+            uniform_buf,
+            tile_vertex_buf,
+            tile_index_buf,
+            tile_index_count,
+            indirect_args_buf,
+            visible_patches_buf,
+            ocean_sampler,
+            coastal_sampler,
+            _fallback_coastal_tex: fallback_coastal_tex,
+            fallback_coastal_view,
+            bound_coastal_view: None,
+            coastal_state: None,
+            cull_pipeline,
+            cull_bg,
+            pack_bgl,
+            pack_pipeline,
+            render_bgl,
+            ocean_pipeline_depth,
+            ocean_pipeline_nodepth,
+            ocean_mv_pipeline_depth,
+            ocean_mv_pipeline_nodepth,
+            sky_pipeline_depth,
+            sky_pipeline_nodepth,
+            sky_mv_pipeline_depth,
+            sky_mv_pipeline_nodepth,
+            bg_cache: Mutex::new(OceanBgCache::default()),
+        })
+    }
+
+    /// Current renderer configuration.
+    #[inline]
+    #[must_use]
+    pub const fn config(&self) -> &InfiniteOceanConfig {
+        &self.config
+    }
+
+    /// Replace runtime shading/culling parameters in place (format changes require recreating the renderer).
+    #[inline]
+    pub fn set_config(&mut self, config: InfiniteOceanConfig) {
+        self.config = config;
+    }
+
+    /// Adjust HPG 2024 hexagonal aperiodic tiling strength (`0.0` = periodic, `1.0` = full aperiodic).
+    #[inline]
+    pub fn set_hex_tiling_strength(&mut self, strength: f32) {
+        self.config.hex_tiling_strength = strength.clamp(0.0, 1.0);
+    }
+
+    /// Toggle whether `encode_render` draws the fullscreen Rayleigh/Mie sky backdrop.
+    #[inline]
+    pub fn set_render_sky_backdrop(&mut self, enabled: bool) {
+        self.config.render_sky_backdrop = enabled;
+    }
+
+    /// Toggle 6-plane GPU frustum culling (`false` keeps all 360° rings active).
+    #[inline]
+    pub fn set_enable_frustum_cull(&mut self, enabled: bool) {
+        self.config.enable_frustum_cull = enabled;
+    }
+
+    /// Bind an external `Rgba16Float` shallow-water/shoreline displacement+foam texture
+    /// (`[disp_x, disp_y, disp_z, foam]`) with world XZ bounds `[origin_x, origin_z, size_x, size_z]`.
+    pub fn bind_coastal_swe_texture(
+        &mut self,
+        coastal_view: &wgpu::TextureView,
+        bounds_xz_size: [f32; 4],
+        blend_width_m: f32,
+    ) {
+        self.bound_coastal_view = Some(coastal_view.clone());
+        self.config.swe_shore_bounds = bounds_xz_size;
+        self.config.swe_blend_width_m = blend_width_m.max(0.5);
+    }
+
+    /// Disable coastal SWE shore blending and revert to pure open-ocean IFFT waves.
+    pub fn clear_coastal_swe_texture(&mut self) {
+        self.bound_coastal_view = None;
+        self.config.swe_shore_bounds = [0.0, 0.0, 0.0, 0.0];
+    }
+
+    /// Pack live [`CoastlineCurlGpu`] breaking-wave displacement & feathery foam into an internal
+    /// `Rgba16Float` coastal shore texture and activate seamless coastal ocean blending.
+    #[cfg(feature = "swe")]
+    pub fn update_from_coastline_curl(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        curl: &CoastlineCurlGpu,
+        domain_origin_xz: [f32; 2],
+        blend_width_m: f32,
+    ) {
+        let cfg = curl.config();
+        let (w, h) = cfg.sanitized_dims();
+        let recreate = self
+            .coastal_state
+            .as_ref()
+            .is_none_or(|st| st.width != w || st.height != h);
+        if recreate {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("ocean_coastal_curl_rgba16f"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let pack_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("ocean_pack_coastline_uniforms"),
+                contents: bytemuck::bytes_of(&CoastlinePackUniforms {
+                    dims: [w, h, 0, 0],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+            self.coastal_state = Some(CoastalTextureState {
+                _tex: tex,
+                view,
+                width: w,
+                height: h,
+                pack_uniform_buf,
+            });
+        }
+
+        let st = self
+            .coastal_state
+            .as_ref()
+            .expect("coastal state initialized");
+        let pack_u = CoastlinePackUniforms {
+            dims: [w, h, 0, 0],
+        };
+        queue.write_buffer(&st.pack_uniform_buf, 0, bytemuck::bytes_of(&pack_u));
+
+        let waves_buf = curl.wave_field_buffer();
+        let sdf_buf = curl.sdf_buffer();
+        let pack_bg = {
+            let mut cache = self.bg_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, _, _, bg)) = cache
+                .pack_entries
+                .iter()
+                .find(|(wb, sb, tv, _)| wb == waves_buf && sb == sdf_buf && tv == &st.view)
+            {
+                bg.clone()
+            } else {
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("ocean_pack_coastline_bg"),
+                    layout: &self.pack_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: st.pack_uniform_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: waves_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: sdf_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&st.view),
+                        },
+                    ],
+                });
+                if cache.pack_entries.len() >= 4 {
+                    cache.pack_entries.remove(0);
+                }
+                cache.pack_entries.push((
+                    waves_buf.clone(),
+                    sdf_buf.clone(),
+                    st.view.clone(),
+                    bg.clone(),
+                ));
+                bg
+            }
+        };
+
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("ocean_pack_coastline_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pack_pipeline);
+            pass.set_bind_group(0, &pack_bg, &[]);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        }
+
+        let cell_m = cfg.cell_size.max(0.05);
+        self.bound_coastal_view = Some(st.view.clone());
+        self.config.swe_shore_bounds = [
+            domain_origin_xz[0],
+            domain_origin_xz[1],
+            (w as f32) * cell_m,
+            (h as f32) * cell_m,
+        ];
+        self.config.swe_blend_width_m = blend_width_m.max(0.5);
+    }
+
+    fn build_uniforms(
+        &self,
+        ocean: &IfftOceanGpu,
+        camera: &InfiniteOceanCamera,
+        back_to_front: bool,
+    ) -> InfiniteOceanUniforms {
+        let vp = Mat4::from_cols_array_2d(&camera.view_proj);
+        let inv_vp = vp.inverse().to_cols_array_2d();
+        let sun = Vec3::from_array(self.config.sun_dir).normalize_or(Vec3::new(0.42, 0.36, -0.83));
+        let ocfg = ocean.config();
+        let tile_grid = self.config.sanitized_tile_grid_size();
+        let ring_count = self.config.sanitized_ring_count();
+        let swe_enabled = if self.bound_coastal_view.is_some()
+            && self.config.swe_shore_bounds[2] > 0.1
+            && self.config.swe_shore_bounds[3] > 0.1
+        {
+            1.0
+        } else {
+            0.0
+        };
+
+        InfiniteOceanUniforms {
+            view_proj: camera.view_proj,
+            prev_view_proj: camera.prev_view_proj,
+            inv_view_proj: inv_vp,
+            cam_pos_sea_level: [
+                camera.position[0],
+                camera.position[1],
+                camera.position[2],
+                self.config.sea_level_y,
+            ],
+            sun_dir_f0: [sun.x, sun.y, sun.z, self.config.fresnel_f0.clamp(0.0, 0.25)],
+            sun_color_sss: [
+                self.config.sun_color[0],
+                self.config.sun_color[1],
+                self.config.sun_color[2],
+                self.config.sss_strength.max(0.0),
+            ],
+            sky_zenith_haze: [
+                self.config.sky_zenith[0],
+                self.config.sky_zenith[1],
+                self.config.sky_zenith[2],
+                self.config.aerial_haze_density.max(0.0),
+            ],
+            sky_horizon_dist: [
+                self.config.sky_horizon[0],
+                self.config.sky_horizon[1],
+                self.config.sky_horizon[2],
+                self.config.horizon_distance_m.max(100.0),
+            ],
+            cascade_patch_sizes: [
+                ocfg.cascades[0].patch_length_m.max(1.0),
+                ocfg.cascades[1].patch_length_m.max(1.0),
+                ocfg.cascades[2].patch_length_m.max(1.0),
+                ocean.grid_size() as f32,
+            ],
+            jerlov_absorption_ior: [
+                self.config.jerlov_absorption[0].max(0.0),
+                self.config.jerlov_absorption[1].max(0.0),
+                self.config.jerlov_absorption[2].max(0.0),
+                1.333,
+            ],
+            deep_color_foam: [
+                self.config.deep_scatter_color[0],
+                self.config.deep_scatter_color[1],
+                self.config.deep_scatter_color[2],
+                self.config.foam_strength.max(0.0),
+            ],
+            hex_params: [
+                self.config.hex_tiling_strength.clamp(0.0, 1.0),
+                self.config.hex_scale.max(0.1),
+                self.config.hex_sharpness.clamp(1.0, 8.0),
+                camera.time_secs,
+            ],
+            swe_shore_bounds: self.config.swe_shore_bounds,
+            swe_blend_params: [
+                self.config.swe_blend_width_m.max(0.5),
+                self.config.swe_shore_fade_m.max(1.0),
+                swe_enabled,
+                self.config.swe_coastal_foam_boost.max(0.0),
+            ],
+            cdlod_params: [
+                self.config.inner_tile_size_m.max(1.0),
+                tile_grid as f32,
+                self.config.max_horiz_chop_m.max(0.0),
+                self.config.max_vert_amp_m.max(0.1),
+            ],
+            cdlod_counts: [
+                ring_count,
+                self.tile_index_count,
+                u32::from(back_to_front),
+                u32::from(self.config.enable_frustum_cull),
+            ],
+        }
+    }
+
+    fn get_or_create_render_bg(
+        &self,
+        device: &wgpu::Device,
+        disp_view: &wgpu::TextureView,
+        nf_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        let coastal_view = self
+            .bound_coastal_view
+            .as_ref()
+            .unwrap_or(&self.fallback_coastal_view);
+        let mut cache = self.bg_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, _, bg)) = cache
+            .render_entries
+            .iter()
+            .find(|(dv, nfv, cv, _)| dv == disp_view && nfv == nf_view && cv == coastal_view)
+        {
+            return bg.clone();
+        }
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ocean_render_bg"),
+            layout: &self.render_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.visible_patches_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(disp_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(nf_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.ocean_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(coastal_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Sampler(&self.coastal_sampler),
+                },
+            ],
+        });
+        if cache.render_entries.len() >= 4 {
+            cache.render_entries.remove(0);
+        }
+        cache.render_entries.push((
+            disp_view.clone(),
+            nf_view.clone(),
+            coastal_view.clone(),
+            bg.clone(),
+        ));
+        bg
+    }
+
+    /// Update uniforms and dispatch `cs_ocean_cdlod_cull` to build visible ring patches &
+    /// `DrawIndexedIndirectArgs` (`index_count, instance_count, 0, 0, 0`).
+    pub fn encode_cull(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        ocean: &IfftOceanGpu,
+        camera: &InfiniteOceanCamera,
+        back_to_front: bool,
+    ) {
+        let uniforms = self.build_uniforms(ocean, camera, back_to_front);
+        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("ocean_cdlod_cull_pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.cull_pipeline);
+        pass.set_bind_group(0, &self.cull_bg, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+
+    /// Cull concentric CDLOD rings and render the infinite ocean surface (plus optional sky backdrop)
+    /// into `color_view` using `draw_indexed_indirect`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_render(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        ocean: &IfftOceanGpu,
+        camera: &InfiniteOceanCamera,
+        color_view: &wgpu::TextureView,
+        depth_view: Option<&wgpu::TextureView>,
+    ) {
+        self.encode_render_core(
+            device,
+            queue,
+            encoder,
+            ocean,
+            camera,
+            color_view,
+            None,
+            depth_view,
+        );
+    }
+
+    /// Cull concentric CDLOD rings and render the infinite ocean surface together with `Rg16Float`
+    /// TAA UV-space motion vectors (`curr_uv - prev_uv`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_render_with_motion_vectors(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        ocean: &IfftOceanGpu,
+        camera: &InfiniteOceanCamera,
+        color_view: &wgpu::TextureView,
+        motion_vectors_view: &wgpu::TextureView,
+        depth_view: Option<&wgpu::TextureView>,
+    ) {
+        self.encode_render_core(
+            device,
+            queue,
+            encoder,
+            ocean,
+            camera,
+            color_view,
+            Some(motion_vectors_view),
+            depth_view,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_render_core(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        ocean: &IfftOceanGpu,
+        camera: &InfiniteOceanCamera,
+        color_view: &wgpu::TextureView,
+        motion_vectors_view: Option<&wgpu::TextureView>,
+        depth_view: Option<&wgpu::TextureView>,
+    ) {
+        let use_depth = depth_view.is_some() && self.config.depth_format.is_some();
+        // When no hardware depth buffer is attached, emit rings back-to-front for clean occlusion.
+        self.encode_cull(queue, encoder, ocean, camera, !use_depth);
+
+        let render_bg =
+            self.get_or_create_render_bg(device, ocean.displacement_view(), ocean.normal_foam_view());
+
+        let color_load = if self.config.clear_color_on_render {
+            wgpu::LoadOp::Clear(wgpu::Color {
+                r: f64::from(self.config.sky_horizon[0]),
+                g: f64::from(self.config.sky_horizon[1]),
+                b: f64::from(self.config.sky_horizon[2]),
+                a: 1.0,
+            })
+        } else {
+            wgpu::LoadOp::Load
+        };
+        let color_att = Some(wgpu::RenderPassColorAttachment {
+            view: color_view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: color_load,
+                store: wgpu::StoreOp::Store,
+            },
+        });
+        let mv_att = motion_vectors_view.map(|mv| wgpu::RenderPassColorAttachment {
+            view: mv,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: wgpu::StoreOp::Store,
+            },
+        });
+        let attachments_no_mv = [color_att.clone()];
+        let attachments_mv = [color_att, mv_att];
+
+        let depth_attachment = if use_depth {
+            depth_view.map(|dv| wgpu::RenderPassDepthStencilAttachment {
+                view: dv,
+                depth_ops: Some(wgpu::Operations {
+                    load: if self.config.clear_depth_on_render {
+                        wgpu::LoadOp::Clear(1.0)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            })
+        } else {
+            None
+        };
+
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("infinite_ocean_cdlod_render_pass"),
+            color_attachments: if motion_vectors_view.is_some() {
+                &attachments_mv
+            } else {
+                &attachments_no_mv
+            },
+            depth_stencil_attachment: depth_attachment,
+            ..Default::default()
+        });
+
+        if self.config.render_sky_backdrop {
+            let sky_pipe = match (use_depth, motion_vectors_view.is_some()) {
+                (true, false) => self
+                    .sky_pipeline_depth
+                    .as_ref()
+                    .unwrap_or(&self.sky_pipeline_nodepth),
+                (false, false) => &self.sky_pipeline_nodepth,
+                (true, true) => self
+                    .sky_mv_pipeline_depth
+                    .as_ref()
+                    .unwrap_or(&self.sky_mv_pipeline_nodepth),
+                (false, true) => &self.sky_mv_pipeline_nodepth,
+            };
+            rpass.set_pipeline(sky_pipe);
+            rpass.set_bind_group(0, &render_bg, &[]);
+            rpass.draw(0..3, 0..1);
+        }
+
+        let ocean_pipe = match (use_depth, motion_vectors_view.is_some()) {
+            (true, false) => self
+                .ocean_pipeline_depth
+                .as_ref()
+                .unwrap_or(&self.ocean_pipeline_nodepth),
+            (false, false) => &self.ocean_pipeline_nodepth,
+            (true, true) => self
+                .ocean_mv_pipeline_depth
+                .as_ref()
+                .unwrap_or(&self.ocean_mv_pipeline_nodepth),
+            (false, true) => &self.ocean_mv_pipeline_nodepth,
+        };
+        rpass.set_pipeline(ocean_pipe);
+        rpass.set_bind_group(0, &render_bg, &[]);
+        rpass.set_vertex_buffer(0, self.tile_vertex_buf.slice(..));
+        rpass.set_index_buffer(self.tile_index_buf.slice(..), wgpu::IndexFormat::Uint32);
+        rpass.draw_indexed_indirect(&self.indirect_args_buf, 0);
+    }
+
+    /// GPU indirect draw argument buffer (`DrawIndexedIndirectArgs` at offset 0).
+    #[inline]
+    #[must_use]
+    pub const fn indirect_args_buffer(&self) -> &wgpu::Buffer {
+        &self.indirect_args_buf
+    }
+
+    /// GPU buffer of surviving visible [`GpuOceanPatchInstance`] descriptors.
+    #[inline]
+    #[must_use]
+    pub const fn visible_patches_buffer(&self) -> &wgpu::Buffer {
+        &self.visible_patches_buf
+    }
+
+    /// Total steady-state GPU VRAM (buffers + textures) allocated by [`InfiniteOceanRenderer`] in bytes.
+    #[must_use]
+    pub fn allocated_vram_bytes(&self) -> usize {
+        let base = self.uniform_buf.size()
+            + self.tile_vertex_buf.size()
+            + self.tile_index_buf.size()
+            + self.indirect_args_buf.size()
+            + self.visible_patches_buf.size()
+            + 8; // 1x1 Rgba16Float fallback coastal texture
+        let coastal = self.coastal_state.as_ref().map_or(0, |st| {
+            u64::from(st.width) * u64::from(st.height) * 8 + st.pack_uniform_buf.size()
+        });
+        (base + coastal) as usize
+    }
+
+    /// Read back GPU cull statistics and surviving visible [`GpuOceanPatchInstance`] entries.
+    pub fn readback_cull_stats(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<OceanCullReadback, NeptuneError> {
+        let args_bytes = 20u64;
+        let args_staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ocean_cull_args_readback"),
+            size: args_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let patch_stride = std::mem::size_of::<GpuOceanPatchInstance>() as u64;
+        let patches_bytes = u64::from(OCEAN_MAX_CANDIDATE_PATCHES) * patch_stride;
+        let patches_staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ocean_cull_patches_readback"),
+            size: patches_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ocean_cull_readback_enc"),
+        });
+        enc.copy_buffer_to_buffer(&self.indirect_args_buf, 0, &args_staging, 0, args_bytes);
+        enc.copy_buffer_to_buffer(
+            &self.visible_patches_buf,
+            0,
+            &patches_staging,
+            0,
+            patches_bytes,
+        );
+        queue.submit(Some(enc.finish()));
+
+        let args_raw = read_staging_bytes(device, &args_staging)?;
+        let args_words: &[u32] = bytemuck::cast_slice(&args_raw);
+        let index_count = args_words[0];
+        let instance_count = args_words[1];
+        let first_index = args_words[2];
+        let base_vertex = args_words[3] as i32;
+        let first_instance = args_words[4];
+
+        let patches_raw = read_staging_bytes(device, &patches_staging)?;
+        let all_patches: &[GpuOceanPatchInstance] = bytemuck::cast_slice(&patches_raw);
+        let count = (instance_count as usize).min(all_patches.len());
+
+        Ok(OceanCullReadback {
+            index_count,
+            instance_count,
+            first_index,
+            base_vertex,
+            first_instance,
+            total_candidates: self.config.total_candidate_patches(),
+            patches: all_patches[..count].to_vec(),
+        })
+    }
+}
+
+fn bgl_uniform_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn bgl_storage_entry(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    read_only: bool,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn read_staging_bytes(
+    device: &wgpu::Device,
+    staging: &wgpu::Buffer,
+) -> Result<Vec<u8>, NeptuneError> {
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    device.poll(wgpu::PollType::wait_indefinitely())?;
+    rx.recv()
+        .map_err(|e| NeptuneError::Execution(format!("readback channel error: {e}")))??;
+    let view = slice
+        .get_mapped_range()
+        .map_err(|e| NeptuneError::Execution(format!("mapped range error: {e}")))?;
+    let out = view.to_vec();
+    drop(view);
+    staging.unmap();
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    use crate::error::f16_bits_to_f32;
+    use crate::ocean::{IfftGridSize, IfftOceanConfig};
+    use crate::WgpuRenderDevice;
+
+    fn look_at_rh(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+        let f = (target - eye).normalize();
+        let s = f.cross(up).normalize();
+        let u = s.cross(f);
+        Mat4::from_cols(
+            bevy_math::Vec4::new(s.x, u.x, -f.x, 0.0),
+            bevy_math::Vec4::new(s.y, u.y, -f.y, 0.0),
+            bevy_math::Vec4::new(s.z, u.z, -f.z, 0.0),
+            bevy_math::Vec4::new(-s.dot(eye), -u.dot(eye), f.dot(eye), 1.0),
+        )
+    }
+
+    fn perspective_rh_wgpu(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+        let f = 1.0 / (fov_y_rad * 0.5).tan();
+        let inv_nf = 1.0 / (near - far);
+        Mat4::from_cols(
+            bevy_math::Vec4::new(f / aspect, 0.0, 0.0, 0.0),
+            bevy_math::Vec4::new(0.0, f, 0.0, 0.0),
+            bevy_math::Vec4::new(0.0, 0.0, far * inv_nf, -1.0),
+            bevy_math::Vec4::new(0.0, 0.0, near * far * inv_nf, 0.0),
+        )
+    }
+
+    fn readback_rgba16f_tex(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tex: &wgpu::Texture,
+        w: u32,
+        h: u32,
+    ) -> Vec<[f32; 4]> {
+        let bpp = 8u32;
+        let unpadded = w * bpp;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = unpadded.div_ceil(align) * align;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ocean_test_rgba16f_staging"),
+            size: u64::from(padded) * u64::from(h),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(enc.finish()));
+        let raw = read_staging_bytes(device, &staging).expect("rgba16f readback");
+        let mut out = Vec::with_capacity((w * h) as usize);
+        for row in 0..h {
+            let base = (row * padded) as usize;
+            let row_slice = &raw[base..base + unpadded as usize];
+            let words: &[u16] = bytemuck::cast_slice(row_slice);
+            for c in words.chunks_exact(4) {
+                out.push([
+                    f16_bits_to_f32(c[0]),
+                    f16_bits_to_f32(c[1]),
+                    f16_bits_to_f32(c[2]),
+                    f16_bits_to_f32(c[3]),
+                ]);
+            }
+        }
+        out
+    }
+
+    fn readback_rg16f_tex(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tex: &wgpu::Texture,
+        w: u32,
+        h: u32,
+    ) -> Vec<[f32; 2]> {
+        let bpp = 4u32;
+        let unpadded = w * bpp;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = unpadded.div_ceil(align) * align;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ocean_test_rg16f_staging"),
+            size: u64::from(padded) * u64::from(h),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(enc.finish()));
+        let raw = read_staging_bytes(device, &staging).expect("rg16f readback");
+        let mut out = Vec::with_capacity((w * h) as usize);
+        for row in 0..h {
+            let base = (row * padded) as usize;
+            let row_slice = &raw[base..base + unpadded as usize];
+            let words: &[u16] = bytemuck::cast_slice(row_slice);
+            for c in words.chunks_exact(2) {
+                out.push([f16_bits_to_f32(c[0]), f16_bits_to_f32(c[1])]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn cdlod_frustum_cull_and_zero_crack_horizon() {
+        let dev_wrap = WgpuRenderDevice::new_or_fallback();
+        let Some((device, queue)) = dev_wrap.device().zip(dev_wrap.queue()) else {
+            assert!(
+                !cfg!(target_os = "macos"),
+                "macOS Metal adapter must execute CDLOD frustum cull test"
+            );
+            return;
+        };
+
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let ocean = IfftOceanGpu::new(
+            device,
+            queue,
+            IfftOceanConfig {
+                grid_size: IfftGridSize::Size128,
+                ..Default::default()
+            },
+        );
+        ocean.step_gpu(device, queue, 1.0, 1.0 / 60.0);
+
+        let mut renderer = InfiniteOceanRenderer::new(device, InfiniteOceanConfig::default())
+            .expect("init InfiniteOceanRenderer");
+
+        let cam_pos = Vec3::new(13.7, 12.0, -7.3);
+        let proj = perspective_rh_wgpu(60.0_f32.to_radians(), 16.0 / 9.0, 0.2, 70_000.0);
+        let view_fwd = look_at_rh(cam_pos, cam_pos + Vec3::new(0.0, -0.04, -1.0), Vec3::Y);
+        let cam_fwd = InfiniteOceanCamera::from_view_proj(view_fwd, proj, cam_pos.to_array(), 1.0);
+
+        // 1. Full 360° rings (frustum cull off): verify coverage from <= 16 m to >= 50,000 m and zero cracks.
+        renderer.set_enable_frustum_cull(false);
+        let mut enc_all = device.create_command_encoder(&Default::default());
+        renderer.encode_cull(queue, &mut enc_all, &ocean, &cam_fwd, false);
+        queue.submit(Some(enc_all.finish()));
+        let full = renderer
+            .readback_cull_stats(device, queue)
+            .expect("full 360 cull readback");
+
+        assert_eq!(full.instance_count, full.total_candidates);
+        assert_eq!(full.index_count, 32 * 32 * 6);
+
+        let mut max_neg_x = f32::INFINITY;
+        let mut max_pos_x = f32::NEG_INFINITY;
+        let mut max_neg_z = f32::INFINITY;
+        let mut max_pos_z = f32::NEG_INFINITY;
+        let mut r0_min_x = f32::INFINITY;
+        let mut r0_max_x = f32::NEG_INFINITY;
+        let mut r0_min_z = f32::INFINITY;
+        let mut r0_max_z = f32::NEG_INFINITY;
+
+        for p in &full.patches {
+            let x0 = p.origin_size_ring[0];
+            let z0 = p.origin_size_ring[1];
+            let s = p.origin_size_ring[2];
+            let r = p.origin_size_ring[3].round() as u32;
+            max_neg_x = max_neg_x.min(x0);
+            max_pos_x = max_pos_x.max(x0 + s);
+            max_neg_z = max_neg_z.min(z0);
+            max_pos_z = max_pos_z.max(z0 + s);
+            if r == 0 {
+                r0_min_x = r0_min_x.min(x0);
+                r0_max_x = r0_max_x.max(x0 + s);
+                r0_min_z = r0_min_z.min(z0);
+                r0_max_z = r0_max_z.max(z0 + s);
+            }
+        }
+        // Finest Ring-0 extends >= 16 m in all 4 directions around camera
+        assert!(cam_pos.x - r0_min_x >= 16.0 && r0_max_x - cam_pos.x >= 16.0);
+        assert!(cam_pos.z - r0_min_z >= 16.0 && r0_max_z - cam_pos.z >= 16.0);
+        // Outermost ring extends >= 50,000 m in all 4 directions around camera
+        assert!(
+            cam_pos.x - max_neg_x >= 50_000.0
+                && max_pos_x - cam_pos.x >= 50_000.0
+                && cam_pos.z - max_neg_z >= 50_000.0
+                && max_pos_z - cam_pos.z >= 50_000.0,
+            "rings must reach >= 50 km in every direction: x=[{max_neg_x},{max_pos_x}], z=[{max_neg_z},{max_pos_z}]"
+        );
+
+        // Verify zero T-junction cracks: every morphed outer boundary vertex of ring r
+        // lies on the exact even coarse grid of ring r+1 (spacing = tile_size_{r+1} / 32).
+        for p in &full.patches {
+            let r = p.origin_size_ring[3].round() as u32;
+            if r + 1 >= renderer.config().sanitized_ring_count() {
+                continue;
+            }
+            let x0 = p.origin_size_ring[0];
+            let z0 = p.origin_size_ring[1];
+            let s = p.origin_size_ring[2];
+            let d_fine = s / 32.0;
+            let d_coarse = 2.0 * d_fine;
+            let box_cx = p.ring_box_center_half[0];
+            let box_cz = p.ring_box_center_half[1];
+            let half = p.ring_box_center_half[2];
+
+            for vz in 0..=32u32 {
+                for vx in 0..=32u32 {
+                    let rx = x0 + (vx as f32) * d_fine;
+                    let rz = z0 + (vz as f32) * d_fine;
+                    let dist_c = (rx - box_cx).abs().max((rz - box_cz).abs());
+                    if (half - dist_c).abs() < 1e-3 {
+                        // At ring r outer boundary (morph == 1.0): odd indices snap to previous even index.
+                        let mx = rx - ((vx & 1) as f32) * d_fine;
+                        let mz = rz - ((vz & 1) as f32) * d_fine;
+                        let rem_x = (mx / d_coarse) - (mx / d_coarse).round();
+                        let rem_z = (mz / d_coarse) - (mz / d_coarse).round();
+                        assert!(
+                            rem_x.abs() < 1e-4 && rem_z.abs() < 1e-4,
+                            "outer ring {r} seam vertex must match ring {} coarse grid: ({mx}, {mz})",
+                            r + 1
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Forward frustum cull must prune >= 50% of 360° patches.
+        renderer.set_enable_frustum_cull(true);
+        let mut enc_fwd = device.create_command_encoder(&Default::default());
+        renderer.encode_cull(queue, &mut enc_fwd, &ocean, &cam_fwd, false);
+        queue.submit(Some(enc_fwd.finish()));
+        let fwd = renderer
+            .readback_cull_stats(device, queue)
+            .expect("forward cull readback");
+        assert!(
+            fwd.instance_count > 0 && fwd.instance_count * 2 <= full.instance_count,
+            "forward frustum cull must cut patches by >= 50%: fwd={}, full={}",
+            fwd.instance_count,
+            full.instance_count
+        );
+
+        // 3. Turning camera straight up (+Y) must cleanly cull all ocean patches (0 instances).
+        let view_up = look_at_rh(cam_pos, cam_pos + Vec3::Y, -Vec3::Z);
+        let cam_up = InfiniteOceanCamera::from_view_proj(view_up, proj, cam_pos.to_array(), 1.0);
+        let mut enc_up = device.create_command_encoder(&Default::default());
+        renderer.encode_cull(queue, &mut enc_up, &ocean, &cam_up, false);
+        queue.submit(Some(enc_up.finish()));
+        let up = renderer
+            .readback_cull_stats(device, queue)
+            .expect("upward cull readback");
+        assert_eq!(
+            up.instance_count, 0,
+            "looking straight up above waves must cull all ocean patches cleanly, got {}",
+            up.instance_count
+        );
+
+        let err = pollster::block_on(scope.pop());
+        assert!(err.is_none(), "Metal validation error: {err:?}");
+        eprintln!(
+            "[OCEAN CDLOD CULL] full_360={}, forward={} (-{:.1}%), look_up={}",
+            full.instance_count,
+            fwd.instance_count,
+            100.0 * (1.0 - fwd.instance_count as f64 / full.instance_count as f64),
+            up.instance_count
+        );
+    }
+
+    #[test]
+    fn hexagonal_aperiodic_tiling_breaks_cascade0_periodicity() {
+        let dev_wrap = WgpuRenderDevice::new_or_fallback();
+        let Some((device, queue)) = dev_wrap.device().zip(dev_wrap.queue()) else {
+            assert!(
+                !cfg!(target_os = "macos"),
+                "macOS Metal adapter must execute hex tiling autocorrelation test"
+            );
+            return;
+        };
+
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut ocean_cfg = IfftOceanConfig {
+            grid_size: IfftGridSize::Size128,
+            wind_speed_mps: 18.0,
+            swell_factor: 0.75,
+            choppiness: 1.25,
+            ..Default::default()
+        };
+        // Isolate Cascade-0 swell signal strongly so L0 periodicity is dominant when untiled.
+        ocean_cfg.cascades[1].amplitude_scale = 0.08;
+        ocean_cfg.cascades[2].amplitude_scale = 0.04;
+
+        let ocean = IfftOceanGpu::new(device, queue, ocean_cfg);
+        ocean.step_gpu(device, queue, 2.4, 1.0 / 60.0);
+
+        let (w, h) = (512u32, 512u32);
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ocean_hex_test_color"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ocean_hex_test_depth"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut cfg = InfiniteOceanConfig {
+            sun_dir: Vec3::new(0.75, 0.35, 0.56).normalize().to_array(),
+            aerial_haze_density: 0.0,
+            render_sky_backdrop: false,
+            ..Default::default()
+        };
+        cfg.hex_tiling_strength = 0.0;
+        let mut renderer =
+            InfiniteOceanRenderer::new(device, cfg).expect("init aerial InfiniteOceanRenderer");
+
+        // Aerial top-down camera at y = 400 m (75° FOV -> ~614 m world span across 512 px -> L0=250 m fits cleanly).
+        let cam_pos = Vec3::new(0.0, 400.0, 0.0);
+        let fov_y = 75.0_f32.to_radians();
+        let proj = perspective_rh_wgpu(fov_y, 1.0, 1.0, 5000.0);
+        let view = look_at_rh(cam_pos, Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0));
+        let cam = InfiniteOceanCamera::from_view_proj(view, proj, cam_pos.to_array(), 2.4);
+
+        let mut enc0 = device.create_command_encoder(&Default::default());
+        renderer.encode_render(
+            device,
+            queue,
+            &mut enc0,
+            &ocean,
+            &cam,
+            &color_view,
+            Some(&depth_view),
+        );
+        queue.submit(Some(enc0.finish()));
+        let pixels_tiled = readback_rgba16f_tex(device, queue, &color_tex, w, h);
+
+        renderer.set_hex_tiling_strength(1.0);
+        let mut enc1 = device.create_command_encoder(&Default::default());
+        renderer.encode_render(
+            device,
+            queue,
+            &mut enc1,
+            &ocean,
+            &cam,
+            &color_view,
+            Some(&depth_view),
+        );
+        queue.submit(Some(enc1.finish()));
+        let pixels_hex = readback_rgba16f_tex(device, queue, &color_tex, w, h);
+
+        let world_span_m = 2.0 * cam_pos.y * (fov_y * 0.5).tan();
+        let l0_m = ocean.config().cascades[0].patch_length_m;
+        let lag_px = ((w as f32) * l0_m / world_span_m).round() as usize;
+        assert!(lag_px > 64 && lag_px < (w as usize) - 64);
+
+        let l0_autocorr = |pixels: &[[f32; 4]]| -> f64 {
+            let wu = w as usize;
+            let hu = h as usize;
+            let mut sum_a = 0.0_f64;
+            let mut sum_b = 0.0_f64;
+            let mut n = 0usize;
+            for y in 48..(hu - 48) {
+                for x in 24..(wu - lag_px - 24) {
+                    let a = pixels[y * wu + x];
+                    let b = pixels[y * wu + x + lag_px];
+                    let la = f64::from(0.2126 * a[0] + 0.7152 * a[1] + 0.0722 * a[2]);
+                    let lb = f64::from(0.2126 * b[0] + 0.7152 * b[1] + 0.0722 * b[2]);
+                    sum_a += la;
+                    sum_b += lb;
+                    n += 1;
+                }
+            }
+            let mean_a = sum_a / n as f64;
+            let mean_b = sum_b / n as f64;
+            let mut cov = 0.0_f64;
+            let mut va = 0.0_f64;
+            let mut vb = 0.0_f64;
+            for y in 48..(hu - 48) {
+                for x in 24..(wu - lag_px - 24) {
+                    let a = pixels[y * wu + x];
+                    let b = pixels[y * wu + x + lag_px];
+                    let da = f64::from(0.2126 * a[0] + 0.7152 * a[1] + 0.0722 * a[2]) - mean_a;
+                    let db = f64::from(0.2126 * b[0] + 0.7152 * b[1] + 0.0722 * b[2]) - mean_b;
+                    cov += da * db;
+                    va += da * da;
+                    vb += db * db;
+                }
+            }
+            cov / (va * vb).sqrt().max(1e-12)
+        };
+
+        let corr_tiled = l0_autocorr(&pixels_tiled);
+        let corr_hex = l0_autocorr(&pixels_hex);
+        let err = pollster::block_on(scope.pop());
+        assert!(err.is_none(), "Metal validation error: {err:?}");
+
+        eprintln!(
+            "[OCEAN HEX TILING] y=400m lag={lag_px}px (L0={l0_m}m): corr_tiled={corr_tiled:.4}, corr_hex={corr_hex:.4}"
+        );
+        assert!(
+            corr_tiled > 0.65,
+            "untiled ocean at y=400m must exhibit strong L0 periodicity: corr_tiled={corr_tiled}"
+        );
+        assert!(
+            corr_hex.abs() < 0.28 && corr_hex < corr_tiled * 0.4,
+            "HPG 2024 hex tiling must break L0 periodic autocorrelation sharply: corr_tiled={corr_tiled}, corr_hex={corr_hex}"
+        );
+    }
+
+    #[test]
+    fn infinite_ocean_1280x720_metal_timing_and_horizon_blend() {
+        let dev_wrap = WgpuRenderDevice::new_or_fallback();
+        let Some((device, queue)) = dev_wrap.device().zip(dev_wrap.queue()) else {
+            assert!(
+                !cfg!(target_os = "macos"),
+                "macOS Metal adapter must execute 1280x720 ocean timing & horizon test"
+            );
+            return;
+        };
+
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let ocean = IfftOceanGpu::new(
+            device,
+            queue,
+            IfftOceanConfig {
+                grid_size: IfftGridSize::Size128,
+                wind_speed_mps: 15.0,
+                choppiness: 1.25,
+                ..Default::default()
+            },
+        );
+        ocean.step_gpu(device, queue, 3.2, 1.0 / 60.0);
+
+        let renderer = InfiniteOceanRenderer::new(device, InfiniteOceanConfig::default())
+            .expect("init 1280x720 InfiniteOceanRenderer");
+
+        let (w, h) = (1280u32, 720u32);
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ocean_1280x720_hdr"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let mv_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ocean_1280x720_mv"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: OCEAN_MOTION_VECTOR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let mv_view = mv_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ocean_1280x720_depth"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let cam_pos = Vec3::new(0.0, 14.0, 0.0);
+        let prev_pos = Vec3::new(-0.35, 14.0, 0.25);
+        let proj = perspective_rh_wgpu(58.0_f32.to_radians(), w as f32 / h as f32, 0.2, 70_000.0);
+        let curr_view = look_at_rh(cam_pos, cam_pos + Vec3::new(0.0, -0.08, -1.0), Vec3::Y);
+        let prev_view = look_at_rh(prev_pos, prev_pos + Vec3::new(0.03, -0.08, -1.0), Vec3::Y);
+        let cam = InfiniteOceanCamera::from_view_proj(curr_view, proj, cam_pos.to_array(), 3.2)
+            .with_prev_view_proj((proj * prev_view).to_cols_array_2d());
+
+        // Warmup GPU clocks + shader caches
+        for _ in 0..8 {
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.encode_render_with_motion_vectors(
+                device,
+                queue,
+                &mut enc,
+                &ocean,
+                &cam,
+                &color_view,
+                &mv_view,
+                Some(&depth_view),
+            );
+            queue.submit(Some(enc.finish()));
+        }
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+
+        let frames = 20u32;
+        let t0 = Instant::now();
+        for _ in 0..frames {
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.encode_render_with_motion_vectors(
+                device,
+                queue,
+                &mut enc,
+                &ocean,
+                &cam,
+                &color_view,
+                &mv_view,
+                Some(&depth_view),
+            );
+            queue.submit(Some(enc.finish()));
+        }
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let ms_per_frame = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(frames);
+
+        let hdr = readback_rgba16f_tex(device, queue, &color_tex, w, h);
+        let mv = readback_rg16f_tex(device, queue, &mv_tex, w, h);
+
+        for (i, px) in hdr.iter().enumerate() {
+            assert!(
+                px[0].is_finite()
+                    && px[1].is_finite()
+                    && px[2].is_finite()
+                    && px[0] >= 0.0
+                    && px[1] >= 0.0
+                    && px[2] >= 0.0,
+                "invalid HDR ocean pixel at {i}: {px:?}"
+            );
+        }
+
+        let mut mv_nonzero = 0usize;
+        for (i, v) in mv.iter().enumerate() {
+            assert!(
+                v[0].is_finite() && v[1].is_finite(),
+                "non-finite motion vector at {i}: {v:?}"
+            );
+            if v[0].hypot(v[1]) > 1e-4 {
+                mv_nonzero += 1;
+            }
+        }
+        assert!(
+            mv_nonzero > (w * h / 2) as usize,
+            "camera pan must produce valid Rg16Float motion vectors across screen: mv_nonzero={mv_nonzero}"
+        );
+
+        // Verify sky-to-ocean horizon continuity right across the horizon line (pitch = atan(-0.08) -> y ~ 308 at 720p).
+        let mid_x = (w / 2) as usize;
+        let row_mean_rgb = |y: u32| -> [f32; 3] {
+            let mut acc = [0.0_f32; 3];
+            let mut cnt = 0.0_f32;
+            for dx in -16_i32..=16_i32 {
+                let x = (mid_x as i32 + dx) as usize;
+                let p = hdr[(y as usize) * (w as usize) + x];
+                acc[0] += p[0];
+                acc[1] += p[1];
+                acc[2] += p[2];
+                cnt += 1.0;
+            }
+            [acc[0] / cnt, acc[1] / cnt, acc[2] / cnt]
+        };
+        let mut max_adj_horizon_jump = 0.0_f32;
+        for y in 300..312_u32 {
+            let a = row_mean_rgb(y);
+            let b = row_mean_rgb(y + 1);
+            let d = (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs());
+            max_adj_horizon_jump = max_adj_horizon_jump.max(d);
+        }
+        assert!(
+            max_adj_horizon_jump < 0.04,
+            "sky-to-ocean horizon must fade continuously without a hard step: max_jump={max_adj_horizon_jump}"
+        );
+        // Verify foreground ocean rows exhibit real wave shading contrast distinct from sky horizon
+        let fg_top = row_mean_rgb(420);
+        let fg_bot = row_mean_rgb(660);
+        let sky_top = row_mean_rgb(80);
+        assert!(
+            fg_top[0] < sky_top[0] + 0.5 && (fg_bot[2] - sky_top[2]).abs() > 0.05,
+            "foreground ocean must render distinct deep/lit wave water: fg_bot={fg_bot:?}, sky_top={sky_top:?}"
+        );
+
+        let renderer_vram = renderer.allocated_vram_bytes();
+        let ocean_vram = ocean.allocated_vram_bytes();
+
+        eprintln!(
+            "[OCEAN 1280x720 M5] {ms_per_frame:.3} ms/frame | max_horizon_jump={max_adj_horizon_jump:.4} | renderer_vram={renderer_vram} B ({:.3} KiB) | ifft_vram={ocean_vram} B ({:.2} MiB)",
+            renderer_vram as f64 / 1024.0,
+            ocean_vram as f64 / (1024.0 * 1024.0),
+        );
+
+        #[cfg(feature = "swe")]
+        {
+            // Also exercise live CoastlineCurlGpu -> InfiniteOceanRenderer coastal shore transition.
+            let mut renderer_swe = renderer;
+            let coast_cfg = crate::swe::CoastlineCurlConfig {
+                width: 64,
+                height: 64,
+                cell_size: 1.0,
+                sea_level_y: 0.0,
+                ..Default::default()
+            };
+            let curl = crate::swe::CoastlineCurlGpu::new(device, coast_cfg);
+            let mut cells = Vec::with_capacity(64 * 64);
+            for z in 0..64u32 {
+                for _x in 0..64u32 {
+                    let bed_h = (z as f32 - 32.0) * 0.25;
+                    let depth = (0.0 - bed_h).max(0.0);
+                    cells.push(crate::swe::GpuFluxCell {
+                        terrain_height: bed_h,
+                        water_depth: depth,
+                        vel_x: 0.0,
+                        vel_z: 0.2,
+                        foam_density: if depth > 0.0 && depth < 1.2 { 0.65 } else { 0.0 },
+                        wetness_mask: if depth > 0.0 { 1.0 } else { 0.0 },
+                        obstacle_mask: 0.0,
+                        breaking_crest: 0.0,
+                    });
+                }
+            }
+            let cell_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("ocean_test_swe_cells"),
+                contents: bytemuck::cast_slice(&cells),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            curl.compute_sdf_from_cell_buffer(device, queue, &cell_buf);
+            let mut swe_enc = device.create_command_encoder(&Default::default());
+            curl.encode_waves(device, queue, &mut swe_enc, &cell_buf, 1.5);
+            renderer_swe.update_from_coastline_curl(
+                device,
+                queue,
+                &mut swe_enc,
+                &curl,
+                [-32.0, -96.0],
+                8.0,
+            );
+            renderer_swe.encode_render(
+                device,
+                queue,
+                &mut swe_enc,
+                &ocean,
+                &cam,
+                &color_view,
+                Some(&depth_view),
+            );
+            queue.submit(Some(swe_enc.finish()));
+            let swe_hdr = readback_rgba16f_tex(device, queue, &color_tex, w, h);
+            assert!(swe_hdr.iter().all(|p| p[0].is_finite() && p[1].is_finite() && p[2].is_finite()));
+            assert!(renderer_swe.allocated_vram_bytes() > renderer_vram);
+        }
+
+        let err = pollster::block_on(scope.pop());
+        assert!(err.is_none(), "Metal validation error: {err:?}");
+    }
+}

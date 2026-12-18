@@ -1,14 +1,28 @@
 [package]
 name = "neptune"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MPL-2.0"
-description = "Pure-Rust real-time GPU liquid & ocean simulation engine on wgpu (SWE, 3D APIC/FLIP, anisotropic SSFR, poured-glass multiphase waterfalls, volumetric curl vapor, 3-cascade IFFT ocean, and buoyancy)"
+description = "Pure-Rust real-time GPU liquid & ocean simulation engine on wgpu (SWE, 3D APIC/FLIP, anisotropic SSFR, poured-glass multiphase waterfalls, volumetric curl vapor, 3-cascade IFFT & CDLOD infinite ocean, acoustic telemetry, and buoyancy)"
 repository = "https://github.com/xirtus/neptune"
 homepage = "https://github.com/xirtus/neptune"
 keywords = ["fluid", "water", "wgpu", "ocean", "waterfall"]
 categories = ["graphics", "rendering", "simulation", "game-engines"]
+
+[features]
+default = ["full"]
+full = ["world"]
+ocean = []
+swe = []
+waterfall = ["swe"]
+particles = ["waterfall"]
+vapor = ["particles"]
+flip = ["swe"]
+ssfr = ["flip"]
+acoustics = ["ocean", "waterfall"]
+world = ["ocean", "swe", "waterfall", "particles", "vapor", "flip", "ssfr", "acoustics"]
+gpu-profiler = []
 
 [dependencies]
 wgpu = "30.0.2"
@@ -20,3 +34,7 @@ pollster = "1.0.1"
 
 [lints.rust]
 unsafe_code = "deny"
+
+[[example]]
+name = "neptune_quickstart"
+required-features = ["world"]

@@ -26,19 +26,34 @@
 //! - [`water`], [`surface`], & [`buoyancy`]: Multi-cascade JONSWAP/Gerstner CPU/GPU water,
 //!   unified [`surface::SampleFluidSurface`] queries, and rigid-body Archimedes buoyancy.
 
+#[cfg(feature = "acoustics")]
+pub mod acoustics;
 pub mod buoyancy;
 pub mod error;
+#[cfg(feature = "flip")]
 pub mod flip;
+#[cfg(feature = "waterfall")]
 pub mod lip_extractor;
+#[cfg(feature = "ocean")]
 pub mod ocean;
+#[cfg(feature = "ocean")]
+pub mod ocean_render;
+#[cfg(feature = "particles")]
 pub mod particles;
+#[cfg(feature = "ssfr")]
 pub mod ssfr;
 pub mod surface;
+#[cfg(feature = "swe")]
 pub mod swe;
+#[cfg(feature = "swe")]
 pub mod swe_exact;
+#[cfg(feature = "vapor")]
 pub mod vapor;
 pub mod water;
+#[cfg(feature = "waterfall")]
 pub mod waterfall;
+#[cfg(feature = "world")]
+pub mod world;
 
 pub use buoyancy::FloatingRigidBody;
 pub use error::{f16_bits_to_f32, FeelSpecKnob, NeptuneCapabilities, NeptuneDevice, NeptuneError};
@@ -64,12 +79,14 @@ impl WgpuRenderDevice {
         self.inner.as_ref().map(NeptuneDevice::queue)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn capabilities(&self) -> Option<NeptuneCapabilities> {
         self.inner.as_ref().map(NeptuneDevice::capabilities)
     }
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) struct PerspectiveCamera3D {
     pub(crate) position: bevy_math::Vec3,
     pub(crate) rotation: bevy_math::Quat,
@@ -80,6 +97,7 @@ pub(crate) struct PerspectiveCamera3D {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 impl PerspectiveCamera3D {
     pub(crate) fn new(position: bevy_math::Vec3, fov_y_degrees: f32, aspect: f32) -> Self {
         Self {
@@ -113,26 +131,43 @@ impl PerspectiveCamera3D {
         proj * view
     }
 }
+#[cfg(feature = "acoustics")]
+pub use acoustics::{AcousticReduceSources, NeptuneAcousticRing, NeptuneAcousticTelemetry};
+#[cfg(feature = "flip")]
 pub use flip::{FlipGridConfig, FlipParticlePhase, FlipPressureSolver, FluidFlipGpu, GpuFlipParticle};
+#[cfg(feature = "waterfall")]
 pub use lip_extractor::{
     extract_lip_segments_cpu, FluidLipExtractorConfig, FluidLipExtractorGpu, GpuLipSegment,
     LIP_SEGMENT_STRIDE_BYTES,
 };
+#[cfg(feature = "ocean")]
 pub use ocean::{IfftOceanConfig, IfftOceanGpu};
+#[cfg(feature = "ocean")]
+pub use ocean_render::{InfiniteOceanCamera, InfiniteOceanConfig, InfiniteOceanRenderer};
+#[cfg(feature = "particles")]
 pub use particles::{
     FluidParticle, FluidParticleEmitter, FluidParticleKind, FluidParticlesConfig,
     FluidParticlesGpu, FluidParticlesNiagaraParams, FluidRockLedgeCollider,
 };
+#[cfg(feature = "ssfr")]
 pub use ssfr::{FluidSsfrCamera, FluidSsfrConfig, FluidSsfrGpu};
 pub use surface::{FluidSurfaceSample, SampleFluidSurface};
+#[cfg(feature = "swe")]
 pub use swe::{CoastlineCurlConfig, CoastlineCurlGpu, FluidFluxGpu, FluidFluxGpuConfig, GpuFluxCell};
+#[cfg(feature = "swe")]
 pub use swe_exact::{
     eval_inverse_sdf_cpu, FluidFluxExactConfig, FluidFluxExactGpu, FluxCausticsGpu,
     FluxExactModifier, FluxExactModifierKind, FluxInteractionRippleConfig, FluxInteractionRippleGpu,
     FluxInverseMaskGpu, FluxInverseVolumeKind, FluxInverseVolumePrimitive, FluxNormalMapGpu,
 };
+#[cfg(feature = "vapor")]
 pub use vapor::{FluidSprayVolume, FluidSprayVolumeParams};
 pub use water::{OceanWaveField, ShallowWaterGrid, WaterCascadeConfig, WaterFeelSpec};
+#[cfg(feature = "waterfall")]
 pub use waterfall::{
     FluidWaterfallStreaksCamera, FluidWaterfallStreaksConfig, FluidWaterfallStreaksGpu,
+};
+#[cfg(feature = "world")]
+pub use world::{
+    NeptuneCameraView, NeptunePreset, NeptuneRenderTargets, NeptuneWorld, NeptuneWorldConfig,
 };
