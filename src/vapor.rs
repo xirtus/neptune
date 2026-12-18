@@ -810,6 +810,8 @@ fn eval_spray_composite(in: CompOut) -> SprayEval {
     let tol = 0.15 + 0.02 * lin;
     var acc = vec4<f32>(0.0);
     var wsum = 0.0;
+    var d_min = 1e6;
+    var d_max = 0.0;
     for (var i = 0; i < 4; i = i + 1) {
         let off = vec2<i32>(i & 1, i >> 1);
         let c = clamp(base + off, vec2<i32>(0), half_dims - vec2<i32>(1));
@@ -818,7 +820,13 @@ fn eval_spray_composite(in: CompOut) -> SprayEval {
         let dn = linear_depth(textureLoad(scene_depth_tex, anchor, 0));
         let dd = (dn - lin) / tol;
         let w = (wb + 0.02) / (1.0 + dd * dd);
-        acc = acc + textureLoad(thickness_tex, c, 0) * w;
+        let t_s = textureLoad(thickness_tex, c, 0);
+        if (t_s.r > 0.002) {
+            let td = t_s.g / (t_s.r * DEPTH_STORE_SCALE);
+            d_min = min(d_min, td);
+            d_max = max(d_max, td);
+        }
+        acc = acc + t_s * w;
         wsum = wsum + w;
     }
     let s = acc / max(wsum, 1e-5);
@@ -851,8 +859,10 @@ fn eval_spray_composite(in: CompOut) -> SprayEval {
     );
     let n_coarse = lut0.w;
     let n_detail = lut1.w;
+    let depth_span = max(d_max - d_min, 0.0);
+    let curl_blend = exp(-depth_span * 0.55) * (1.0 - smoothstep(22.0, 58.0, mean_depth));
     let wisp_fbm = 0.42 * n_coarse + 0.58 * n_detail;
-    let wisp_mod = mix(0.38, 1.42, smoothstep(0.18, 0.84, wisp_fbm));
+    let wisp_mod = mix(1.0, mix(0.38, 1.42, smoothstep(0.18, 0.84, wisp_fbm)), curl_blend);
 
     // Soft-knee optical depth cap (<= 0.78) so plunge-base vapor reads as rich rolling steam/spray.
     let tau_knee = 0.78 * (1.0 - exp(-tau_cam / 0.78));
@@ -924,7 +934,7 @@ fn eval_spray_composite(in: CompOut) -> SprayEval {
 
     // Preserve crisp high-frequency contrast & subtle golden-hour forward-scatter rim luminance
     // so CrestSpray / SurfFoam plumes glow luminous white/gold against backlit emerald waves.
-    let detail_contrast = smoothstep(0.20, 0.84, n_detail);
+    let detail_contrast = mix(0.5, smoothstep(0.20, 0.84, n_detail), curl_blend);
     let wisp_contrast = mix(0.86, 1.18, detail_contrast);
     let rim_thin = exp(-1.35 * tau_soft) * smoothstep(0.015, 0.22, tau_soft);
     let sun_max_c = max(max(u.sun_radiance_kext.r, max(u.sun_radiance_kext.g, u.sun_radiance_kext.b)), 1e-4);

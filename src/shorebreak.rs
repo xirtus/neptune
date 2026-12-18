@@ -1830,7 +1830,8 @@ impl ShorebreakField {
                 | wgpu::BufferUsages::COPY_SRC,
         });
         // DrawIndirectArgs: [vertex_count, instance_count, first_vertex, first_instance].
-        let indirect_init: [u32; 4] = [36, 0, 0, 0];
+        // 9 staggered elongated crest-aligned sheets per breaker segment = 54 vertices.
+        let indirect_init: [u32; 4] = [54, 0, 0, 0];
         let indirect_roller_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("shorebreak_indirect_rollers"),
             contents: bytemuck::cast_slice(&indirect_init),
@@ -2382,7 +2383,7 @@ impl ShorebreakField {
 
         // Reset atomic segment counter & indirect instance count with zero CPU stall.
         queue.write_buffer(&gpu.counter_buf, 0, bytemuck::bytes_of(&0u32));
-        let reset_indirect: [u32; 4] = [36, 0, 0, 0];
+        let reset_indirect: [u32; 4] = [54, 0, 0, 0];
         queue.write_buffer(
             &gpu.indirect_roller_buf,
             0,
@@ -5552,7 +5553,7 @@ impl ShorebreakSceneRenderer {
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: color_format,
-                    blend: None,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -5880,14 +5881,15 @@ impl ShorebreakSceneRenderer {
                 &depth_view,
             );
             sv.params = FluidSprayVolumeParams {
-                k_ext: 1.25,
-                k_sun: 1.15,
+                k_ext: 0.46,
+                k_sun: 0.34,
                 phase_g: 0.68,
-                powder_k: 2.4,
+                powder_k: 1.45,
                 shutter_s: 1.0 / 60.0,
-                max_stretch_radii: 3.5,
-                sun_radiance: [2.25, 1.55, 0.88],
-                sky_ambient: [0.22, 0.31, 0.42],
+                max_stretch_radii: 3.0,
+                mist_radius_scale: 0.82,
+                sun_radiance: [2.35, 1.65, 1.02],
+                sky_ambient: [0.48, 0.56, 0.64],
                 rainbow_intensity: 0.0,
                 ..Default::default()
             };
@@ -8068,7 +8070,7 @@ struct GpuLipSegment {
 @compute @workgroup_size(16, 16, 1)
 fn cs_emit_breaker_segments(@builtin(global_invocation_id) gid: vec3<u32>) {
     let g = u32(params.grid_hydro.x);
-    if (gid.x >= g || gid.y >= g || (gid.x & 3u) != 0u || (gid.y & 3u) != 0u) {
+    if (gid.x >= g || gid.y >= g || (gid.x & 1u) != 0u || (gid.y & 1u) != 0u) {
         return;
     }
     let ip = vec2<i32>(i32(gid.x), i32(gid.y));
@@ -8101,7 +8103,7 @@ fn cs_emit_breaker_segments(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (use_cove) {
         for (var li = 0u; li < 4u; li = li + 1u) {
             let ws = sb_eval_wave_line(li, wz, time_s, line_period, tau_base, sea_y);
-            if (ws.pitched > 0.42 && ws.active_ribbon > 0.22 && abs(wx - ws.x_crest) < dx * 2.2) {
+            if (ws.pitched > 0.42 && ws.active_ribbon > 0.22 && abs(wx - ws.x_crest) < dx * 1.05) {
                 matched = true;
                 crest_wx = ws.x_crest;
                 h_local = ws.height_m;
@@ -8134,7 +8136,8 @@ fn cs_emit_breaker_segments(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let seg_w = 2.0 * max(dx, dz);
+    // Segment tangent span matches 2-cell emission stride with generous overlap downstream.
+    let seg_w = 2.15 * max(dx, dz);
     breaker_segs[slot] = GpuBreakerSegment(
         vec4<f32>(crest_wx, crest_y, wz, h_local),
         vec4<f32>(wdir.x, wdir.y, seg_w, curl_phase),
@@ -8415,10 +8418,33 @@ fn fs_main(in: PalmOut) -> @location(0) vec4<f32> {
     let seed = in.uv_part.w;
 
     var albedo = vec3<f32>(0.09, 0.11, 0.035);
+    var alpha = 1.0;
     var N = normalize(in.normal);
     if (dot(N, V) < 0.0) {
         N = -N;
     }
+
+    // Evaluate all screen-space derivative masks in uniform control flow (WGSL/Metal-safe!).
+    let blade_phase = u_f * 64.0 - v_f * 14.0 + seed;
+    let blade = smoothstep(0.18, 0.68, sin(blade_phase) * 0.5 + 0.5);
+    let leaflet_len = (1.0 - smoothstep(0.28, 0.96, v_f)) * (0.85 + 0.15 * sin(u_f * 22.0 + seed));
+    let leaflet_mask = blade * 0.80 + leaflet_len * 0.48;
+    let fw_leaf = clamp(fwidth(leaflet_mask) * 1.15, 0.015, 0.24);
+    let fw_v = clamp(fwidth(v_f) * 1.15, 0.005, 0.08);
+    let rib_mask = 1.0 - smoothstep(0.075 - fw_v, 0.075 + fw_v, v_f);
+    let tip_mask = 1.0 - smoothstep(0.98 - fw_v, 0.98 + fw_v, v_f);
+    let frond_alpha = clamp(max(rib_mask, smoothstep(0.56 - fw_leaf, 0.56 + fw_leaf, leaflet_mask) * tip_mask), 0.0, 1.0);
+
+    let shrub_edge_n = sb_fbm2(vec2<f32>(u_f * 9.0 + seed, v_f * 9.0 - seed));
+    let shrub_bound = v_f + shrub_edge_n * 0.52;
+    let fw_shrub_b = clamp(fwidth(shrub_bound) * 1.15, 0.015, 0.22);
+    let fw_shrub_n = clamp(fwidth(shrub_edge_n) * 1.15, 0.015, 0.22);
+    let shrub_alpha = clamp(
+        (1.0 - smoothstep(1.02 - fw_shrub_b, 1.02 + fw_shrub_b, shrub_bound))
+            * smoothstep(0.33 - fw_shrub_n, 0.33 + fw_shrub_n, shrub_edge_n),
+        0.0,
+        1.0,
+    );
 
     if (part < 0.5) {
         // Annular ringed coconut palm bark with warm golden-hour rim light & dark crevices.
@@ -8429,14 +8455,8 @@ fn fs_main(in: PalmOut) -> @location(0) vec4<f32> {
         // Dark russet-olive coconuts tucked beneath fronds.
         albedo = mix(vec3<f32>(0.12, 0.078, 0.032), vec3<f32>(0.24, 0.16, 0.055), sb_noise2(vec2<f32>(seed * 3.1, wp.y * 9.0)));
     } else if (part < 1.5) {
-        // Tapered pinnate leaflet silhouettes fanning sharply from central rachis.
-        let rib = v_f < 0.075;
-        let blade_phase = u_f * 64.0 - v_f * 14.0 + seed;
-        let blade = smoothstep(0.18, 0.68, sin(blade_phase) * 0.5 + 0.5);
-        let leaflet_len = (1.0 - smoothstep(0.28, 0.96, v_f)) * (0.85 + 0.15 * sin(u_f * 22.0 + seed));
-        if (!rib && (v_f > 0.98 || blade * 0.80 + leaflet_len * 0.48 < 0.56)) {
-            discard;
-        }
+        // Tapered pinnate leaflet silhouettes with fwidth anti-aliased edges (zero staircasing!).
+        alpha = frond_alpha;
         let tip_gold = smoothstep(0.32, 1.0, u_f) * 0.34;
         albedo = mix(
             vec3<f32>(0.018, 0.048, 0.012),
@@ -8444,12 +8464,13 @@ fn fs_main(in: PalmOut) -> @location(0) vec4<f32> {
             sb_noise2(vec2<f32>(u_f * 14.0 + seed, v_f * 9.0)) * 0.60 + tip_gold,
         );
     } else {
-        // Dense coastal sea-grape & fern clusters grounding the dune line.
-        let edge_n = sb_fbm2(vec2<f32>(u_f * 9.0 + seed, v_f * 9.0 - seed));
-        if (v_f + edge_n * 0.52 > 1.02 || edge_n < 0.33) {
-            discard;
-        }
-        albedo = mix(vec3<f32>(0.014, 0.040, 0.010), vec3<f32>(0.082, 0.125, 0.026), edge_n);
+        // Dense coastal sea-grape & fern clusters with anti-aliased organic foliage edges.
+        alpha = shrub_alpha;
+        albedo = mix(vec3<f32>(0.014, 0.040, 0.010), vec3<f32>(0.082, 0.125, 0.026), shrub_edge_n);
+    }
+
+    if (alpha < 0.04) {
+        discard;
     }
 
     let sky_hemi = sb_sample_sky_lut(N, sky_lut, sky_samp);
@@ -8459,7 +8480,7 @@ fn fs_main(in: PalmOut) -> @location(0) vec4<f32> {
     let col = albedo * (amb * 0.52 + sky_hemi * 0.34 + sun_col * (mix(NoL, wrap_nl, 0.42) * 0.72 + 0.05))
         + vec3<f32>(0.20, 0.23, 0.040) * sun_col * back_sss * 0.32;
     let final_col = sb_aerial_fog(col, dist_m, -V, sun_dir, u.sky_horizon_tau.xyz, sun_col);
-    return vec4<f32>(final_col, 1.0);
+    return vec4<f32>(final_col, alpha);
 }
 "#;
 
@@ -8569,9 +8590,63 @@ fn sb_sample_palm_shadow(wp: vec3<f32>, n: vec3<f32>) -> f32 {
     return 0.25 * (s0 + s1 + s2 + s3);
 }
 
+// Analytical Snell wave-lens caustic ribbon intensity via the Jacobian determinant of
+// smooth crossed trochoidal capillary wave phases (interconnected golden web, zero Voronoi/blobs!).
+fn sb_snell_caustic_ribbon(p_in: vec2<f32>, time_s: f32, focus: f32, foot_m: f32) -> f32 {
+    // Low-frequency smooth swell warp curves the lens ribbons organically.
+    let warp = vec2<f32>(
+        sin(p_in.y * 1.12 + time_s * 0.62) + 0.48 * cos(p_in.x * 0.86 - p_in.y * 0.68 - time_s * 0.44),
+        cos(p_in.x * 1.18 - time_s * 0.56) + 0.48 * sin(p_in.y * 0.92 + p_in.x * 0.62 + time_s * 0.38),
+    );
+    let p = p_in + warp * 0.24;
+
+    // 4 non-collinear capillary wave modes with higher density so fold lines weave a continuous web.
+    let d0 = vec2<f32>(0.96, 0.28);
+    let d1 = vec2<f32>(-0.34, 0.94);
+    let d2 = vec2<f32>(0.68, -0.73);
+    let d3 = vec2<f32>(-0.82, -0.57);
+
+    let k0 = 4.65;
+    let k1 = 5.95;
+    let k2 = 7.35;
+    let k3 = 9.10;
+
+    let s0 = sin(dot(p, d0) * k0 - time_s * 1.65 + 0.42 * sin(dot(p, d1) * 2.2 + time_s * 0.7));
+    let s1 = sin(dot(p, d1) * k1 - time_s * 1.95 + 0.38 * cos(dot(p, d2) * 2.4 - time_s * 0.6));
+    let s2 = sin(dot(p, d2) * k2 + time_s * 2.15 + 0.32 * sin(dot(p, d0) * 2.6 - time_s * 0.8));
+    let s3 = sin(dot(p, d3) * k3 - time_s * 2.45);
+
+    // Distance-aware attenuation on high-frequency modes so far water shimmers smoothly (zero diamond flecks).
+    let hi_aa = smoothstep(0.18, 0.02, foot_m);
+    let mid_aa = smoothstep(0.45, 0.06, foot_m);
+    let c0 = s0 * 0.84 * (0.35 + 0.65 * mid_aa);
+    let c1 = s1 * 0.78 * (0.35 + 0.65 * mid_aa);
+    let c2 = s2 * 0.60 * (0.25 + 0.75 * hi_aa);
+    let c3 = s3 * 0.42 * hi_aa;
+
+    let h_xx = focus * (c0 * d0.x * d0.x + c1 * d1.x * d1.x + c2 * d2.x * d2.x + c3 * d3.x * d3.x);
+    let h_yy = focus * (c0 * d0.y * d0.y + c1 * d1.y * d1.y + c2 * d2.y * d2.y + c3 * d3.y * d3.y);
+    let h_xy = focus * (c0 * d0.x * d0.y + c1 * d1.x * d1.y + c2 * d2.x * d2.y + c3 * d3.x * d3.y);
+
+    // Fold caustic forms along the continuous zero-set of the ray-map Jacobian det(I + H).
+    let det_j = (1.0 + h_xx) * (1.0 + h_yy) - h_xy * h_xy;
+    let soft_w = 0.068 + clamp(foot_m * 0.42, 0.0, 0.28);
+    let fold = soft_w / (abs(det_j) + soft_w);
+    let web_a = pow(clamp(fold, 0.0, 1.0), mix(2.8, 1.7, clamp(foot_m * 3.0, 0.0, 1.0)));
+
+    // Second fine cross-rippled focusing term weaves delicate curved golden filaments across cell interiors.
+    let f2 = abs(sin(dot(p, d0) * 6.4 - time_s * 1.4 + s1 * 1.35 + warp.x * 1.4) + cos(dot(p, d1) * 7.2 + time_s * 1.2 + s2 * 1.25 - warp.y * 1.4));
+    let web_b = pow(clamp(1.0 - f2 * 0.58, 0.0, 1.0), 4.8) * 0.36 * mid_aa;
+
+    let cusp = pow(clamp(max(-h_xx - h_yy, 0.0) * 0.48, 0.0, 1.0), 2.2) * 0.42;
+    return clamp((web_a * 1.05 + web_b + cusp * web_a) * mix(1.0, 0.35, clamp((foot_m - 0.12) * 3.0, 0.0, 1.0)), 0.0, 1.85);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let wp = in.world_pos;
+    // Evaluate pixel footprint before branching for WebGPU/Metal-safe derivative uniformity.
+    let bed_foot_m = max(length(dpdx(wp.xz)), length(dpdy(wp.xz)));
     let time_s = u.cam_time.w;
     let sea_y = u.ambient_sea.w;
     let sun_dir = u.sun_dt.xyz;
@@ -8647,18 +8722,31 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     albedo *= 1.0 - fp_dep * 0.42 * (1.0 - wet);
     albedo *= 1.0 + fp_rim * 0.16 * (1.0 - wet);
 
-    // Single crisp layer of live `FluxCausticsGpu` RGB caustics projected STRICTLY underwater (`depth_m > 0.03`)!
+    // Macro `FluxCausticsGpu` envelope modulated by razor-sharp analytical Snell wave-lens ribbons
+    // with subtle ~2 cm R/B chromatic dispersion strictly underwater (`depth_m > 0.03`).
     let depth_m = max(sea_y - wp.y, 0.0);
     if (depth_m > 0.008) {
-        let bed_col = mix(vec3<f32>(0.47, 0.38, 0.21), vec3<f32>(0.10, 0.19, 0.15), sb_sstep(0.45, 4.2, depth_m));
-        let rip_shade = 0.88 + 0.18 * underwater_ripple * sb_sstep(3.6, 0.18, depth_m);
-        let c_uv0 = wp.xz / 7.5 + vec2<f32>(time_s * 0.014, -time_s * 0.010);
-        let c0 = textureSampleLevel(caustics_tex, rep_samp, c_uv0, 0.0).rgb;
-        // Sharp glowing golden caustic filament webs (zero doubled bokeh dots!).
-        let c_live = pow(max(c0 - vec3<f32>(0.10), vec3<f32>(0.0)), vec3<f32>(1.15)) * vec3<f32>(1.32, 1.12, 0.72) * 2.1;
-        let c_mask = exp(-depth_m * 0.56) * smoothstep(0.03, 0.16, depth_m);
-        albedo = bed_col * rip_shade + c_live * sun_col * c_mask * 0.42;
-        N = normalize(N + vec3<f32>(underwater_ripple * 0.06, 0.0, underwater_ripple * 0.03));
+        let bed_col = mix(vec3<f32>(0.46, 0.37, 0.20), vec3<f32>(0.09, 0.18, 0.15), sb_sstep(0.45, 4.2, depth_m));
+        let rip_shade = 0.86 + 0.16 * underwater_ripple * sb_sstep(3.6, 0.18, depth_m);
+        let c_uv0 = wp.xz / 9.2 + vec2<f32>(time_s * 0.012, -time_s * 0.009);
+        let c_macro_rgb = textureSampleLevel(caustics_tex, rep_samp, c_uv0, clamp(log2(max(bed_foot_m * 28.0, 1.0)), 0.0, 4.0)).rgb;
+        let macro_luma = dot(c_macro_rgb, vec3<f32>(0.34, 0.46, 0.20));
+        let macro_env = mix(0.62, 1.32, smoothstep(0.08, 0.62, macro_luma));
+
+        // Refracted sand-bed coordinate + physical ~2 cm R/B dispersion along sun azimuth.
+        let sun_horiz = normalize(vec2<f32>(sun_dir.x, sun_dir.z) + vec2<f32>(1e-4, 0.0));
+        let bed_p = wp.xz + sun_horiz * (depth_m * 0.28);
+        let focus_s = clamp(1.38 + depth_m * 0.36, 1.35, 2.25);
+        let disp_m = 0.017 * clamp(depth_m * 1.0 + 0.35, 0.35, 1.15);
+        let disp_v = sun_horiz * disp_m;
+
+        let cr = sb_snell_caustic_ribbon(bed_p + disp_v, time_s, focus_s, bed_foot_m);
+        let cg = sb_snell_caustic_ribbon(bed_p,          time_s, focus_s, bed_foot_m);
+        let cb = sb_snell_caustic_ribbon(bed_p - disp_v, time_s, focus_s, bed_foot_m);
+        let c_sharp = vec3<f32>(cr, cg, cb) * macro_env * vec3<f32>(1.36, 1.14, 0.72);
+        let c_mask = exp(-depth_m * 0.44) * smoothstep(0.025, 0.14, depth_m);
+        albedo = bed_col * rip_shade + c_sharp * sun_col * c_mask * 0.52;
+        N = normalize(N + vec3<f32>(underwater_ripple * 0.055, 0.0, underwater_ripple * 0.028));
     }
 
     // Distant tropical headland lush olive-green canopy & volcanic bluff strata.
@@ -9392,8 +9480,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sed = clamp(in.wave_meta.y, 0.0, 1.2);
     let height_frac = clamp((wp.y - sea_y) / wave_h, 0.0, 1.15);
 
+    let is_backface = dot(in.normal, V) < 0.0;
     var N = normalize(in.normal);
-    if (dot(N, V) < 0.0) {
+    if (is_backface) {
         N = -N;
     }
 
@@ -9433,14 +9522,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
           + vec3<f32>(-carve_dx * 0.65, carve_sheen * 0.18, -carve_dz * 0.65)
     );
 
-    // Real seabed refraction strictly on the low submerged/translucent base (never bleed sky through upper lip!).
+    // Real seabed refraction strictly on the front-facing low translucent base, with depth-guarded
+    // UV validation so the barrel never pulls closer geometry or self-refraction lip outlines.
     let vp_size = u.viewport_planes.xy;
     let screen_uv = in.pos.xy / vp_size;
-    let refr_uv = clamp(screen_uv + N.xz * 0.022, vec2<f32>(0.002), vec2<f32>(0.998));
-    let bg_refr = textureSampleLevel(refract_col_tex, lin_samp, refr_uv, 0.0).rgb;
+    let refr_uv_cand = clamp(screen_uv + N.xz * 0.018, vec2<f32>(0.002), vec2<f32>(0.998));
     let scene_dist = sb_linear_view_depth(vec2<i32>(in.pos.xy), refract_depth_tex, u.inv_view_proj, vp_size, u.cam_time.xyz);
+    let refr_cand_dist = sb_linear_view_depth(vec2<i32>(refr_uv_cand * vp_size), refract_depth_tex, u.inv_view_proj, vp_size, u.cam_time.xyz);
+    let refr_uv = select(screen_uv, refr_uv_cand, refr_cand_dist >= dist_m - 0.06);
+    let bg_refr = textureSampleLevel(refract_col_tex, lin_samp, refr_uv, 0.0).rgb;
     let refr_path = clamp(scene_dist - dist_m, 0.0, 12.0);
-    let bed_valid = smoothstep(5.8, 1.0, refr_path) * smoothstep(0.62, 0.05, height_frac);
+    let bed_valid = smoothstep(5.8, 1.0, refr_path)
+        * smoothstep(0.62, 0.05, height_frac)
+        * smoothstep(0.35, 0.04, a_inner)
+        * select(1.0, 0.0, is_backface);
 
     let NoV = clamp(dot(N, V), 0.0, 1.0);
     let NoL = max(dot(N, sun_dir), 0.0);
@@ -9484,7 +9579,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let fres = mix(fres_ext, fres_in, a_inner);
     let R = reflect(-V, N);
     let R_ext = normalize(vec3<f32>(R.x, max(R.y, 0.01), R.z));
-    var refl = sb_sample_sky_lut(select(R_ext, R, a_inner > 0.2), sky_lut, sky_samp);
+    let R_blend = normalize(mix(R_ext, R, smoothstep(0.05, 0.45, a_inner)));
+    var refl = sb_sample_sky_lut(R_blend, sky_lut, sky_samp);
 
     // Bright luminous aquamarine barrel-mouth interior + golden sand-bounce light.
     let mouth_dir = normalize(vec3<f32>(0.08, 0.08, 0.99));
@@ -9516,13 +9612,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let core_tint = vec3<f32>(0.48, 0.62, 0.58) * (amb * 1.1 + sun_col * 0.32);
     water_col = mix(water_col, core_tint, deep_core * 0.46);
 
-    // Clean coherent crest whitewater (NO blurry polka-dot speckles across smooth sea-glass wave faces!).
+    // Clean coherent crest whitewater with distance-filtered mip LOD (zero shimmering stipple on distant curls!).
     let f_cluster = smoothstep(0.32, 0.72, sb_fbm2(vec2<f32>(in.uv_arc.x * 0.36, in.uv_arc.y * 1.8 - time_s * 0.08)));
     let rot_f = mat2x2<f32>(0.76, -0.65, 0.65, 0.76);
     let f_uv0 = vec2<f32>(in.uv_arc.x * 0.22, in.uv_arc.y * 2.4 - time_s * 0.06);
     let f_uv1 = (rot_f * f_uv0) * 2.2 + vec2<f32>(0.12, -time_s * 0.08);
-    let fs0 = textureSampleLevel(foam_lut, rep_samp, f_uv0, 0.0);
-    let fs1 = textureSampleLevel(foam_lut, rep_samp, f_uv1, 0.0);
+    let foam_lod = clamp(log2(max(foot_m * 18.0, 1.0)), 0.0, 4.0);
+    let fs0 = textureSampleLevel(foam_lut, rep_samp, f_uv0, foam_lod);
+    let fs1 = textureSampleLevel(foam_lut, rep_samp, f_uv1, clamp(foam_lod + 0.8, 0.0, 4.0));
     let foam_body = clamp(fs0.b * 0.65 + fs1.b * 0.35, 0.0, 1.0);
     let crest_only = smoothstep(0.18, 0.55, a_foam);
     let foam_cov = clamp(smoothstep(0.36, 0.80, (crest_only + ifft_s.foam * 0.16 * smoothstep(0.45, 0.92, height_frac)) * (0.48 + 0.85 * foam_body) * (0.45 + 0.55 * f_cluster)), 0.0, 1.0);
@@ -9545,8 +9642,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let carve_spray_col = vec3<f32>(0.99, 0.98, 0.96) * (amb * 0.76 + sky_hemi * 0.46 + sun_col * (0.34 + 0.48 * hg + 0.28 * f_wrap));
     col = mix(col, carve_spray_col, carve_foam_cov);
 
-    // Crisp backlit whitewater "lip teeth" streaks along the throwing crest edge (a_curl > 0.78).
-    let lip_edge = smoothstep(0.78, 0.95, a_curl) * smoothstep(0.32, 0.78, height_frac);
+    // Crisp backlit whitewater "lip teeth" streaks along the throwing crest edge (distance-antialiased).
+    let teeth_aa = smoothstep(68.0, 16.0, dist_m);
+    let lip_edge = smoothstep(0.78, 0.95, a_curl) * smoothstep(0.32, 0.78, height_frac) * teeth_aa;
     let teeth_freq = in.uv_arc.x * 2.85 + sb_fbm2(vec2<f32>(in.uv_arc.x * 0.45, time_s * 0.14)) * 3.6;
     let teeth_comb = pow(max(sin(teeth_freq) * 0.5 + 0.5, 0.0), 3.0)
         * smoothstep(0.28, 0.74, sb_noise2(vec2<f32>(in.uv_arc.x * 4.2, in.uv_arc.y * 16.0 - time_s * 1.4)));
@@ -9690,29 +9788,34 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst: u32) 
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let curtain_act = in.uv_c.z;
     let v = in.uv_c.y;
-    if (curtain_act < 0.10 || v > 0.46) {
-        discard;
-    }
     let z = in.uv_c.x;
     let time_s = u.cam_time.w;
-    let fs = textureSampleLevel(foam_lut, rep_samp, vec2<f32>(z * 0.55, v * 2.2 - time_s * 0.55), 0.0);
-    let spray_noise = sb_noise2(vec2<f32>(z * 8.5, v * 11.0 - time_s * 4.2));
-    let porous = smoothstep(mix(0.32, 0.56, v / 0.46), mix(0.70, 0.88, v / 0.46), fs.a * 0.68 + spray_noise * 0.55);
-    if (porous < 0.04) {
-        discard;
-    }
     let wp = in.world_pos;
+    let dist_cam = length(u.cam_time.xyz - wp);
+    let c_lod = clamp(log2(max(dist_cam * 0.16, 1.0)), 0.0, 4.0);
+    // Smooth porous alpha-blended splash veil (zero hard discard steps or sharp double-contour rings!).
+    let fs = textureSampleLevel(foam_lut, rep_samp, vec2<f32>(z * 0.42, v * 1.8 - time_s * 0.55), c_lod);
+    let streak_lo = sb_fbm2(vec2<f32>(z * 1.9, v * 3.6 - time_s * 1.9));
+    let streak_hi = sb_noise2(vec2<f32>(z * 4.8, v * 8.2 - time_s * 3.4));
+    let dist_aa = smoothstep(85.0, 18.0, dist_cam);
+    let streak_val = fs.b * 0.46 + fs.a * 0.24 + mix(streak_lo, streak_lo * 0.55 + streak_hi * 0.45, dist_aa) * 0.50;
+    let v_norm = clamp(v / 0.50, 0.0, 1.0);
+    let porous = smoothstep(mix(0.28, 0.56, v_norm), mix(0.78, 0.98, v_norm), streak_val);
+
+    let act_fade = smoothstep(0.06, 0.30, curtain_act);
+    let v_fade = smoothstep(0.50, 0.16, v) * smoothstep(0.0, 0.10, v);
+    let near_fade = smoothstep(2.4, 6.0, dist_cam);
+    let far_fade = smoothstep(135.0, 42.0, dist_cam);
+
     let sun_dir = u.sun_dt.xyz;
     let sun_col = u.sun_color_sss.xyz;
     let amb = u.ambient_sea.xyz;
     let V = normalize(u.cam_time.xyz - wp);
     let hg = sb_hg_phase(dot(-V, sun_dir), 0.62);
-    let dist_cam = length(u.cam_time.xyz - wp);
-    let near_fade = smoothstep(2.2, 5.5, dist_cam);
     let aqua = vec3<f32>(0.24, 0.58, 0.52) * (amb * 0.9 + sun_col * (0.40 + hg * 0.65));
     let white = vec3<f32>(0.98, 0.97, 0.94) * (amb * 0.95 + sun_col * (0.36 + hg * 0.62));
-    let col = mix(aqua, white, smoothstep(0.04, 0.30, v));
-    let alpha = clamp(porous * curtain_act * near_fade * smoothstep(0.45, 0.14, v) * smoothstep(0.0, 0.08, v) * 0.34, 0.0, 0.34);
+    let col = mix(aqua, white, smoothstep(0.04, 0.32, v));
+    let alpha = clamp(porous * act_fade * v_fade * near_fade * far_fade * 0.26, 0.0, 0.26);
     return vec4<f32>(col, alpha);
 }
 "#;
@@ -9751,39 +9854,47 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst: u32) 
     let r0 = sb_hash21(vec2<f32>(seed, 3.1));
     let r1 = sb_hash21(vec2<f32>(seed, 9.7));
     let wave_h = max(seg.crest_h.w, 0.35);
-    let size = clamp(wave_h * mix(0.24, 0.52, r0), 0.24, 0.98);
-    let fwd = seg.dir_meta.xy;
+    let fwd = normalize(select(vec2<f32>(1.0, 0.0), seg.dir_meta.xy, length(seg.dir_meta.xy) > 1e-4));
     let side = vec2<f32>(-fwd.y, fwd.x);
-    let base = seg.crest_h.xz + fwd * (wave_h * mix(0.84, 1.72, f32(sub) / 5.0)) + side * (r1 - 0.5) * seg.dir_meta.z * 0.95;
-    let center = vec3<f32>(base.x, u.ambient_sea.w + size * mix(0.16, 0.44, r0), base.y);
+    let band = sub / 3u;
+    let layer = sub % 3u;
+    let seg_w = max(seg.dir_meta.z, 1.5);
+    let fwd_off = mix(1.06, 1.82, f32(band) / 2.0) * wave_h + (r0 - 0.5) * 0.22 * wave_h;
+    let base = seg.crest_h.xz + fwd * fwd_off + side * (r1 - 0.5) * seg_w * 0.88;
+    let cam_xz = vec2<f32>(u.cam_time.x - base.x, u.cam_time.z - base.y);
+    let v_xz = normalize(select(vec2<f32>(1.0, 0.0), cam_xz, length(cam_xz) > 1e-4));
+    let side_on = sqrt(max(1.0 - pow(dot(v_xz, side), 2.0), 0.0));
+    let half_w = mix(clamp(wave_h * 0.46, 0.55, 0.92), clamp(max(seg_w * 0.94, wave_h * 0.88), 1.45, 2.75), side_on);
+    let half_h = clamp(wave_h * mix(0.20, 0.34, f32(layer) / 2.0), 0.26, 0.56);
+    let center = vec3<f32>(base.x, u.ambient_sea.w + half_h * mix(0.14, 0.42, f32(layer) / 2.0), base.y);
     let right = vec3<f32>(u.view[0][0], u.view[1][0], u.view[2][0]);
     let up = vec3<f32>(u.view[0][1], u.view[1][1], u.view[2][1]);
-    let wp = center + right * (q.x * size * 1.25) + up * (q.y * size * 0.88);
+    let wp = center + right * (q.x * half_w) + up * (q.y * half_h);
     var out: VsOut;
     out.world_pos = wp;
     out.pos = u.view_proj * vec4<f32>(wp, 1.0);
     out.quad_uv = q;
-    out.roller_meta = vec4<f32>(seg.dir_meta.w, seg.hydro_meta.x, seed, size);
+    out.roller_meta = vec4<f32>(seg.dir_meta.w, seg.hydro_meta.x, seed, half_h);
     return out;
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let q = in.quad_uv;
-    let r2 = dot(q, q);
-    if (r2 > 0.98) {
+    let bp = vec2<f32>(in.world_pos.x * 0.72 + in.world_pos.z * 0.52, in.world_pos.y * 1.15 - u.cam_time.w * 0.42);
+    let cauli = sb_fbm2(bp) * 0.68 + sb_noise2(bp * 2.3) * 0.36;
+    let env_x = smoothstep(1.0, 0.38, abs(q.x));
+    let arch = 1.0 - q.x * q.x * 0.34;
+    let crest_h = (0.16 + 0.68 * cauli) * arch;
+    let env_y = smoothstep(-1.0, -0.68, q.y) * smoothstep(crest_h + 0.22, crest_h - 0.14, q.y);
+    let alpha_mask = smoothstep(0.18, 0.52, env_x * env_y * (0.64 + 0.58 * cauli));
+    if (alpha_mask < 0.03) {
         discard;
     }
-    let bp = q * 2.8 + vec2<f32>(in.roller_meta.z, u.cam_time.w * 0.72);
-    let cauli = sb_fbm2(bp) * 0.72 + sb_noise2(bp * 2.3) * 0.34;
-    let alpha_mask = smoothstep(0.32, 0.62, cauli * (1.0 - r2 * 0.65));
-    if (alpha_mask < 0.04) {
-        discard;
-    }
-    let puff_n = normalize(vec3<f32>(q.x * 0.75, q.y * 0.75 + 0.45, sqrt(max(1.0 - r2, 0.05))));
-    let wrap = clamp((dot(puff_n, u.sun_dt.xyz) + 0.55) / 1.55, 0.0, 1.0);
-    let base = mix(vec3<f32>(0.50, 0.60, 0.67), vec3<f32>(0.98, 0.96, 0.93), wrap);
-    let lit = base * (u.ambient_sea.xyz * 0.88 + u.sun_color_sss.xyz * (0.18 + 0.48 * wrap));
+    let puff_n = normalize(vec3<f32>(q.x * 0.25, q.y * 0.65 + 0.55, 0.62));
+    let wrap = clamp((dot(puff_n, u.sun_dt.xyz) + 0.45) / 1.45, 0.0, 1.0);
+    let base = mix(vec3<f32>(0.32, 0.46, 0.60), vec3<f32>(1.02, 0.99, 0.95), wrap);
+    let lit = base * (u.ambient_sea.xyz * 0.80 + u.sun_color_sss.xyz * (0.16 + 0.56 * wrap));
     return vec4<f32>(lit, clamp(alpha_mask * 0.92, 0.0, 0.94));
 }
 "#;
@@ -9815,91 +9926,141 @@ struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) quad_uv: vec2<f32>,
     @location(1) world_pos: vec3<f32>,
-    @location(2) roller_meta: vec4<f32>, // curl_phase, depth_m, seed, size_m
+    @location(2) roller_meta: vec4<f32>, // curl_phase, depth_m, seed, half_h
+    @location(3) axis_meta: vec4<f32>,   // tangent_xz.xy, fwd_xz.xy
 };
 
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst: u32) -> VsOut {
     let seg = breaker_segs[inst];
-    let sub = vid / 6u;
+    let sub = vid / 6u; // 0..8: 3 staggered layers x 3 cross-shore bands
     let quad = array<vec2<f32>, 6>(
         vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0),
         vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
     );
     let q = quad[vid % 6u];
+    let band = sub / 3u;  // 0 = inner lip slam, 1 = main tumbling bore, 2 = leading horizontal bore skirt
+    let layer = sub % 3u; // 3 staggered overlapping crest sheets per band
     let seed = seg.hydro_meta.w * 43.1 + f32(sub) * 1.91 + f32(inst) * 0.37;
     let r0 = sb_hash21(vec2<f32>(seed, 3.1));
     let r1 = sb_hash21(vec2<f32>(seed, 9.7));
+    let r2 = sb_hash21(vec2<f32>(seed, 17.3));
     let wave_h = max(seg.crest_h.w, 0.35);
-    let size = clamp(wave_h * mix(0.22, 0.46, r0), 0.22, 0.92);
-    let fwd = seg.dir_meta.xy;
+    let fwd = normalize(select(vec2<f32>(1.0, 0.0), seg.dir_meta.xy, length(seg.dir_meta.xy) > 1e-4));
     let side = vec2<f32>(-fwd.y, fwd.x);
-    let base = seg.crest_h.xz + fwd * (wave_h * mix(1.08, 1.88, f32(sub) / 5.0)) + side * (r1 - 0.5) * seg.dir_meta.z * 0.92;
-    let center = vec3<f32>(base.x, u.ambient_sea.w + size * mix(0.10, 0.34, r0), base.y);
-    let right = vec3<f32>(u.view[0][0], u.view[1][0], u.view[2][0]);
-    let up = vec3<f32>(u.view[0][1], u.view[1][1], u.view[2][1]);
-    let wp = center + right * (q.x * size * 1.18) + up * (q.y * size * 0.82);
+    let seg_w = max(seg.dir_meta.z, 1.5);
+
+    // Low, dense, tumbling whitewater bore with adaptive view-angle billboard alignment:
+    // - Beach/hero views (`side_on ≈ 1`): wide ~2.7:1 crest sheets overlapping >= 65% into ONE unbroken bore!
+    // - Down-the-line barrel views (`side_on ≈ 0`): compact soft billows with ZERO edge-on spikes or cards!
+    let is_skirt = band == 2u;
+    let fwd_off = select(
+        mix(1.08, 1.38, f32(band)) * wave_h + (f32(layer) - 1.0) * 0.14 * wave_h + (r0 - 0.5) * 0.16 * wave_h,
+        (1.56 + 0.22 * f32(layer) + (r0 - 0.5) * 0.16) * wave_h,
+        is_skirt,
+    );
+    let side_jitter = (r1 - 0.5) * seg_w * 0.85 + (f32(layer) - 1.0) * seg_w * 0.26;
+    let base = seg.crest_h.xz + fwd * fwd_off + side * side_jitter;
+
+    let to_cam_xz = vec2<f32>(u.cam_time.x - base.x, u.cam_time.z - base.y);
+    let v_xz = normalize(select(vec2<f32>(1.0, 0.0), to_cam_xz, length(to_cam_xz) > 1e-4));
+    let side_on = sqrt(max(1.0 - pow(dot(v_xz, side), 2.0), 0.0));
+
+    let wide_along = clamp(max(seg_w * mix(1.05, 1.36, r0), wave_h * mix(0.88, 1.24, r1)), 1.9, 3.3);
+    let narrow_along = clamp(wave_h * mix(0.36, 0.58, r0), 0.55, 1.15);
+    let along_span = mix(narrow_along, wide_along, side_on);
+    let vert_span = select(
+        clamp(wave_h * mix(0.20, 0.34, r2 * 0.65 + f32(layer) * 0.18), 0.26, 0.58),
+        clamp(wave_h * mix(0.14, 0.24, r0), 0.18, 0.38),
+        is_skirt,
+    );
+    let base_y = select(
+        u.ambient_sea.w + vert_span * mix(0.14, 0.44, r2 * 0.55 + f32(layer) * 0.20),
+        u.ambient_sea.w + vert_span * 0.14,
+        is_skirt,
+    );
+    let center = vec3<f32>(base.x, base_y, base.y);
+    let cam_right = vec3<f32>(u.view[0][0], u.view[1][0], u.view[2][0]);
+    let cam_up = vec3<f32>(u.view[0][1], u.view[1][1], u.view[2][1]);
+    // Pure camera-aligned billboard axes keep every view silky smooth — zero edge-on card artifacts!
+    let up_axis = normalize(mix(vec3<f32>(0.0, 1.0, 0.0), cam_up, 0.35));
+    let wp = center + cam_right * (q.x * along_span) + up_axis * (q.y * vert_span);
 
     var out: VsOut;
     out.world_pos = wp;
     out.pos = u.view_proj * vec4<f32>(wp, 1.0);
     out.quad_uv = q;
-    out.roller_meta = vec4<f32>(seg.dir_meta.w, seg.hydro_meta.x, seed, size);
+    out.roller_meta = vec4<f32>(seg.dir_meta.w, seg.hydro_meta.x, seed, vert_span);
+    out.axis_meta = vec4<f32>(side.x, side.y, fwd.x, fwd.y);
     return out;
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let q = in.quad_uv;
-    let r2 = dot(q, q);
-    if (r2 > 0.98) {
-        discard;
-    }
-    // Dense billowing cumulus cauliflower whitewater puffs (NO Voronoi spiderweb strings across the barrel mouth!).
-    let bp = q * 2.25 + vec2<f32>(in.roller_meta.z, u.cam_time.w * 0.48);
-    let puff_lo = sb_fbm2(bp);
-    let puff_hi = sb_fbm2(bp * 2.35 + vec2<f32>(3.7, -1.9));
-    let dx_p = sb_fbm2(bp + vec2<f32>(0.14, 0.0)) - puff_lo;
-    let dy_p = sb_fbm2(bp + vec2<f32>(0.0, 0.14)) - puff_lo;
-    let dome = (1.0 - r2 * 0.92);
-    let cauli = dome * (0.58 + 0.62 * puff_lo + 0.28 * puff_hi);
-    let alpha_mask = smoothstep(0.32, 0.54, cauli);
+    let wp = in.world_pos;
+    let time_s = u.cam_time.w;
+    let dist_cam = length(u.cam_time.xyz - wp);
+    // Isotropic world-space boiling foam billows (no vertical streak striations!).
+    let along_coord = dot(wp.xz, in.axis_meta.xy);
+    let cross_coord = dot(wp.xz, in.axis_meta.zw);
+    let bp = vec2<f32>(along_coord * 0.78 + cross_coord * 0.35, wp.y * 1.18 - time_s * 0.36);
+    let f_lod = clamp(log2(max(dist_cam * 0.22, 1.0)), 0.0, 4.0);
+    let fs = textureSampleLevel(foam_lut, rep_samp, vec2<f32>(along_coord * 0.20, cross_coord * 0.24 - time_s * 0.05), f_lod);
+    let s_off = vec2<f32>(in.roller_meta.z * 0.09, 0.0);
+    let puff_lo = sb_fbm2(bp + s_off);
+    let puff_hi = sb_fbm2(bp * 2.25 + vec2<f32>(3.7, -1.9) - s_off * 0.5);
+    let dx_p = sb_fbm2(bp + vec2<f32>(0.11, 0.0) + s_off) - puff_lo;
+    let dy_p = sb_fbm2(bp + vec2<f32>(0.0, 0.11) + s_off) - puff_lo;
+
+    // Soft organic arched bore profile — noisy bottom edge melts seamlessly into water & caustics!
+    let env_x = smoothstep(1.0, 0.34, abs(q.x));
+    let arch = 1.0 - q.x * q.x * 0.30;
+    let bot_edge = -0.96 + puff_lo * 0.36 + (puff_hi - 0.5) * 0.16;
+    let crest_profile = (0.14 + 0.68 * puff_lo + 0.32 * puff_hi + (fs.b - 0.45) * 0.26) * arch;
+    let env_y = smoothstep(bot_edge, bot_edge + 0.48, q.y) * smoothstep(crest_profile + 0.24, crest_profile - 0.18, q.y);
+    let body_density = env_x * env_y * (0.64 + 0.56 * puff_lo + 0.22 * fs.b);
+    let alpha_mask = smoothstep(0.16, 0.52, body_density);
     if (alpha_mask < 0.03) {
         discard;
     }
 
-    let wp = in.world_pos;
     let sun_dir = u.sun_dt.xyz;
     let sun_col = u.sun_color_sss.xyz;
     let amb = u.ambient_sea.xyz;
     let V = normalize(u.cam_time.xyz - wp);
     let back_sss = pow(max(dot(-V, sun_dir), 0.0), 2.8);
 
-    // Sculpted puffy 3D cauliflower normals + wrap diffuse + cool slate cavities + sunlit ivory tops!
-    let puff_n = normalize(vec3<f32>(
-        q.x * 0.80 - dx_p * 3.8,
-        q.y * 0.84 + 0.52 - dy_p * 3.8,
-        sqrt(max(1.0 - r2, 0.05)),
-    ));
-    let wrap = clamp((dot(puff_n, normalize(vec3<f32>(sun_dir.x, max(sun_dir.y, 0.35), sun_dir.z * 0.6 + 0.4))) + 0.48) / 1.48, 0.0, 1.0);
-    let depth_m = in.roller_meta.y;
-    let shallow_sand = sb_sstep(0.95, 0.25, depth_m) * u.jerlov_churn.w * smoothstep(0.30, -0.58, q.y);
-    let cool_cavity = vec3<f32>(0.42, 0.53, 0.62);
-    let warm_ivory = vec3<f32>(1.0, 0.98, 0.94);
-    let sand_churn = vec3<f32>(0.68, 0.50, 0.28);
-    let pure_col = mix(cool_cavity, warm_ivory, clamp(0.18 + 0.82 * wrap * (0.65 + 0.35 * puff_hi), 0.0, 1.0));
-    let base_col = mix(pure_col, sand_churn, shallow_sand * 0.82);
-    let sky_hemi = sb_sample_sky_lut(puff_n, sky_lut, sky_samp);
-    let lit = base_col * (amb * 0.50 + sky_hemi * 0.34 + sun_col * (0.14 + 0.52 * wrap + back_sss * 0.32));
+    // Sculpted churning 3D billows: cool blue-slate underside shadows + crisp sunlit ivory crests!
+    let bore_fwd = vec3<f32>(in.axis_meta.z, 0.0, in.axis_meta.w);
+    let bore_side = vec3<f32>(in.axis_meta.x, 0.0, in.axis_meta.y);
+    let puff_n = normalize(
+        bore_fwd * (0.48 + (puff_hi - 0.5) * 0.42)
+        + vec3<f32>(0.0, clamp(q.y * 1.05 + 0.54, -0.20, 1.25) - dy_p * 4.6, 0.0)
+        + bore_side * (-dx_p * 4.6)
+    );
+    let sun_lift = normalize(vec3<f32>(sun_dir.x, max(sun_dir.y, 0.32), sun_dir.z * 0.65 + 0.35));
+    let wrap = clamp((dot(puff_n, sun_lift) + 0.38) / 1.38, 0.0, 1.0);
+    let crest_lit = smoothstep(-0.42, 0.58, q.y + (puff_hi - 0.5) * 0.42);
 
-    let dist_cam = length(u.cam_time.xyz - wp);
+    let depth_m = in.roller_meta.y;
+    let shallow_sand = sb_sstep(0.85, 0.20, depth_m) * u.jerlov_churn.w * smoothstep(0.20, -0.72, q.y);
+    let cool_underside = vec3<f32>(0.30, 0.44, 0.58);
+    let warm_ivory = vec3<f32>(1.04, 1.00, 0.95);
+    let sand_churn = vec3<f32>(0.68, 0.50, 0.28);
+    let shade_t = clamp(0.10 + 0.90 * wrap * (0.46 + 0.54 * crest_lit) * (0.64 + 0.36 * puff_hi), 0.0, 1.0);
+    let pure_col = mix(cool_underside, warm_ivory, shade_t);
+    let base_col = mix(pure_col, sand_churn, shallow_sand * 0.78);
+    let sky_hemi = sb_sample_sky_lut(puff_n, sky_lut, sky_samp);
+    let lit = base_col * (amb * 0.44 + sky_hemi * 0.32 + sun_col * (0.10 + 0.62 * shade_t + back_sss * 0.30 * crest_lit));
+
     let vp_size = u.viewport_planes.xy;
     let scene_dist = sb_linear_view_depth(vec2<i32>(in.pos.xy), refract_depth_tex, u.inv_view_proj, vp_size, u.cam_time.xyz);
-    let water_fade = smoothstep(u.ambient_sea.w - 0.04, u.ambient_sea.w + 0.16, wp.y);
-    let soft_water = smoothstep(0.0, max(in.roller_meta.w * 0.55, 0.22), scene_dist - dist_cam + 0.10) * water_fade;
-    // Keep the close-up barrel mouth crystal clear and unobstructed!
-    let near_fade = smoothstep(2.6, 6.2, dist_cam);
-    let alpha = clamp(alpha_mask * soft_water * near_fade * smoothstep(0.10, 0.34, in.roller_meta.x) * 0.94, 0.0, 0.94);
+    let water_fade = smoothstep(u.ambient_sea.w - 0.04, u.ambient_sea.w + 0.12, wp.y);
+    let soft_water = smoothstep(0.0, max(in.roller_meta.w * 0.55, 0.20), scene_dist - dist_cam + 0.12) * water_fade;
+    // Keep foreground barrel mouth & cutback lens 100% crisp and unobstructed!
+    let near_fade = smoothstep(3.4, 7.2, dist_cam);
+    let alpha = clamp(alpha_mask * soft_water * near_fade * smoothstep(0.10, 0.32, in.roller_meta.x) * 0.90, 0.0, 0.90);
     return vec4<f32>(lit, alpha);
 }
 "#;
@@ -10227,7 +10388,9 @@ fn ffx_rcas_hdr(p: vec2<i32>, max_p: vec2<i32>) -> vec3<f32> {
     let hit_min = min(mn4L, eL) / max(4.0 * mx4L, 1e-5);
     let hit_max = (1.0 - max(mx4L, eL)) / min(4.0 * mn4L - 4.0, -1e-5);
     let lobe = max(-hit_min, hit_max);
-    let w = max(-0.25, min(lobe, 0.0)) * 0.62;
+    let rcas_sharpness = 0.45;
+    let rcas_limit = 0.18;
+    let w = max(-rcas_limit, min(lobe, 0.0)) * rcas_sharpness;
     let out_k = (w * (b + d + f + h) + e) / (4.0 * w + 1.0);
     return rcas_decompress(out_k);
 }
