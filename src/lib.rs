@@ -57,7 +57,10 @@ pub mod waterfall;
 #[cfg(feature = "world")]
 pub mod world;
 
-pub use buoyancy::{FloatingRigidBody, FluidTubeSample, FluidTubeSampler};
+pub use buoyancy::{
+    FloatingRigidBody, FluidTubeSample, FluidTubeSampler, SurfRiderInput, SurfboardConfig,
+    SurfboardState, TubeRideTelemetry, step_surfboard_on_tube,
+};
 pub use error::{f16_bits_to_f32, FeelSpecKnob, NeptuneCapabilities, NeptuneDevice, NeptuneError};
 
 #[cfg(test)]
@@ -148,10 +151,11 @@ pub use ocean::{IfftOceanConfig, IfftOceanGpu};
 pub use ocean_render::{InfiniteOceanCamera, InfiniteOceanConfig, InfiniteOceanRenderer};
 #[cfg(feature = "ocean")]
 pub use shorebreak::{
-    BathymetrySample, GpuBreakerSegment, ShorebreakCamera, ShorebreakConfig, ShorebreakField,
-    ShorebreakLipSegment, ShorebreakRibbonGpu, ShorebreakSceneRenderer, ShorebreakSwashMap,
-    ShorebreakWaveTrain, SpindriftSprayGpu, TubeQueryResult, WAVE_RESPONSE_CARDS,
-    WaterImpactSlot, WaveResponseCard, WaveZone,
+    BathymetrySample, BreakerTypeKind, GpuBreakerSegment, IrribarrenProfile, ShorebreakCamera,
+    ShorebreakConfig, ShorebreakField, ShorebreakLipSegment, ShorebreakRibbonGpu,
+    ShorebreakSceneRenderer, ShorebreakSwashMap, ShorebreakSwellCoupling, ShorebreakWaveTrain,
+    SpindriftSprayGpu, TubeQueryResult, WAVE_RESPONSE_CARDS, WaterImpactSlot, WaveResponseCard,
+    WaveZone, classify_irribarren_breaker,
 };
 #[cfg(feature = "particles")]
 pub use particles::{

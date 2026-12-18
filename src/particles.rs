@@ -1219,8 +1219,24 @@ fn spawn_particle_at_emitter_cpu(
     let u_tier = hash_unit(s4 ^ 0xA511_E9B3);
     let u_rad = hash_unit(s4 ^ 0x63D8_3595);
 
+    let u_split = hash_unit(s0 ^ 0x9E37_79B9);
+    let is_surf_roller = emitter.flags[0] == FluidEmitterKind::SurfRoller as u32;
     let use_primary = u0 <= emitter.size_life_bias[3].clamp(0.0, 1.0);
-    let raw_kind = if use_primary {
+    let raw_kind = if is_surf_roller {
+        if u_split < 0.30 {
+            FluidParticleKind::SurfFoam as u32
+        } else if u_split < 0.45 {
+            FluidParticleKind::WaterfallMist as u32
+        } else if u_split < 0.70 {
+            FluidParticleKind::CrestSpray as u32
+        } else if u_split < 0.85 {
+            FluidParticleKind::PlungeSpray as u32
+        } else if u_split < 0.94 {
+            FluidParticleKind::SurfFoam as u32
+        } else {
+            FluidParticleKind::WaterfallMist as u32
+        }
+    } else if use_primary {
         emitter.flags[1]
     } else {
         emitter.flags[2]
@@ -1253,16 +1269,21 @@ fn spawn_particle_at_emitter_cpu(
         (u4 - 0.5) * 0.25
     };
 
+    let pos_y_raw = if is_surf_roller && u_split >= 0.85 {
+        water_level_y + 0.04 + 0.42 * u4
+    } else {
+        (emitter.origin_radius[1]
+            + emitter.extent_spread[1] * line_t
+            + y_jitter
+            + emitter.dir_speed[1] * along_offset)
+            .max(water_level_y + 0.02)
+    };
     let pos = [
         emitter.origin_radius[0]
             + emitter.extent_spread[0] * line_t
             + cos_a * rad
             + emitter.dir_speed[0] * along_offset,
-        (emitter.origin_radius[1]
-            + emitter.extent_spread[1] * line_t
-            + y_jitter
-            + emitter.dir_speed[1] * along_offset)
-            .max(water_level_y + 0.02),
+        pos_y_raw,
         emitter.origin_radius[2]
             + emitter.extent_spread[2] * line_t
             + sin_a * rad
@@ -1298,6 +1319,36 @@ fn spawn_particle_at_emitter_cpu(
                     cos_a * base_speed * radial_mult,
                     base_speed.abs() * (0.65 + 0.78 * u2),
                     sin_a * base_speed * radial_mult,
+                ]
+            }
+        }
+        3 => {
+            // SurfRoller: deterministic split into offshore-sheared spindrift, ballistic droplet arcs, & shallow bore plumes
+            let len_xz = emitter.dir_speed[0].hypot(emitter.dir_speed[2]);
+            let (shore_x, shore_z) = if len_xz > 1e-4 {
+                (emitter.dir_speed[0] / len_xz, emitter.dir_speed[2] / len_xz)
+            } else {
+                (-1.0, 0.0)
+            };
+            if u_split < 0.45 {
+                let sea_spd = 1.35 + 2.15 * u4;
+                [
+                    -shore_x * sea_spd + cos_a * 0.65,
+                    0.85 + 1.55 * u2,
+                    -shore_z * sea_spd + sin_a * 0.65,
+                ]
+            } else if u_split < 0.85 {
+                let arc_spd = base_speed.max(3.4) * (1.10 + 0.55 * u4);
+                [
+                    shore_x * arc_spd + cos_a * 0.95,
+                    (emitter.dir_speed[1] * arc_spd).max(1.8) + 1.8 * u2,
+                    shore_z * arc_spd + sin_a * 0.95,
+                ]
+            } else {
+                [
+                    shore_x * (base_speed * 0.65) + cos_a * 0.90,
+                    0.45 + 1.15 * u2,
+                    shore_z * (base_speed * 0.65) + sin_a * 0.90,
                 ]
             }
         }
@@ -1343,7 +1394,7 @@ fn spawn_particle_at_emitter_cpu(
         min_life + (max_life - min_life) * u3
     };
 
-    let (base_size, color_alpha) = match kind {
+    let (base_size, mut color_alpha) = match kind {
         FluidParticleKind::WaterfallMist => (
             (emitter.size_life_bias[0] * (1.15 + 1.15 * u2)).clamp(0.42, 1.25),
             [0.91, 0.94, 0.98, 0.25],
@@ -1354,11 +1405,11 @@ fn spawn_particle_at_emitter_cpu(
         ),
         FluidParticleKind::SurfFoam => (
             emitter.size_life_bias[0] * (0.85 + 0.65 * u2),
-            [0.95, 0.98, 1.0, 0.42],
+            [0.92, 0.98, 1.0, 0.42],
         ),
         FluidParticleKind::CrestSpray => (
             (emitter.size_life_bias[0] * 0.68 * (0.65 + 0.55 * u2)).max(0.045),
-            [0.92, 0.96, 1.0, 0.28],
+            [0.92, 0.98, 1.0, 0.28],
         ),
         FluidParticleKind::WadeSplash => (
             (emitter.size_life_bias[0] * (0.85 + 0.55 * u2)).max(0.035),
@@ -1369,6 +1420,20 @@ fn spawn_particle_at_emitter_cpu(
             [0.95, 0.98, 1.0, 0.36],
         ),
     };
+
+    if is_surf_roller {
+        let h_surf = (pos[1] - water_level_y).max(0.0);
+        let raw_low = 1.0 - ((h_surf - 0.35) / 0.90).clamp(0.0, 1.0);
+        let smooth_low = raw_low * raw_low * (3.0 - 2.0 * raw_low);
+        let shallow_t = if u_split >= 0.85 {
+            smooth_low.max(0.82)
+        } else {
+            smooth_low
+        };
+        color_alpha[0] = 0.92 + (0.95 - 0.92) * shallow_t;
+        color_alpha[1] = 0.98 + (0.90 - 0.98) * shallow_t;
+        color_alpha[2] = 1.0 + (0.80 - 1.0) * shallow_t;
+    }
 
     FluidParticle::new(pos, vel, base_size, color_alpha, kind, emitter_idx, s4, life)
 }
@@ -1980,6 +2045,7 @@ const FLAG_IMPACTED_WATER: u32 = 65536u;   // 1 << 16
 const FLAG_ALIVE: u32 = 131072u;           // 1 << 17
 const FLAG_IMPACTED_LEDGE: u32 = 262144u;  // 1 << 18
 const FLAG_WEBER_BROKEN: u32 = 524288u;    // 1 << 19
+const FLAG_SHALLOW_BORE: u32 = 1048576u;   // 1 << 20
 const AERATION_SHIFT: u32 = 24u;
 const AERATION_KEEP_MASK: u32 = 16777215u; // 0x00FFFFFF
 const LIFE_MS_MASK: u32 = 65535u;          // 0xFFFF
@@ -2099,7 +2165,7 @@ fn respawn_particle(idx: u32, old_seed: u32) -> FluidParticle {
     let e_count = u.counts.y;
     let water_y = u.sim_params.w;
 
-    let s0 = wang_hash(old_seed ^ (idx * 1664525u + u.counts.z * 1013904223u));
+    let s0 = wang_hash(old_seed ^ (idx * 747796405u + u.counts.z * 1013904223u + 2891336453u));
     let s_emit = wang_hash(s0 ^ 1357913579u);
     let s1 = wang_hash(s0 ^ 2654435761u);
     let s2 = wang_hash(s1 ^ 2246822519u);
@@ -2117,8 +2183,25 @@ fn respawn_particle(idx: u32, old_seed: u32) -> FluidParticle {
     let u_tier = rand01(wang_hash(s4 ^ 2769398195u));
     let u_rad = rand01(wang_hash(s4 ^ 1675113877u));
 
+    let u_split = rand01(wang_hash(s0 ^ 2654435761u));
+    let is_surf_roller = em.flags.x == EMIT_SURF_ROLLER;
     let use_primary = u0 <= clamp(em.size_life_bias.w, 0.0, 1.0);
-    let kind = select(em.flags.z, em.flags.y, use_primary);
+    var kind = select(em.flags.z, em.flags.y, use_primary);
+    if (is_surf_roller) {
+        if (u_split < 0.30) {
+            kind = KIND_SURF_FOAM;
+        } else if (u_split < 0.45) {
+            kind = KIND_MIST;
+        } else if (u_split < 0.70) {
+            kind = KIND_CREST_SPRAY;
+        } else if (u_split < 0.85) {
+            kind = KIND_PLUNGE_SPRAY;
+        } else if (u_split < 0.94) {
+            kind = KIND_SURF_FOAM;
+        } else {
+            kind = KIND_MIST;
+        }
+    }
 
     let angle = u1 * TAU;
     let cos_a = cos(angle);
@@ -2145,7 +2228,7 @@ fn respawn_particle(idx: u32, old_seed: u32) -> FluidParticle {
         is_plunge_boil && kind == KIND_MIST
     );
 
-    let spawn_pos = vec3<f32>(
+    var spawn_pos = vec3<f32>(
         em.origin_radius.x + em.extent_spread.x * line_t + cos_a * rad + em.dir_speed.x * along_offset,
         max(
             em.origin_radius.y + em.extent_spread.y * line_t + y_jitter + em.dir_speed.y * along_offset,
@@ -2153,6 +2236,9 @@ fn respawn_particle(idx: u32, old_seed: u32) -> FluidParticle {
         ),
         em.origin_radius.z + em.extent_spread.z * line_t + sin_a * rad + em.dir_speed.z * along_offset
     );
+    if (is_surf_roller && u_split >= 0.85) {
+        spawn_pos.y = water_y + 0.04 + 0.42 * u4;
+    }
 
     var base_speed = em.dir_speed.w + (u4 - 0.5) * 2.0 * em.extent_spread.w;
     if (em.flags.x == EMIT_WATERFALL_SHEET_STREAM) {
@@ -2181,6 +2267,36 @@ fn respawn_particle(idx: u32, old_seed: u32) -> FluidParticle {
                 cos_a * base_speed * radial_mult,
                 abs(base_speed) * (0.65 + 0.78 * u2),
                 sin_a * base_speed * radial_mult
+            );
+        }
+    } else if (is_surf_roller) {
+        let shore_xz = safe_normalize_2d(em.dir_speed.xz, vec2<f32>(-1.0, 0.0));
+        let seaward_xz = -shore_xz;
+        let surf_tan = vec2<f32>(-shore_xz.y, shore_xz.x);
+        let wind = u.wind_curl.xyz;
+        if (u_split < 0.45) {
+            // 1. Offshore-wind sheared crest spindrift blown seaward along -lip_normal + wind
+            let sea_spd = 1.35 + 2.15 * u4;
+            let tan_spd = (u2 - 0.5) * 1.15;
+            spawn_vel = vec3<f32>(
+                seaward_xz.x * sea_spd + wind.x * 0.85 + surf_tan.x * tan_spd,
+                0.85 + 1.55 * u2 + max(wind.y, 0.0) * 0.40,
+                seaward_xz.y * sea_spd + wind.z * 0.85 + surf_tan.y * tan_spd,
+            );
+        } else if (u_split < 0.85) {
+            // 2. Crisp ballistic droplet arcs ahead of pitching lip
+            let arc_spd = max(base_speed, 3.4) * (1.10 + 0.55 * u4);
+            spawn_vel = vec3<f32>(
+                shore_xz.x * arc_spd + cos_a * 0.95,
+                max(em.dir_speed.y * arc_spd, 1.8) + 1.8 * u2,
+                shore_xz.y * arc_spd + sin_a * 0.95,
+            );
+        } else {
+            // 3. Shallow sand-churned bore plumes
+            spawn_vel = vec3<f32>(
+                shore_xz.x * (base_speed * 0.65) + cos_a * 0.90,
+                0.45 + 1.15 * u2,
+                shore_xz.y * (base_speed * 0.65) + sin_a * 0.90,
             );
         }
     } else if (em.flags.x == EMIT_WADE_SPLASH) {
@@ -2242,11 +2358,25 @@ fn respawn_particle(idx: u32, old_seed: u32) -> FluidParticle {
         col = vec4<f32>(0.93, 0.97, 1.0, 0.42);
     }
 
+    var flags_word = life_ms | FLAG_ALIVE;
+    if (is_surf_roller) {
+        let h_surf = max(spawn_pos.y - water_y, 0.0);
+        let low_t = 1.0 - smoothstep(0.35, 1.25, h_surf);
+        let shallow_t = select(low_t, max(0.82, low_t), u_split >= 0.85);
+        col = vec4<f32>(
+            mix(vec3<f32>(0.92, 0.98, 1.0), vec3<f32>(0.95, 0.90, 0.80), shallow_t),
+            col.w,
+        );
+        if (shallow_t > 0.35) {
+            flags_word = flags_word | FLAG_SHALLOW_BORE;
+        }
+    }
+
     return FluidParticle(
         vec4<f32>(spawn_pos, 0.0),
         vec4<f32>(spawn_vel, size_m),
         col,
-        vec4<u32>(kind, e_idx, s4, life_ms | FLAG_ALIVE)
+        vec4<u32>(kind, e_idx, s4, flags_word)
     );
 }
 
@@ -2408,7 +2538,7 @@ fn spawn_swe_cell_particle(
 }
 
 fn try_respawn_from_swe(idx: u32, old_seed: u32) -> SweRespawnResult {
-    var s = wang_hash(old_seed ^ (idx * 1664525u + u.counts.z * 1013904223u));
+    var s = wang_hash(old_seed ^ (idx * 747796405u + u.counts.z * 1013904223u + 2891336453u));
     let n_steep = min(swe_spawn_table.steep_count, 256u);
     if (n_steep > 0u) {
         let slot = s % n_steep;
@@ -2482,7 +2612,7 @@ fn respawn_from_lip_segments(idx: u32, old_seed: u32, n_lips: u32) -> FluidParti
     let elapsed_t = u.sim_params.y;
     let water_y = u.sim_params.w;
 
-    var s = wang_hash(old_seed ^ (idx * 1664525u + u.counts.z * 1013904223u));
+    var s = wang_hash(old_seed ^ (idx * 747796405u + u.counts.z * 1013904223u + 2891336453u));
     var best_idx = 0u;
     var best_pulse = 1.0;
     var w_sum = 0.0;
@@ -2526,11 +2656,108 @@ fn respawn_from_lip_segments(idx: u32, old_seed: u32, n_lips: u32) -> FluidParti
     let v0_dir = safe_normalize_wgsl(v0, vec3<f32>(out_xz.x, -0.2, out_xz.y));
     let burst_along = (u2 * 0.45 + 0.15 * best_pulse) * max(crest_h, 0.25);
 
-    let spawn_pos = vec3<f32>(
+    let spawn_pos_base = vec3<f32>(
         seg.pos_q.x + tan_xz.x * lat_off + v0_dir.x * burst_along,
         max(seg.pos_q.y + (u3 - 0.5) * crest_h * 0.55 + v0_dir.y * burst_along, water_y + 0.03),
         seg.pos_q.z + tan_xz.y * lat_off + v0_dir.z * burst_along,
     );
+    let h_above_water = seg.pos_q.y - water_y;
+    let is_wave_lip = (seg.vel_tau.y > 0.02 && h_above_water < 8.0)
+        || (h_above_water < 4.2 && seg.vel_tau.y >= -0.005 && crest_h < 0.85);
+
+    if (is_wave_lip) {
+        let wind = u.wind_curl.xyz;
+        let seaward_xz = -out_xz;
+        let u_split = rand01(wang_hash(s5 ^ 2654435761u));
+        let lat_vel = (u5 - 0.5) * (0.65 + 0.85 * best_pulse);
+
+        var spawn_pos = spawn_pos_base;
+        var spawn_vel = v0;
+        var kind = KIND_SURF_FOAM;
+        var size_m = 0.18;
+        var alpha_v = 0.40;
+        var life_s = clamp(1.1 + 1.2 * u3, 0.75, 3.2);
+
+        if (u_split < 0.45) {
+            // 1. Offshore-wind sheared crest spindrift blown seaward along -lip_normal + wind
+            let shear_spd = 1.45 + 2.25 * u4 + 0.35 * length(v0.xz);
+            spawn_vel = vec3<f32>(
+                seaward_xz.x * shear_spd + wind.x * 0.90 + tan_xz.x * lat_vel,
+                0.75 + 1.55 * u3 + max(wind.y, 0.0) * 0.40,
+                seaward_xz.y * shear_spd + wind.z * 0.90 + tan_xz.y * lat_vel,
+            );
+            if (u_split < 0.30) {
+                kind = KIND_SURF_FOAM;
+                size_m = clamp(0.14 + 0.16 * u4, 0.12, 0.34);
+                alpha_v = 0.42;
+                life_s = clamp(1.1 + 1.2 * u3, 0.75, 3.0);
+            } else {
+                kind = KIND_MIST;
+                size_m = clamp(0.38 + 0.48 * u4, 0.34, 0.95);
+                alpha_v = 0.24;
+                life_s = clamp(1.4 + 1.5 * u3, 1.0, 4.2);
+            }
+        } else if (u_split < 0.85) {
+            // 2. Crisp ballistic droplet arcs undergoing Weber breakup
+            let out_spd = max(length(v0.xz), 3.6) * (1.20 + 0.65 * u4 + 0.25 * best_pulse);
+            let up_spd = max(v0.y, 1.4) + 1.85 * u3 + 0.65 * best_pulse;
+            spawn_vel = vec3<f32>(
+                out_xz.x * out_spd + tan_xz.x * lat_vel * 1.3,
+                up_spd,
+                out_xz.y * out_spd + tan_xz.y * lat_vel * 1.3,
+            );
+            if (u_split < 0.70) {
+                kind = KIND_CREST_SPRAY;
+                size_m = clamp(0.085 + 0.11 * u4, 0.075, 0.21);
+                alpha_v = 0.32;
+            } else {
+                kind = KIND_PLUNGE_SPRAY;
+                size_m = clamp(0.095 + 0.12 * u4, 0.085, 0.23);
+                alpha_v = 0.36;
+            }
+            life_s = clamp(max(seg.vel_tau.w, 0.45) * (1.10 + 0.45 * u3), 0.55, 2.8);
+        } else {
+            // 3. Shallow sand-churned bore plumes
+            spawn_pos.y = water_y + 0.05 + 0.38 * u3;
+            let bore_spd = max(length(v0.xz), 2.2) * (0.55 + 0.45 * u4);
+            spawn_vel = vec3<f32>(
+                out_xz.x * bore_spd + tan_xz.x * lat_vel,
+                0.42 + 1.10 * u3,
+                out_xz.y * bore_spd + tan_xz.y * lat_vel,
+            );
+            if (u_split < 0.94) {
+                kind = KIND_SURF_FOAM;
+                size_m = clamp(0.16 + 0.18 * u4, 0.14, 0.38);
+                alpha_v = 0.44;
+                life_s = clamp(1.0 + 1.1 * u3, 0.7, 2.8);
+            } else {
+                kind = KIND_MIST;
+                size_m = clamp(0.36 + 0.45 * u4, 0.32, 0.92);
+                alpha_v = 0.23;
+                life_s = clamp(1.3 + 1.4 * u3, 0.9, 3.8);
+            }
+        }
+
+        let thin_t = 1.0 - smoothstep(0.14, 0.36, crest_h);
+        let low_t = 1.0 - smoothstep(0.55, 1.65, h_above_water);
+        var shallow_sand_t = clamp(max(thin_t * 0.85, low_t), 0.0, 1.0);
+        if (u_split >= 0.85) {
+            shallow_sand_t = max(shallow_sand_t, 0.82);
+        }
+        let wave_rgb = mix(vec3<f32>(0.92, 0.98, 1.0), vec3<f32>(0.95, 0.90, 0.80), shallow_sand_t);
+        var wave_flags = clamp(u32(round(life_s * 1000.0)), 100u, 65000u) | FLAG_ALIVE;
+        if (shallow_sand_t > 0.35) {
+            wave_flags = wave_flags | FLAG_SHALLOW_BORE;
+        }
+        return FluidParticle(
+            vec4<f32>(spawn_pos, 0.0),
+            vec4<f32>(spawn_vel, size_m),
+            vec4<f32>(wave_rgb, alpha_v),
+            vec4<u32>(kind, 0u, s5, wave_flags),
+        );
+    }
+
+    let spawn_pos = spawn_pos_base;
 
     let speed_mod = 0.85 + 0.36 * best_pulse + (u4 - 0.5) * 0.26;
     let lat_vel = (u5 - 0.5) * (0.45 + 0.70 * best_pulse);
@@ -2735,17 +2962,18 @@ fn step_fluid_particle_cell(idx: u32, allow_swe: bool) -> bool {
                 acc = vec3<f32>(0.0, gravity, 0.0) + curl_raw * (curl_amp * 0.16);
                 drag_rate = droplet_drag;
             } else if (kind == KIND_SURF_FOAM) {
-                acc = vec3<f32>(0.0, gravity * 0.72, 0.0) + curl_raw * (curl_amp * 0.62);
-                drag_rate = mix(droplet_drag, mist_drag, 0.45);
+                acc = vec3<f32>(0.0, gravity * 0.58 + 0.45 * (1.0 - age_norm), 0.0) + curl_raw * (curl_amp * 0.78);
+                drag_rate = mix(droplet_drag, mist_drag, 0.55);
             } else if (kind == KIND_CREST_SPRAY) {
-                acc = vec3<f32>(0.0, gravity * 0.45, 0.0) + curl_raw * (curl_amp * 0.78);
-                drag_rate = mix(droplet_drag, mist_drag, 0.72);
+                acc = vec3<f32>(0.0, gravity * 0.78, 0.0) + curl_raw * (curl_amp * 0.58);
+                drag_rate = mix(droplet_drag, mist_drag, 0.35);
             } else {
                 // KIND_WADE_SPLASH
                 acc = vec3<f32>(0.0, gravity, 0.0) + curl_raw * (curl_amp * 0.12);
                 drag_rate = droplet_drag;
             }
 
+            var swe_shallow_t = 0.0;
             // 2. Analytic exponential aerodynamic drag relative to ambient wind field + optional SWE drift.
             if (swe_enabled) {
                 let swe_w = max(swe_u.dims_flags.x, 1u);
@@ -2771,6 +2999,9 @@ fn step_fluid_particle_cell(idx: u32, allow_swe: bool) -> bool {
                     let ic = swe_cell_idx(ix, iy, swe_w, swe_h);
                     let st = swe_vel_state[ic];
                     if (st.z > 0.5) {
+                        if (st.z < 140.0) {
+                            swe_shallow_t = 1.0 - smoothstep(25.0, 140.0, st.z);
+                        }
                         let surf_y = swe_u.params.x - swe_ground_cm[ic] * 0.01 + max(st.z, 0.0) * 0.01;
                         let prox = 1.0 - smoothstep(0.0, 8.0, max(pos.y - surf_y, 0.0));
                         let raw_flow_xz = select(vec2<f32>(st.x, st.y), vec2<f32>(st.y, -st.x), u_along_neg_z);
@@ -2808,15 +3039,16 @@ fn step_fluid_particle_cell(idx: u32, allow_swe: bool) -> bool {
             let v_rel_sq = dot(v_rel_air, v_rel_air);
             let weber = (1.225 * v_rel_sq * max(2.0 * size_m, 0.01)) / 0.0728;
             let we_crit = max(lip_air_u.params.x, 1.0);
-            if ((kind == KIND_WATERFALL_STREAM || kind == KIND_PLUNGE_SPRAY || kind == KIND_WADE_SPLASH)
+            if ((kind == KIND_WATERFALL_STREAM || kind == KIND_PLUNGE_SPRAY || kind == KIND_WADE_SPLASH || kind == KIND_CREST_SPRAY)
                 && weber > we_crit) {
                 let we_excess = sqrt(max(weber - we_crit, 0.0));
                 aeration = clamp(aeration + we_excess * 0.032 * dt, 0.0, 1.0);
-                if (kind == KIND_WATERFALL_STREAM || kind == KIND_PLUNGE_SPRAY) {
-                    let r_eq = clamp((we_crit * 0.0728) / max(2.0 * 1.225 * v_rel_sq, 0.1), 0.045, 0.30);
+                if (kind == KIND_WATERFALL_STREAM || kind == KIND_PLUNGE_SPRAY || kind == KIND_CREST_SPRAY) {
+                    let min_eq_r = select(0.045, 0.035, kind == KIND_CREST_SPRAY);
+                    let r_eq = clamp((we_crit * 0.0728) / max(2.0 * 1.225 * v_rel_sq, 0.1), min_eq_r, 0.30);
                     if (size_m > r_eq) {
                         let breakup_rate = clamp(we_excess * 0.055, 0.0, 2.8);
-                        size_m = max(mix(r_eq, size_m, exp(-breakup_rate * dt)), 0.055);
+                        size_m = max(mix(r_eq, size_m, exp(-breakup_rate * dt)), select(0.055, 0.040, kind == KIND_CREST_SPRAY));
                     }
                     if (kind == KIND_WATERFALL_STREAM && aeration > 0.72 && weber > 75.0 && age_norm > 0.30) {
                         let s_we = wang_hash(seed ^ 1928374651u);
@@ -2834,6 +3066,19 @@ fn step_fluid_particle_cell(idx: u32, allow_swe: bool) -> bool {
                                 size_m = clamp(size_m * 0.68, 0.055, 0.20);
                                 vel = vel + vec3<f32>(cos(ang_we) * 1.9, (h_we - 0.35) * 2.1, sin(ang_we) * 1.9);
                             }
+                        }
+                    } else if ((kind == KIND_CREST_SPRAY || kind == KIND_PLUNGE_SPRAY)
+                        && (flags_life & FLAG_WEBER_BROKEN) == 0u
+                        && weber > we_crit * 2.2
+                        && age_norm > 0.08) {
+                        let s_we = wang_hash(seed ^ 1928374651u);
+                        let p_break = clamp(we_excess * 0.35 * dt, 0.0, 0.45);
+                        if (rand01(s_we) < p_break) {
+                            let h_we = rand01(wang_hash(s_we ^ 2654435761u));
+                            let ang_we = rand01(wang_hash(s_we ^ 2246822519u)) * TAU;
+                            flags_life = flags_life | FLAG_WEBER_BROKEN;
+                            size_m = clamp(size_m * (0.58 + 0.18 * h_we), 0.038, 0.18);
+                            vel = vel + vec3<f32>(cos(ang_we) * 1.35, (h_we - 0.30) * 1.4, sin(ang_we) * 1.35);
                         }
                     }
                 }
@@ -3041,6 +3286,23 @@ fn step_fluid_particle_cell(idx: u32, allow_swe: bool) -> bool {
                         vel.y = impact_vy * restitution * 0.25;
                         vel.x = vel.x * 0.85 + radial_xz.x * impact_radial_expand * 0.55;
                         vel.z = vel.z * 0.85 + radial_xz.y * impact_radial_expand * 0.55;
+                        let is_surf_em = u.counts.y > 0u && emitters[e_idx].flags.x == EMIT_SURF_ROLLER;
+                        let em_low_t = select(
+                            0.0,
+                            1.0 - smoothstep(0.45, 1.35, max(emitters[e_idx].origin_radius.y - water_y, 0.0)),
+                            is_surf_em,
+                        );
+                        let flag_shallow_t = select(0.0, 0.90, (flags_life & FLAG_SHALLOW_BORE) != 0u);
+                        let shallow_impact_t = clamp(max(flag_shallow_t, max(swe_shallow_t, em_low_t)), 0.0, 1.0);
+                        if (shallow_impact_t > 0.35) {
+                            flags_life = flags_life | FLAG_SHALLOW_BORE;
+                        }
+                        let bore_rgb = mix(
+                            vec3<f32>(0.92, 0.98, 1.0),
+                            vec3<f32>(0.95, 0.90, 0.80),
+                            shallow_impact_t,
+                        );
+                        p.color_alpha = vec4<f32>(bore_rgb, p.color_alpha.w);
                     } else {
                         vel.y = impact_vy * restitution * 0.65 + 0.35 * u_jit;
                         vel.x = vel.x * 0.80 + radial_xz.x * impact_radial_expand * 0.45;
@@ -3060,9 +3322,19 @@ fn step_fluid_particle_cell(idx: u32, allow_swe: bool) -> bool {
                 // Softer plunge-mist density so lower rocks & whitewater pool stay visible through light vapor.
                 let wisp_alpha = 0.23 + 0.09 * (1.0 - mist_tier);
                 alpha = clamp(curve * wisp_alpha, 0.0, 0.45);
-                p.color_alpha.x = 0.91;
-                p.color_alpha.y = 0.94;
-                p.color_alpha.z = 0.98;
+                if ((flags_life & FLAG_SHALLOW_BORE) != 0u) {
+                    p.color_alpha.x = 0.95;
+                    p.color_alpha.y = 0.90;
+                    p.color_alpha.z = 0.80;
+                } else if (u.counts.y > 0u && emitters[e_idx].flags.x == EMIT_SURF_ROLLER) {
+                    p.color_alpha.x = 0.92;
+                    p.color_alpha.y = 0.98;
+                    p.color_alpha.z = 1.0;
+                } else {
+                    p.color_alpha.x = 0.91;
+                    p.color_alpha.y = 0.94;
+                    p.color_alpha.z = 0.98;
+                }
             } else if (kind == KIND_WATERFALL_STREAM) {
                 size_m = clamp(size_m + select(0.0, 0.04 * dt, aeration < 0.20), 0.05, 0.42);
                 let fade_in = smoothstep(0.0, 0.05, final_age_norm);
@@ -3082,12 +3354,12 @@ fn step_fluid_particle_cell(idx: u32, allow_swe: bool) -> bool {
                     alpha,
                 );
             } else if (kind == KIND_SURF_FOAM) {
-                size_m = clamp(size_m + 0.04 * dt, 0.08, 0.36);
+                size_m = clamp(size_m + 0.085 * dt, 0.08, 0.46);
                 let fade_in = smoothstep(0.0, 0.08, final_age_norm);
                 let fade_out = 1.0 - smoothstep(0.48, 1.0, final_age_norm);
                 alpha = clamp(fade_in * fade_out * 0.48, 0.0, 0.56);
             } else if (kind == KIND_CREST_SPRAY) {
-                size_m = clamp(size_m + 0.04 * dt, 0.045, 0.22);
+                size_m = clamp(size_m + 0.04 * dt, 0.040, 0.22);
                 let fade_in = smoothstep(0.0, 0.12, final_age_norm);
                 let fade_out = 1.0 - smoothstep(0.42, 1.0, final_age_norm);
                 alpha = clamp(fade_in * fade_out * 0.30, 0.0, 0.34);
@@ -3419,6 +3691,7 @@ const KIND_WATERFALL_STREAM: u32 = 4u;
 const KIND_CREST_SPRAY: u32 = 5u;
 
 const FLAG_ALIVE: u32 = 131072u; // 1 << 17
+const FLAG_WEBER_BROKEN: u32 = 524288u; // 1 << 19
 const LIFE_MS_MASK: u32 = 65535u; // 0xFFFF
 const PI: f32 = 3.14159265;
 const TAU: f32 = 6.2831853;
@@ -3431,7 +3704,7 @@ struct FluidParticleVertexOut {
     @location(3) sun_local: vec3<f32>,
     @location(4) scatter_meta: vec4<f32>, // [cos_forward, sun_elev, speed_norm, age_s]
     @location(5) height_meta: vec2<f32>,  // [center_height_above_water, pixel_height_above_water]
-    @location(6) @interpolate(flat) kind_seed: vec2<u32>,
+    @location(6) @interpolate(flat) kind_seed: vec3<u32>,
     @location(7) world_pos: vec3<f32>,
     @location(8) life_meta: vec2<f32>,    // [age_norm, stretch_factor]
     @location(9) axis_x: vec3<f32>,
@@ -3549,6 +3822,13 @@ fn hg_phase(cos_theta: f32, g: f32) -> f32 {
     return (1.0 - g2) / (4.0 * PI * denom * sqrt(denom));
 }
 
+fn ggx_ndf(n_dot_h: f32, roughness: f32) -> f32 {
+    let a = max(roughness * roughness, 0.004);
+    let a2 = a * a;
+    let d = (n_dot_h * n_dot_h) * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * d * d, 1e-5);
+}
+
 fn sample_directional_shadow(world_pos: vec3<f32>) -> f32 {
     if (shadow_u.shadow_params.x < 0.5) {
         return 1.0;
@@ -3593,7 +3873,7 @@ fn vs_fluid_particle(
             vec3<f32>(0.0, 1.0, 0.0),
             vec4<f32>(0.0),
             vec2<f32>(0.0),
-            vec2<u32>(0u, 0u),
+            vec3<u32>(0u, 0u, 0u),
             vec3<f32>(0.0),
             vec2<f32>(0.0),
             vec3<f32>(1.0, 0.0, 0.0),
@@ -3612,7 +3892,7 @@ fn vs_fluid_particle(
             vec3<f32>(0.0, 1.0, 0.0),
             vec4<f32>(0.0),
             vec2<f32>(0.0),
-            vec2<u32>(0u, 0u),
+            vec3<u32>(0u, 0u, 0u),
             vec3<f32>(0.0),
             vec2<f32>(0.0),
             vec3<f32>(1.0, 0.0, 0.0),
@@ -3633,7 +3913,7 @@ fn vs_fluid_particle(
             vec3<f32>(0.0, 1.0, 0.0),
             vec4<f32>(0.0),
             vec2<f32>(0.0),
-            vec2<u32>(0u, 0u),
+            vec3<u32>(0u, 0u, 0u),
             vec3<f32>(0.0),
             vec2<f32>(0.0),
             vec3<f32>(1.0, 0.0, 0.0),
@@ -3825,7 +4105,7 @@ fn vs_fluid_particle(
         sun_local,
         vec4<f32>(cos_forward, sun_dir.y, speed_norm, age_s),
         height_meta,
-        vec2<u32>(kind, seed),
+        vec3<u32>(kind, seed, p.kind_seed.w),
         world_pos,
         vec2<f32>(age_norm, stretch_factor),
         axis_x,
@@ -3990,8 +4270,9 @@ fn fs_fluid_particle(in: FluidParticleVertexOut) -> @location(0) vec4<f32> {
         out_alpha = op * soft_depth_fade;
         premul_rgb = lit_rgb * out_alpha;
     } else if (kind == KIND_SURF_FOAM || kind == KIND_CREST_SPRAY) {
-        // Mode 3: M_SplashFlipbook / Splash_0 + frothy aerated river rapids whitewater wisps & fine ocean spindrift.
+        // Mode 3: M_SplashFlipbook / Splash_0 + porous coastal surf foam bursts & GGX-glinting crest droplets.
         let is_crest = kind == KIND_CREST_SPRAY;
+        let is_weber_broken = (in.kind_seed.z & FLAG_WEBER_BROKEN) != 0u;
         let frame_f = clamp(age_norm * 7.0, 0.0, 6.999);
         let f0 = u32(floor(frame_f));
         let f1 = min(f0 + 1u, 7u);
@@ -4002,17 +4283,6 @@ fn fs_fluid_particle(in: FluidParticleVertexOut) -> @location(0) vec4<f32> {
             0.5 - in.local_uv.y * 0.5,
         );
         let r = sqrt(max(r2, 1e-6));
-        let radial_soft = exp(-r2 * select(1.45, 1.90, is_crest))
-            * smoothstep(select(0.98, 0.96, is_crest), select(0.26, 0.18, is_crest), r);
-        let edge_fade = smoothstep(0.0, 0.10, local01.x)
-            * smoothstep(1.0, 0.90, local01.x)
-            * smoothstep(0.0, 0.10, local01.y)
-            * smoothstep(1.0, 0.90, local01.y)
-            * smoothstep(select(0.98, 0.96, is_crest), select(0.26, 0.18, is_crest), r);
-        if (edge_fade <= 0.001) {
-            discard;
-        }
-
         let wisp_uv = in.rot_uv * 2.0 + seed_off + vec2<f32>(0.0, -age_s * 0.40);
         let froth_fbm = fbm3_render(wisp_uv);
         var froth_tex = froth_fbm;
@@ -4027,6 +4297,26 @@ fn fs_fluid_particle(in: FluidParticleVertexOut) -> @location(0) vec4<f32> {
             froth_tex = mix(froth_fbm, tex_luma, 0.42);
         }
 
+        // Softer porous edge breakup on SurfFoam bursts (multi-scale lacy cellular pores)
+        let porous_fg = fbm3_grad_render(wisp_uv * 2.15 + vec2<f32>(3.7, 8.1));
+        let porous_cells = smoothstep(0.18, 0.80, froth_tex * 0.62 + porous_fg.x * 0.38);
+        let r_porous = clamp(
+            r + (0.46 - porous_cells) * select(0.13, 0.05, is_crest) * (0.45 + 0.55 * age_norm),
+            0.0,
+            1.15,
+        );
+        let radial_soft = exp(-r_porous * r_porous * select(1.45, 1.90, is_crest))
+            * smoothstep(select(0.98, 0.96, is_crest), select(0.24, 0.18, is_crest), r_porous);
+        let edge_fade = smoothstep(0.0, 0.10, local01.x)
+            * smoothstep(1.0, 0.90, local01.x)
+            * smoothstep(0.0, 0.10, local01.y)
+            * smoothstep(1.0, 0.90, local01.y)
+            * smoothstep(select(0.98, 0.96, is_crest), select(0.24, 0.18, is_crest), r_porous)
+            * smoothstep(0.99, 0.72, r);
+        if (edge_fade <= 0.001) {
+            discard;
+        }
+
         var sp_rgb = vec3<f32>(0.5, 0.5, 1.0);
         var sp_a = 0.0;
         if (has_real_splash) {
@@ -4038,9 +4328,9 @@ fn fs_fluid_particle(in: FluidParticleVertexOut) -> @location(0) vec4<f32> {
             let sp = mix(s0, s1, frac_f);
             sp_rgb = sp.rgb;
             let froth_mod = smoothstep(0.14, 0.78, froth_tex * 0.75 + 0.25);
-            let froth_erode = smoothstep(0.16, 0.80, froth_tex * 0.75 + 0.25);
+            let froth_erode = smoothstep(0.16, 0.80, porous_cells * 0.65 + froth_tex * 0.35);
             let surf_fill = select(
-                mix(sp.a * (0.52 + 0.48 * froth_erode), radial_soft * froth_erode * 0.88, 0.40),
+                mix(sp.a * (0.50 + 0.50 * froth_erode), radial_soft * froth_erode * 0.86, 0.44),
                 max(sp.a, radial_soft * froth_mod * 0.68),
                 !is_crest,
             );
@@ -4050,9 +4340,9 @@ fn fs_fluid_particle(in: FluidParticleVertexOut) -> @location(0) vec4<f32> {
             let ring = exp(-pow((r - crown_r) * 3.4, 2.0));
             let core_mist = exp(-r2 * 3.4) * (1.0 - age_norm * 0.55);
             let froth_mod = smoothstep(0.16, 0.76, froth_tex);
-            let froth_erode = smoothstep(0.16, 0.80, froth_tex * 0.75 + 0.25);
-            let surf_raw = clamp((ring * 0.58 + core_mist * 0.58) * (0.38 + 0.62 * froth_mod) * edge_fade, 0.0, 1.0);
-            let crest_raw = clamp((ring * 0.28 + core_mist * 0.72) * (0.32 + 0.68 * froth_erode) * radial_soft * edge_fade, 0.0, 1.0);
+            let froth_erode = smoothstep(0.16, 0.80, porous_cells * 0.65 + froth_tex * 0.35);
+            let surf_raw = clamp((ring * 0.52 + core_mist * 0.60) * (0.34 + 0.66 * froth_erode) * radial_soft * edge_fade, 0.0, 1.0);
+            let crest_raw = clamp((ring * 0.28 + core_mist * 0.72) * (0.32 + 0.68 * froth_mod) * radial_soft * edge_fade, 0.0, 1.0);
             sp_a = select(surf_raw, crest_raw, is_crest);
             let nx_p = in.local_uv.x * 0.65 + (froth_fbm - 0.5) * 0.35;
             let ny_p = in.local_uv.y * 0.65 + (froth_tex - 0.5) * 0.35;
@@ -4064,6 +4354,22 @@ fn fs_fluid_particle(in: FluidParticleVertexOut) -> @location(0) vec4<f32> {
             vec3<f32>(sp_rgb.x * 2.0 - 1.0, sp_rgb.y * 2.0 - 1.0, max(sp_rgb.z * 2.0 - 1.0, 0.15)),
             vec3<f32>(0.0, 0.0, 1.0),
         );
+        // Sharp GGX micro-glint highlights on CrestSpray droplets + subtle porous foam micro-facets
+        let droplet_micro = fbm3_grad_render(wisp_uv * 3.4 + vec2<f32>(11.2, 5.4));
+        let n_micro = safe_normalize(
+            n_tan + vec3<f32>(droplet_micro.y, droplet_micro.z, 0.0) * select(0.28, 0.58, is_crest),
+            n_tan,
+        );
+        let half_vec_flip = safe_normalize(sun_local + vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 0.0, 1.0));
+        let ndh_flip = max(dot(n_micro, half_vec_flip), 0.0);
+        let ggx_flip = clamp(ggx_ndf(ndh_flip, select(0.26, 0.09, is_crest)), 0.0, 18.0);
+        let fresnel_flip = 0.02 + 0.98 * pow(clamp(1.0 - max(n_micro.z, 0.0), 0.0, 1.0), 5.0);
+        let twinkle_phase = rand01_render(seed ^ 918273645u) * TAU + age_s * 13.5;
+        let twinkle = 0.55 + 0.85 * pow(0.5 + 0.5 * sin(twinkle_phase), 2.5);
+        let weber_glint_boost = select(1.0, 1.48, is_weber_broken);
+        let glint_flip = sun_warm
+            * (ggx_flip * fresnel_flip * twinkle * weber_glint_boost * select(0.04, 0.22, is_crest) * (0.25 + 0.75 * sun_vis));
+
         let sun_scatter = clamp(pow(max(dot(n_tan, sun_local) + 0.12, 0.0), 12.0), 0.0, 1.0);
         let flip_depth_fade = select(
             1.0,
@@ -4076,9 +4382,9 @@ fn fs_fluid_particle(in: FluidParticleVertexOut) -> @location(0) vec4<f32> {
         let warm_flip = mix(sun_warm, vec3<f32>(1.56, 1.60, 1.66) * day, 0.40)
             * (1.0 + sun_scatter * 0.55 + backlit_pow4 * 0.25);
         let lit_mix = clamp(wrap_ndl * 0.65 + 0.22, 0.0, 1.0) * (0.20 + 0.80 * sun_vis);
-        let flip_rgb = vec3<f32>(0.94, 0.98, 1.0) * base_mod * mix(cool_flip, warm_flip, lit_mix);
+        let flip_rgb = in.color_alpha.rgb * base_mod * mix(cool_flip, warm_flip, lit_mix) + glint_flip;
 
-        let raw_op = sp_a * clamp(sun_scatter * 0.45 + flip_depth_fade, 0.0, 1.30);
+        let raw_op = sp_a * clamp(sun_scatter * 0.45 * flip_depth_fade + flip_depth_fade, 0.0, 1.30);
         out_alpha = select(
             clamp(in.color_alpha.a * raw_op * 0.54, 0.0, 0.50),
             clamp(in.color_alpha.a * raw_op * 0.78, 0.0, 0.34),
@@ -4184,12 +4490,15 @@ fn fs_fluid_particle(in: FluidParticleVertexOut) -> @location(0) vec4<f32> {
         let raw_alpha = clamp(base_a * spray_shape * head_aa * tail_fade * stream_env * sheet_tear_alpha, 0.0, 1.0);
         let drop_opacity = clamp(pow(raw_alpha, 1.15) * 1.15, 0.0, 1.0);
 
+        let is_weber_drop = (in.kind_seed.z & FLAG_WEBER_BROKEN) != 0u;
         let ndl = clamp(dot(n_drop, sun_local) * 0.50 + 0.50, 0.0, 1.0);
         let fresnel_edge = pow(clamp(1.0 - n_drop.z, 0.0, 1.0), 2.0);
         let half_vec = safe_normalize(sun_local + vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 0.0, 1.0));
-        let spec_glint = pow(max(dot(n_drop, half_vec), 0.0), 20.0);
+        let ndh_drop = max(dot(n_drop, half_vec), 0.0);
+        let spec_glint = pow(ndh_drop, 20.0) + clamp(ggx_ndf(ndh_drop, 0.10), 0.0, 14.0) * 0.12;
         let glint_seed = rand01_render(seed ^ 918273645u);
-        let sparkle_boost = 0.65 + 0.90 * pow(glint_seed, 2.2);
+        let drop_twinkle = 0.70 + 0.65 * pow(0.5 + 0.5 * sin(glint_seed * TAU + age_s * 12.5), 2.0);
+        let sparkle_boost = (0.65 + 0.90 * pow(glint_seed, 2.2)) * select(1.0, 1.35 * drop_twinkle, is_weber_drop);
 
         // Luminous airy sky-white / pale mist-blue shadow bounce (eliminates stiff dark-grey needles over whitewater!)
         let sky_shadow = mix(vec3<f32>(0.50, 0.64, 0.80) * day, vec3<f32>(0.74, 0.84, 0.95) * day, 0.65)
@@ -4199,7 +4508,7 @@ fn fs_fluid_particle(in: FluidParticleVertexOut) -> @location(0) vec4<f32> {
         let silver_sun = mix(sun_warm, vec3<f32>(1.62, 1.65, 1.70) * day, 0.46);
         let sunlit_water = silver_sun * (0.90 + scatter_trans * 0.45) * (0.36 + 0.64 * sun_vis);
         let lit_weight = clamp((pow(ndl, 0.85) * 0.68 + scatter_trans * 0.48) * (0.34 + 0.66 * sun_vis), 0.0, 1.0);
-        let body_col = mix(sky_shadow, vec3<f32>(0.98, 0.995, 1.0) * sunlit_water, lit_weight) * sheet_tear_luma;
+        let body_col = mix(sky_shadow, in.color_alpha.rgb * sunlit_water, lit_weight) * sheet_tear_luma;
         let rim_col = mix(
             vec3<f32>(0.74, 0.88, 1.0) * day,
             vec3<f32>(1.24, 1.28, 1.32) * silver_sun,
@@ -9126,6 +9435,225 @@ mod tests {
             solver_sg.uses_subgroups(),
             solver_fb.uses_subgroups(),
             solver_sg.allocated_vram_bytes(),
+        );
+    }
+
+    #[test]
+    fn live_metal_coastal_wave_lip_spindrift_weber_and_bore_tint() {
+        let _gpu_guard = METAL_GPU_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let device_wrap = WgpuRenderDevice::new_or_fallback();
+        let Some((device, queue)) = device_wrap.device().zip(device_wrap.queue()) else {
+            if cfg!(target_os = "macos") {
+                panic!("macOS Metal adapter must execute coastal wave lip test");
+            }
+            return;
+        };
+
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let dead_pool: Vec<FluidParticle> = (0..1024_u32)
+            .map(|i| FluidParticle {
+                pos_age: [0.0; 4],
+                vel_size: [0.0, 0.0, 0.0, 0.1],
+                color_alpha: [0.0; 4],
+                kind_seed: [0, 0, i.wrapping_mul(1_664_525) ^ 0x9E37_79B9, 0],
+            })
+            .collect();
+
+        // 1) Deep-water breaking wave lip (crest_y = 2.4 m above sea_y=0, thick lip crest_depth=0.45 m, shoreward +X)
+        let deep_lip = GpuLipSegment {
+            pos_q: [0.0, 2.4, 0.0, 1.2],
+            vel_tau: [5.5, 0.42, 0.0, 0.75],
+            outward_meta: [1.0, 0.0, 4.0, 0.45],
+        };
+        let mut deep_solver = FluidParticlesGpu::new(
+            device,
+            FluidParticlesConfig {
+                particle_count: 1024,
+                water_level_y: 0.0,
+                wind_velocity: [-2.2, 0.1, 0.0], // offshore wind blowing seaward (-X)
+                droplet_drag: 0.12,
+                respawn_enabled: true,
+                ..FluidParticlesConfig::default()
+            },
+            &[],
+        );
+        deep_solver.upload_particles(queue, &dead_pool);
+        deep_solver.update_lip_segments(queue, &[deep_lip]);
+        deep_solver.step_gpu(device, queue, 1.0 / 60.0);
+        let deep_spawned = deep_solver.readback_particles(device, queue).expect("deep spawned");
+
+        let mut spindrift_seaward = 0_usize;
+        let mut crest_ballistic = 0_usize;
+        let mut cool_turquoise_cnt = 0_usize;
+        for p in &deep_spawned {
+            assert!(p.is_alive());
+            let [vx, _, _] = p.velocity();
+            let [r, _g, b, _a] = p.color_alpha;
+            if (p.kind() == FluidParticleKind::SurfFoam || p.kind() == FluidParticleKind::WaterfallMist)
+                && vx < -0.5
+            {
+                spindrift_seaward += 1;
+            }
+            if (p.kind() == FluidParticleKind::CrestSpray || p.kind() == FluidParticleKind::PlungeSpray)
+                && vx > 2.5
+            {
+                crest_ballistic += 1;
+            }
+            if b > r + 0.04 {
+                cool_turquoise_cnt += 1;
+            }
+        }
+        assert!(
+            spindrift_seaward > 150 && crest_ballistic > 250 && cool_turquoise_cnt > 700,
+            "Deep wave lip must split into seaward spindrift ({spindrift_seaward}), outward ballistic droplets ({crest_ballistic}), and cool turquoise-white tint ({cool_turquoise_cnt}/1024)"
+        );
+
+        // Step 20 substeps and verify ballistic CrestSpray / PlungeSpray arcs undergo Weber-number breakup
+        deep_solver.step_substeps(device, queue, 1.0 / 60.0, 20);
+        let deep_after = deep_solver.readback_particles(device, queue).expect("deep after");
+        let weber_broken_n = deep_after.iter().filter(|p| p.has_weber_broken()).count();
+        assert!(
+            weber_broken_n > 20,
+            "High-speed ballistic coastal droplet arcs must undergo Weber breakup (FLUID_PARTICLE_FLAG_WEBER_BROKEN), got {weber_broken_n}"
+        );
+
+        // 2) Shallow sand-churned bore lip (pos.y = 0.35 m above sea_y=0, thin crest_depth=0.10 m)
+        let shallow_lip = GpuLipSegment {
+            pos_q: [0.0, 0.35, 0.0, 0.65],
+            vel_tau: [3.2, 0.25, 0.0, 0.55],
+            outward_meta: [1.0, 0.0, 4.0, 0.10],
+        };
+        let mut bore_solver = FluidParticlesGpu::new(
+            device,
+            FluidParticlesConfig {
+                particle_count: 1024,
+                water_level_y: 0.0,
+                wind_velocity: [-1.5, 0.0, 0.0],
+                respawn_enabled: true,
+                ..FluidParticlesConfig::default()
+            },
+            &[],
+        );
+        bore_solver.upload_particles(queue, &dead_pool);
+        bore_solver.update_lip_segments(queue, &[shallow_lip]);
+        bore_solver.step_substeps(device, queue, 1.0 / 60.0, 12);
+        let bore_after = bore_solver.readback_particles(device, queue).expect("bore after");
+        let mineral_cream_cnt = bore_after
+            .iter()
+            .filter(|p| p.is_alive() && p.color_alpha[0] > p.color_alpha[2] + 0.06)
+            .count();
+        assert!(
+            mineral_cream_cnt > 700,
+            "Shallow sand-churned bore plumes must tint toward warm sunlit mineral cream [0.95, 0.90, 0.80] (r > b), got {mineral_cream_cnt}/1024"
+        );
+
+        // 3) SurfRoller emitter + GGX micro-glint & porous foam rendering on Metal
+        let surf_em = FluidParticleEmitter::surf_roller(
+            [0.0, 1.6, 0.0],
+            [0.0, 0.0, 4.0],
+            [0.85, 0.52, 0.0],
+            5.2,
+            0.5,
+        );
+        let mut render_solver = FluidParticlesGpu::new(
+            device,
+            FluidParticlesConfig {
+                particle_count: 256,
+                water_level_y: 0.0,
+                wind_velocity: [-1.8, 0.0, 0.0],
+                respawn_enabled: true,
+                ..FluidParticlesConfig::default()
+            },
+            &[surf_em],
+        )
+        .with_render_pipeline(
+            device,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureFormat::Depth32Float,
+        );
+        render_solver.step_substeps(device, queue, 1.0 / 60.0, 10);
+
+        let mut cam = crate::PerspectiveCamera3D::new(bevy_math::Vec3::new(0.0, 2.5, 9.0), 55.0, 1.0);
+        cam.look_at(bevy_math::Vec3::new(0.0, 1.2, 0.0), bevy_math::Vec3::Y);
+        let vp = cam.view_projection_matrix().to_cols_array_2d();
+        let cr = (cam.rotation * bevy_math::Vec3::X).to_array();
+        let cu = (cam.rotation * bevy_math::Vec3::Y).to_array();
+        let tex_size = wgpu::Extent3d {
+            width: 128,
+            height: 128,
+            depth_or_array_layers: 1,
+        };
+        let hdr_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("coastal_test_hdr"),
+            size: tex_size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let hdr_view = hdr_tex.create_view(&Default::default());
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("coastal_test_depth"),
+            size: tex_size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&Default::default());
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("coastal_test_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &hdr_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            render_solver.encode_draw(
+                &mut rp,
+                queue,
+                vp,
+                cr,
+                cu,
+                [0.45, 0.28, -0.85],
+                wgpu::TextureFormat::Rgba16Float,
+                wgpu::TextureFormat::Depth32Float,
+            );
+        }
+        queue.submit(Some(enc.finish()));
+        let px = readback_rgba16f_pixels(device, queue, &hdr_tex, 128, 128);
+        let lit_px = px.iter().filter(|c| c[3] > 0.01).count();
+        let max_lum = px
+            .iter()
+            .filter(|c| c[3] > 0.01)
+            .map(|c| (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / c[3].max(1e-4))
+            .fold(0.0_f32, f32::max);
+        let err = pollster::block_on(scope.pop());
+        assert!(err.is_none(), "Metal validation error: {err:?}");
+        assert!(
+            lit_px > 50 && max_lum > 0.85,
+            "Coastal SurfRoller GGX droplets & porous foam must render brightly: lit_px={lit_px}, max_lum={max_lum:.3}"
         );
     }
 }

@@ -30,7 +30,8 @@ use crate::particles::{
 };
 use crate::shorebreak::{
     MAX_BREAKER_SEGMENTS, ShorebreakConfig, ShorebreakField, ShorebreakRibbonGpu,
-    ShorebreakSwashMap, SpindriftSprayGpu, TubeQueryResult, WaterImpactSlot,
+    ShorebreakSwashMap, ShorebreakSwellCoupling, SpindriftSprayGpu, TubeQueryResult,
+    WaterImpactSlot,
 };
 use crate::ssfr::{FluidSsfrCamera, FluidSsfrConfig, FluidSsfrGpu};
 use crate::surface::{CoastalWaterSample, FluidDomain};
@@ -681,7 +682,7 @@ impl NeptuneWorld {
 
         let acoustics = NeptuneAcousticRing::new(device);
 
-        Ok(Self {
+        let mut world = Self {
             config,
             ocean,
             ocean_renderer,
@@ -709,7 +710,11 @@ impl NeptuneWorld {
             elapsed_time_s: 0.0,
             last_dt_s: 1.0 / 60.0,
             frame_index: 0,
-        })
+        };
+        if world.ocean.is_some() && world.shorebreak.is_some() {
+            world.sync_shorebreak_to_ocean();
+        }
+        Ok(world)
     }
 
     /// Encode one complete simulation step across all enabled Neptune subsystems in physical
@@ -739,6 +744,9 @@ impl NeptuneWorld {
 
         // 1b. Curved-bay Eikonal shorebreak, hysteretic swash, and 4D offshore spindrift
         if let Some(ref mut sb) = self.shorebreak {
+            if sb.config() != &self.config.shorebreak_config {
+                *sb.config_mut() = self.config.shorebreak_config.clone();
+            }
             sb.encode_update(queue, encoder, self.elapsed_time_s, false);
             if self.lip_extractor.is_none()
                 && self.particles.is_some()
@@ -1509,6 +1517,59 @@ impl NeptuneWorld {
     #[inline]
     pub fn shorebreak_mut(&mut self) -> Option<&mut ShorebreakField> {
         self.shorebreak.as_mut()
+    }
+
+    /// Mutably borrow the world's [`ShorebreakConfig`] (synchronized into [`ShorebreakField`] on
+    /// the next [`Self::step`] / [`Self::render`]).
+    #[inline]
+    pub fn shorebreak_config_mut(&mut self) -> &mut ShorebreakConfig {
+        &mut self.config.shorebreak_config
+    }
+
+    /// Couple the live 3-cascade IFFT ocean configuration (`ocean_config`) into the curved-bay
+    /// [`ShorebreakField`] (updating coastal period, wave-train swell scale/direction, and
+    /// offshore spindrift wind), returning the computed [`ShorebreakSwellCoupling`].
+    pub fn sync_shorebreak_to_ocean(&mut self) -> Option<ShorebreakSwellCoupling> {
+        let ocean_cfg = self
+            .ocean
+            .as_ref()
+            .map_or(self.config.ocean_config, |oc| *oc.config());
+        self.config.ocean_config = ocean_cfg;
+        let sb = self.shorebreak.as_mut()?;
+        let coupling = sb.apply_ocean_swell(&ocean_cfg);
+        self.config.shorebreak_config = sb.config().clone();
+        Some(coupling)
+    }
+
+    /// Update the 3-cascade IFFT ocean configuration, rebuild the stationary `h0(k)` spectrum on
+    /// GPU when the ocean solver is active, and automatically couple directional swell into
+    /// [`ShorebreakField`].
+    pub fn set_ocean_config(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        ocean_config: IfftOceanConfig,
+    ) -> Option<ShorebreakSwellCoupling> {
+        self.config.ocean_config = ocean_config;
+        if let Some(ref mut ocean) = self.ocean {
+            ocean.rebuild_h0_spectrum(device, queue, ocean_config);
+            self.config.ocean_config = *ocean.config();
+        }
+        self.sync_shorebreak_to_ocean()
+    }
+
+    /// Inject a high-energy rider rail-carve wake & spray roostertail into the next rotating
+    /// [`WaterImpactSlot`] of [`ShorebreakField`], returning the slot index written.
+    pub fn inject_rider_carve(
+        &mut self,
+        world_xz: [f32; 2],
+        velocity_xz: [f32; 2],
+        rail_angle_rad: f32,
+        spray_intensity: f32,
+    ) -> Option<usize> {
+        self.shorebreak.as_mut().map(|sb| {
+            sb.inject_rider_carve(world_xz, velocity_xz, rail_angle_rad, spray_intensity)
+        })
     }
 
     /// Borrow the hysteretic mirror-wet shorebreak swash map, if enabled.

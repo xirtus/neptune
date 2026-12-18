@@ -1267,6 +1267,560 @@ pub fn step_swimming<S: FluidSurfaceSampler + ?Sized>(
     }
 }
 
+// ============================================================================
+// 5. Surfboard & Barrel-Tube Riding Hydrodynamics
+// ============================================================================
+
+/// Hydrodynamic & rider geometry parameters for a surfboard riding sloped wave faces
+/// and hollow plunging barrels.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SurfboardConfig {
+    /// Board overall length in meters (e.g. `1.83 m` shortboard, `2.80 m` longboard).
+    pub length_m: f32,
+    /// Board beam width in meters (e.g. `0.48 m` shortboard, `0.58 m` longboard).
+    pub width_m: f32,
+    /// Combined board + rider mass in kilograms.
+    pub mass_kg: f32,
+    /// Lateral fin-keel hydrodynamic grip coefficient (`s^-1`) resisting sideslip.
+    pub fin_grip: f32,
+    /// Maximum rail-lean carving yaw rate in `rad/s` at full planing authority.
+    pub rail_turn_rate_rad_s: f32,
+    /// Minimum relative water speed (`m/s`) required to lift onto the hydrodynamic plane.
+    pub planing_speed_mps: f32,
+    /// Peak Bernoulli / venturi air-rush forward acceleration (`m/s^2`) deep inside a hollow barrel.
+    pub tube_boost_mps2: f32,
+    /// Peak turbulent foam-ball surge acceleration (`m/s^2`) when deeply covered (`tube_cover > 0.80`).
+    pub foam_ball_push_mps2: f32,
+    /// Standing rider height above the surfboard deck in meters.
+    pub rider_standing_height_m: f32,
+    /// Deep tube-stance crouched rider height above the surfboard deck in meters.
+    pub rider_crouch_height_m: f32,
+    /// Forward arm-paddling thrust acceleration (`m/s^2`) at low displacement speeds.
+    pub paddle_thrust_mps2: f32,
+    /// Forward hydrodynamic hull drag coefficient while planing.
+    pub hydro_drag: f32,
+}
+
+impl Default for SurfboardConfig {
+    fn default() -> Self {
+        Self::shortboard_pro()
+    }
+}
+
+impl SurfboardConfig {
+    /// High-performance 6'0" thruster shortboard tuned for steep wave faces and hollow barrel tubes.
+    #[must_use]
+    pub fn shortboard_pro() -> Self {
+        Self {
+            length_m: 1.83,
+            width_m: 0.48,
+            mass_kg: 78.0,
+            fin_grip: 6.5,
+            rail_turn_rate_rad_s: 2.8,
+            planing_speed_mps: 3.2,
+            tube_boost_mps2: 4.5,
+            foam_ball_push_mps2: 5.5,
+            rider_standing_height_m: 1.75,
+            rider_crouch_height_m: 0.95,
+            paddle_thrust_mps2: 2.2,
+            hydro_drag: 0.14,
+        }
+    }
+
+    /// Classic 9'2" single-fin longboard cruiser with effortless paddle glide and early planing.
+    #[must_use]
+    pub fn longboard_cruiser() -> Self {
+        Self {
+            length_m: 2.80,
+            width_m: 0.58,
+            mass_kg: 86.0,
+            fin_grip: 8.0,
+            rail_turn_rate_rad_s: 1.45,
+            planing_speed_mps: 2.3,
+            tube_boost_mps2: 3.4,
+            foam_ball_push_mps2: 4.2,
+            rider_standing_height_m: 1.75,
+            rider_crouch_height_m: 1.05,
+            paddle_thrust_mps2: 2.8,
+            hydro_drag: 0.11,
+        }
+    }
+}
+
+/// Per-frame player/AI surfer control input.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SurfRiderInput {
+    /// Rail-to-rail carving lean in `[-1.0, 1.0]` (`-1` left rail, `+1` right rail).
+    pub rail_lean: f32,
+    /// Fore-aft trim weight shift in `[-1.0, 1.0]` (`-1` nose forward drive, `+1` tail stall).
+    pub trim_pitch: f32,
+    /// Barrel-stance crouch tuck in `[0.0, 1.0]` (`0` standing tall, `1` deep tube crouch).
+    pub crouch_tuck: f32,
+    /// Prone paddling effort in `[0.0, 1.0]`.
+    pub paddle: f32,
+    /// Rail-to-rail planing pump effort in `[0.0, 1.0]`.
+    pub pump: f32,
+}
+
+/// Mutable kinematic and tube-scoring state of a surfboard + rider.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SurfboardState {
+    /// World-space surfboard center position (`+Y` up) in meters.
+    pub position: Vec3,
+    /// World-space linear velocity in `m/s`.
+    pub velocity: Vec3,
+    /// Planar heading angle in radians (`0.0` = `+X`, `+PI/2` = `+Z`).
+    pub heading_rad: f32,
+    /// Board roll bank angle in radians.
+    pub roll_rad: f32,
+    /// Board pitch trim angle in radians.
+    pub pitch_rad: f32,
+    /// `true` when moving at or above hydrodynamic planing speed.
+    pub is_planing: bool,
+    /// `true` when cleanly riding inside an open hollow barrel air pocket (`tube_cover > 0.30`).
+    pub is_barreled: bool,
+    /// Cumulative time spent cleanly inside hollow barrels in seconds.
+    pub tube_time_s: f32,
+    /// Cumulative barrel-riding style & depth score.
+    pub tube_score: f32,
+    /// `true` once a lip-crush wipeout has knocked the rider off plane.
+    pub wiped_out: bool,
+}
+
+/// Per-step surfboard & barrel-tube hydrodynamic telemetry, wake injection vectors, and wipeout triggers.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TubeRideTelemetry {
+    /// `true` when the board is planing on the water surface.
+    pub is_planing: bool,
+    /// `true` when cleanly riding inside the hollow barrel air pocket.
+    pub is_barreled: bool,
+    /// Normalized overhanging barrel enclosure coverage in `[0.0, 1.0]`.
+    pub cover_fraction: f32,
+    /// Vertical clearance between the board and the overhanging lip ceiling in meters.
+    pub ceiling_gap_m: f32,
+    /// Instantaneous barrel depth & tightness quality score factor.
+    pub tube_depth_score: f32,
+    /// Forward Bernoulli / air-rush pocket acceleration applied this step in `m/s^2`.
+    pub pocket_speed_boost_mps2: f32,
+    /// Deep-barrel turbulent foam-ball surge acceleration applied this step in `m/s^2`.
+    pub foam_ball_push_mps2: f32,
+    /// Carving rail roostertail spray intensity proportional to `|rail_lean| * speed^2`.
+    pub rail_spray_intensity: f32,
+    /// World XZ wake injection position ready for `ShorebreakField::inject_rider_carve`.
+    pub carve_wake_pos_xz: [f32; 2],
+    /// World XZ wake + rail-spray injection velocity ready for `ShorebreakField::inject_rider_carve`.
+    pub carve_wake_vel_xz: [f32; 2],
+    /// `true` on the step a curling lip-crush wipeout triggers.
+    pub wipeout_triggered: bool,
+    /// Downward & shoreward lip-crush velocity impulse applied upon wipeout (`m/s`).
+    pub wipeout_impulse: Vec3,
+    /// Unit wave-face surface normal sampled beneath the surfboard.
+    pub surface_normal: Vec3,
+}
+
+impl Default for TubeRideTelemetry {
+    fn default() -> Self {
+        Self {
+            is_planing: false,
+            is_barreled: false,
+            cover_fraction: 0.0,
+            ceiling_gap_m: 0.0,
+            tube_depth_score: 0.0,
+            pocket_speed_boost_mps2: 0.0,
+            foam_ball_push_mps2: 0.0,
+            rail_spray_intensity: 0.0,
+            carve_wake_pos_xz: [0.0, 0.0],
+            carve_wake_vel_xz: [0.0, 0.0],
+            wipeout_triggered: false,
+            wipeout_impulse: Vec3::ZERO,
+            surface_normal: Vec3::Y,
+        }
+    }
+}
+
+#[inline]
+fn sanitize_f32(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
+#[inline]
+fn wrap_angle_rad(angle: f32) -> f32 {
+    if !angle.is_finite() {
+        return 0.0;
+    }
+    let tau = 2.0 * PI;
+    let wrapped = (angle + PI).rem_euclid(tau) - PI;
+    if wrapped.is_finite() { wrapped } else { 0.0 }
+}
+
+/// Advance [`SurfboardState`] by `dt` seconds over any combined [`FluidSurfaceSampler`] +
+/// [`FluidTubeSampler`], integrating sloped wave-face gravity projection, anisotropic fin-keel
+/// lateral grip, rail-lean carving roostertails, hollow barrel air-rush boost, deep foam-ball
+/// surge, and crouch-dependent curling lip-crush wipeouts.
+pub fn step_surfboard_on_tube<S: FluidSurfaceSampler + FluidTubeSampler + ?Sized>(
+    cfg: &SurfboardConfig,
+    state: &mut SurfboardState,
+    input: &SurfRiderInput,
+    sampler: &S,
+    time_s: f32,
+    dt: f32,
+) -> TubeRideTelemetry {
+    // Sanitize existing kinematic state so non-finite callers never poison outputs.
+    state.position = sanitize_vec3(state.position, Vec3::ZERO);
+    state.velocity = sanitize_vec3(state.velocity, Vec3::ZERO);
+    state.heading_rad = wrap_angle_rad(state.heading_rad);
+    state.roll_rad = sanitize_f32(state.roll_rad, 0.0).clamp(-1.4, 1.4);
+    state.pitch_rad = sanitize_f32(state.pitch_rad, 0.0).clamp(-1.4, 1.4);
+    state.tube_time_s = sanitize_f32(state.tube_time_s, 0.0).max(0.0);
+    state.tube_score = sanitize_f32(state.tube_score, 0.0).max(0.0);
+
+    let safe_time = sanitize_f32(time_s, 0.0);
+    let surface = sampler.sample_fluid(state.position, safe_time);
+    let tube_opt = sampler.sample_tube(state.position, safe_time);
+
+    let surface_height = sanitize_f32(surface.surface_height, state.position.y);
+    let raw_normal = sanitize_vec3(surface.normal, Vec3::Y);
+    let surface_normal = if raw_normal.length_squared() > 1e-6 {
+        raw_normal.normalize()
+    } else {
+        Vec3::Y
+    };
+    let flow_velocity = sanitize_vec3(surface.flow_velocity, Vec3::ZERO);
+
+    let (cover_fraction, ceiling_gap_m, lip_thickness, is_inside_air_pocket, inner_normal) =
+        if let Some(tube) = tube_opt {
+            let inner = sanitize_vec3(tube.inner_normal, Vec3::NEG_Y);
+            let inner_unit = if inner.length_squared() > 1e-6 {
+                inner.normalize()
+            } else {
+                Vec3::NEG_Y
+            };
+            (
+                sanitize_f32(tube.tube_cover, 0.0).clamp(0.0, 1.0),
+                sanitize_f32(tube.ceiling_gap, 0.0).max(0.0),
+                sanitize_f32(tube.lip_thickness, 0.0).max(0.0),
+                tube.is_inside_air_pocket,
+                inner_unit,
+            )
+        } else {
+            (0.0, 0.0, 0.0, false, Vec3::NEG_Y)
+        };
+
+    // Guard against non-finite time/dt or zero/negative timestep without mutating kinematics.
+    if !time_s.is_finite() || !dt.is_finite() || dt <= 0.0 {
+        return TubeRideTelemetry {
+            is_planing: state.is_planing,
+            is_barreled: state.is_barreled,
+            cover_fraction,
+            ceiling_gap_m,
+            tube_depth_score: 0.0,
+            pocket_speed_boost_mps2: 0.0,
+            foam_ball_push_mps2: 0.0,
+            rail_spray_intensity: 0.0,
+            carve_wake_pos_xz: [state.position.x, state.position.z],
+            carve_wake_vel_xz: [state.velocity.x, state.velocity.z],
+            wipeout_triggered: false,
+            wipeout_impulse: Vec3::ZERO,
+            surface_normal,
+        };
+    }
+
+    let dt_clamped = dt.min(0.1);
+
+    // Sanitize config parameters.
+    let length_m = sanitize_f32(cfg.length_m, 1.83).clamp(0.8, 5.0);
+    let width_m = sanitize_f32(cfg.width_m, 0.48).clamp(0.25, 1.5);
+    let mass_kg = sanitize_f32(cfg.mass_kg, 78.0).clamp(20.0, 250.0);
+    let fin_grip = sanitize_f32(cfg.fin_grip, 6.5).clamp(0.0, 30.0);
+    let rail_turn_rate_rad_s = sanitize_f32(cfg.rail_turn_rate_rad_s, 2.8).clamp(0.0, 12.0);
+    let planing_speed_mps = sanitize_f32(cfg.planing_speed_mps, 3.2).clamp(0.25, 20.0);
+    let tube_boost_mps2 = sanitize_f32(cfg.tube_boost_mps2, 4.5).clamp(0.0, 25.0);
+    let foam_ball_push_mps2 = sanitize_f32(cfg.foam_ball_push_mps2, 5.5).clamp(0.0, 25.0);
+    let rider_standing_h = sanitize_f32(cfg.rider_standing_height_m, 1.75).clamp(0.5, 2.6);
+    let rider_crouch_h = sanitize_f32(cfg.rider_crouch_height_m, 0.95).clamp(0.3, rider_standing_h);
+    let paddle_thrust_mps2 = sanitize_f32(cfg.paddle_thrust_mps2, 2.2).clamp(0.0, 15.0);
+    let hydro_drag = sanitize_f32(cfg.hydro_drag, 0.14).clamp(0.005, 5.0);
+
+    let hull_area = (length_m * width_m).max(0.2);
+    let area_ratio = (hull_area / (1.83 * 0.48)).clamp(0.4, 2.5);
+    let mass_ratio = (mass_kg / 78.0).clamp(0.4, 2.5);
+    let hull_loading = (mass_ratio / area_ratio).clamp(0.5, 2.0);
+
+    // Sanitize rider inputs.
+    let rail_lean = sanitize_f32(input.rail_lean, 0.0).clamp(-1.0, 1.0);
+    let trim_pitch = sanitize_f32(input.trim_pitch, 0.0).clamp(-1.0, 1.0);
+    let crouch_tuck = sanitize_f32(input.crouch_tuck, 0.0).clamp(0.0, 1.0);
+    let paddle = sanitize_f32(input.paddle, 0.0).clamp(0.0, 1.0);
+    let pump = sanitize_f32(input.pump, 0.0).clamp(0.0, 1.0);
+
+    // Build initial heading basis projected onto the sloped wave face.
+    let init_forward_xz = Vec3::new(state.heading_rad.cos(), 0.0, state.heading_rad.sin());
+    let init_forward_surf = {
+        let proj = init_forward_xz - surface_normal * init_forward_xz.dot(surface_normal);
+        if proj.length_squared() > 1e-6 {
+            proj.normalize()
+        } else {
+            init_forward_xz
+        }
+    };
+    let init_right_surf = {
+        let r = init_forward_surf.cross(surface_normal);
+        if r.length_squared() > 1e-6 {
+            r.normalize()
+        } else {
+            Vec3::new(-state.heading_rad.sin(), 0.0, state.heading_rad.cos())
+        }
+    };
+
+    let rel_vel_init = state.velocity - flow_velocity;
+    let v_fwd_init = rel_vel_init.dot(init_forward_surf);
+    let v_lat_init = rel_vel_init.dot(init_right_surf);
+    let water_speed_init = v_fwd_init.hypot(v_lat_init);
+    let planing_factor =
+        ((water_speed_init - 0.65 * planing_speed_mps) / (0.35 * planing_speed_mps)).clamp(0.0, 1.0);
+
+    // Evaluate hollow barrel air-pocket hydrodynamics and lip-crush wipeout clearance.
+    let mut is_barreled = false;
+    let mut pocket_speed_boost_mps2 = 0.0_f32;
+    let mut foam_ball_push = 0.0_f32;
+    let mut tube_depth_score = 0.0_f32;
+    let mut wipeout_triggered = false;
+    let mut wipeout_impulse = Vec3::ZERO;
+
+    let in_barrel = is_inside_air_pocket && cover_fraction > 0.30;
+    if in_barrel && !state.wiped_out {
+        let rider_height = rider_standing_h + (rider_crouch_h - rider_standing_h) * crouch_tuck;
+        if lip_thickness > 0.12 && ceiling_gap_m < rider_height * 0.50 {
+            wipeout_triggered = true;
+            state.wiped_out = true;
+
+            let severity = ((rider_height * 0.50 - ceiling_gap_m) / (rider_height * 0.50).max(0.1))
+                .clamp(0.15, 1.0);
+            let lip_factor = (lip_thickness / 0.25).clamp(0.5, 2.5);
+            let inv_mass_scale = 1.0 / mass_ratio.sqrt();
+
+            // Shoreward horizontal push follows wave-face/lip normal; fallback to flow or heading.
+            let shore_raw = Vec3::new(
+                surface_normal.x + inner_normal.x * 0.5,
+                0.0,
+                surface_normal.z + inner_normal.z * 0.5,
+            );
+            let shore_dir = if shore_raw.length_squared() > 1e-4 {
+                shore_raw.normalize()
+            } else {
+                let flow_xz = Vec3::new(flow_velocity.x, 0.0, flow_velocity.z);
+                if flow_xz.length_squared() > 1e-4 {
+                    flow_xz.normalize()
+                } else {
+                    init_forward_xz
+                }
+            };
+
+            let down_impulse = -(5.5 + 3.5 * severity) * lip_factor * inv_mass_scale;
+            let shore_impulse = 3.5 * lip_factor * inv_mass_scale;
+            wipeout_impulse = Vec3::new(
+                shore_dir.x * shore_impulse,
+                down_impulse,
+                shore_dir.z * shore_impulse,
+            );
+        } else {
+            is_barreled = true;
+            let depth_norm = ((cover_fraction - 0.30) / 0.70).clamp(0.0, 1.0);
+            pocket_speed_boost_mps2 = tube_boost_mps2 * (0.35 + 0.65 * depth_norm);
+
+            if cover_fraction > 0.80 {
+                let foam_depth = ((cover_fraction - 0.80) / 0.20).clamp(0.0, 1.0);
+                foam_ball_push = foam_ball_push_mps2 * (0.25 + 0.75 * foam_depth);
+            }
+
+            let tightness = 1.0 - (ceiling_gap_m / (rider_standing_h * 1.5).max(0.5)).clamp(0.0, 1.0);
+            tube_depth_score = (cover_fraction
+                * (1.0 + 0.5 * depth_norm + 0.5 * tightness)
+                * (1.0 + 0.1 * water_speed_init.min(15.0)))
+            .clamp(0.0, 10.0);
+
+            state.tube_time_s += dt_clamped;
+            state.tube_score += tube_depth_score * 10.0 * dt_clamped;
+        }
+    }
+
+    // Rail-lean carving yaw rate proportional to steering authority.
+    if !state.wiped_out {
+        let steer_authority = (water_speed_init / planing_speed_mps).clamp(0.15, 1.35);
+        let yaw_rate = rail_lean * rail_turn_rate_rad_s * steer_authority;
+        state.heading_rad = wrap_angle_rad(state.heading_rad + yaw_rate * dt_clamped);
+    }
+
+    // Recompute wave-face tangent basis at updated heading so fin grip redirects velocity into carve.
+    let forward_xz = Vec3::new(state.heading_rad.cos(), 0.0, state.heading_rad.sin());
+    let right_xz = Vec3::new(-state.heading_rad.sin(), 0.0, state.heading_rad.cos());
+    let forward_surf = {
+        let proj = forward_xz - surface_normal * forward_xz.dot(surface_normal);
+        if proj.length_squared() > 1e-6 {
+            proj.normalize()
+        } else {
+            forward_xz
+        }
+    };
+    let right_surf = {
+        let r = forward_surf.cross(surface_normal);
+        if r.length_squared() > 1e-6 {
+            r.normalize()
+        } else {
+            right_xz
+        }
+    };
+
+    let v_fwd = rel_vel_init.dot(forward_surf);
+
+    // Project gravity onto the sloped wave face to accelerate down-face.
+    let g_vec = Vec3::new(0.0, -DEFAULT_GRAVITY_M_S2, 0.0);
+    let g_tangent = g_vec - surface_normal * g_vec.dot(surface_normal);
+
+    // Paddle thrust at displacement speed + rail pumping thrust once planing.
+    let paddle_fade = (1.0 - (v_fwd.max(0.0) / (planing_speed_mps * 1.25))).clamp(0.0, 1.0);
+    let paddle_accel = if !state.wiped_out {
+        paddle * paddle_thrust_mps2 * paddle_fade
+    } else {
+        0.0
+    };
+    let pump_accel = if !state.wiped_out {
+        pump * planing_factor * (1.8 + 0.22 * water_speed_init.min(12.0))
+    } else {
+        0.0
+    };
+
+    // Anisotropic forward hull drag: higher wave-making drag below planing, low drag on plane.
+    let stall_drag_mult = 1.0 + trim_pitch.max(0.0) * 0.65 - (-trim_pitch).max(0.0) * 0.12;
+    let carve_drag_mult = 1.0 + 0.35 * rail_lean * rail_lean;
+    let effective_fwd_drag =
+        hydro_drag * (2.8 - 1.8 * planing_factor) * stall_drag_mult * carve_drag_mult;
+    let fwd_drag_accel = -effective_fwd_drag * v_fwd * (1.0 + 0.45 * v_fwd.abs());
+
+    let accel_tangent = if !state.wiped_out {
+        g_tangent
+            + forward_surf
+                * (paddle_accel
+                    + pump_accel
+                    + pocket_speed_boost_mps2
+                    + foam_ball_push
+                    + fwd_drag_accel)
+    } else {
+        g_tangent * 0.35 - rel_vel_init * (1.8 * (1.0 + hydro_drag))
+    };
+
+    if accel_tangent.is_finite() {
+        state.velocity += accel_tangent * dt_clamped;
+    }
+
+    if wipeout_triggered && wipeout_impulse.is_finite() {
+        state.velocity += wipeout_impulse;
+    }
+
+    // Unconditionally stable exponential fin-keel lateral drag resisting sideslip.
+    if !state.wiped_out {
+        let rel_after = state.velocity - flow_velocity;
+        let v_lat_after = rel_after.dot(right_surf);
+        let fin_grip_eff = fin_grip * (0.45 + 0.55 * planing_factor) * (1.0 + 0.35 * rail_lean.abs());
+        let lat_keep = (-fin_grip_eff * dt_clamped).exp();
+        state.velocity -= right_surf * (v_lat_after * (1.0 - lat_keep));
+    }
+
+    // Critically damped wave-surface vertical coupling (tracks slope velocity so drops stay glued).
+    let draft_offset = if state.wiped_out {
+        -0.15 * hull_loading
+    } else {
+        (0.015 + 0.025 * planing_factor) / hull_loading.sqrt()
+    };
+    let target_y = surface_height + draft_offset;
+    if !wipeout_triggered {
+        let err_y = target_y - state.position.y;
+        if err_y > -0.20 {
+            let slope_vy = -((surface_normal.x * state.velocity.x
+                + surface_normal.z * state.velocity.z)
+                / surface_normal.y.max(0.25));
+            let rel_vy = state.velocity.y - slope_vy;
+            let support_gain = if state.wiped_out {
+                18.0
+            } else {
+                45.0 / hull_loading.sqrt()
+            };
+            let damp_gain = if state.wiped_out { 8.0 } else { 12.0 };
+            state.velocity.y += (err_y * support_gain - rel_vy * damp_gain) * dt_clamped;
+        } else {
+            state.velocity.y -= DEFAULT_GRAVITY_M_S2 * dt_clamped;
+        }
+    }
+
+    // Clamp velocity to physical surf limits and integrate position.
+    state.velocity = sanitize_vec3(state.velocity, Vec3::ZERO);
+    let speed_mag = state.velocity.length();
+    if speed_mag > 35.0 {
+        state.velocity *= 35.0 / speed_mag;
+    }
+    state.position = sanitize_vec3(state.position + state.velocity * dt_clamped, state.position);
+
+    // Smoothly align board roll & pitch to wave face slope + rider rail lean & trim.
+    let face_roll = (-right_xz.dot(surface_normal)).atan2(surface_normal.y.max(0.1));
+    let lean_roll = if !state.wiped_out {
+        rail_lean * (0.28 + 0.42 * planing_factor)
+    } else {
+        0.0
+    };
+    let target_roll = (face_roll + lean_roll).clamp(-1.15, 1.15);
+
+    let face_pitch = (-forward_xz.dot(surface_normal)).atan2(surface_normal.y.max(0.1));
+    let trim_offset = if !state.wiped_out {
+        trim_pitch * 0.24 + planing_factor * 0.08
+    } else {
+        -0.25
+    };
+    let target_pitch = (face_pitch + trim_offset).clamp(-1.05, 1.05);
+
+    let att_alpha = 1.0 - (-10.0 * dt_clamped).exp();
+    state.roll_rad = sanitize_f32(state.roll_rad + (target_roll - state.roll_rad) * att_alpha, 0.0);
+    state.pitch_rad = sanitize_f32(state.pitch_rad + (target_pitch - state.pitch_rad) * att_alpha, 0.0);
+
+    // Final planing, roostertail spray, and wake injection telemetry.
+    let final_rel = state.velocity - flow_velocity;
+    let final_water_speed = final_rel.dot(forward_surf).hypot(final_rel.dot(right_surf));
+    let is_planing = !state.wiped_out && final_water_speed >= planing_speed_mps;
+    state.is_planing = is_planing;
+    state.is_barreled = is_barreled;
+
+    let rail_spray_intensity = if !state.wiped_out {
+        (rail_lean.abs() * final_water_speed * final_water_speed * 0.015).clamp(0.0, 2.0)
+    } else {
+        0.0
+    };
+
+    let carve_kick = if !state.wiped_out {
+        -right_xz * (rail_lean * final_water_speed * 0.45 * (0.3 + 0.7 * planing_factor))
+    } else {
+        Vec3::ZERO
+    };
+    let carve_wake_vel_xz = [
+        sanitize_f32(state.velocity.x + carve_kick.x, 0.0).clamp(-35.0, 35.0),
+        sanitize_f32(state.velocity.z + carve_kick.z, 0.0).clamp(-35.0, 35.0),
+    ];
+
+    TubeRideTelemetry {
+        is_planing,
+        is_barreled,
+        cover_fraction,
+        ceiling_gap_m,
+        tube_depth_score: sanitize_f32(tube_depth_score, 0.0),
+        pocket_speed_boost_mps2: sanitize_f32(pocket_speed_boost_mps2, 0.0),
+        foam_ball_push_mps2: sanitize_f32(foam_ball_push, 0.0),
+        rail_spray_intensity: sanitize_f32(rail_spray_intensity, 0.0),
+        carve_wake_pos_xz: [state.position.x, state.position.z],
+        carve_wake_vel_xz,
+        wipeout_triggered,
+        wipeout_impulse: sanitize_vec3(wipeout_impulse, Vec3::ZERO),
+        surface_normal,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1580,5 +2134,349 @@ mod tests {
         assert!(tube.is_inside_air_pocket);
         assert!((tube.ceiling_gap - 1.1).abs() < 1e-6);
         assert!((tube.tube_cover - 0.85).abs() < 1e-6);
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct SlopedWaveFaceSampler {
+        slope_x: f32,
+        base_height: f32,
+        flow_velocity: Vec3,
+        tube: Option<FluidTubeSample>,
+    }
+
+    impl FluidSurfaceSampler for SlopedWaveFaceSampler {
+        fn sample_fluid(&self, world_pos: Vec3, _time_secs: f32) -> FluidSample {
+            let surface_height = self.base_height - self.slope_x * world_pos.x;
+            let normal = Vec3::new(self.slope_x, 1.0, 0.0).normalize();
+            FluidSample {
+                surface_height,
+                normal,
+                flow_velocity: self.flow_velocity,
+                foam_density: 0.15,
+                domain: FluidDomainKind::Ocean,
+            }
+        }
+    }
+
+    impl FluidTubeSampler for SlopedWaveFaceSampler {
+        fn sample_tube(&self, _world_pos: Vec3, _time_secs: f32) -> Option<FluidTubeSample> {
+            self.tube
+        }
+    }
+
+    #[test]
+    fn surfboard_accelerates_down_wave_face_and_carves_rail_roostertail() {
+        let cfg = SurfboardConfig::shortboard_pro();
+        let sampler = SlopedWaveFaceSampler {
+            slope_x: 0.55,
+            base_height: 6.0,
+            flow_velocity: Vec3::ZERO,
+            tube: None,
+        };
+        let mut state = SurfboardState {
+            position: Vec3::new(0.0, 6.0, 0.0),
+            heading_rad: 0.0,
+            ..Default::default()
+        };
+
+        let dt = 1.0 / 60.0;
+        let straight_in = SurfRiderInput {
+            rail_lean: 0.0,
+            trim_pitch: -0.2,
+            crouch_tuck: 0.3,
+            paddle: 0.0,
+            pump: 0.4,
+        };
+        let mut last_tel = TubeRideTelemetry::default();
+        for i in 0..90 {
+            last_tel = step_surfboard_on_tube(&cfg, &mut state, &straight_in, &sampler, i as f32 * dt, dt);
+            assert!(state.position.is_finite() && state.velocity.is_finite());
+        }
+
+        let speed_after_drop = state.velocity.length();
+        assert!(
+            speed_after_drop > cfg.planing_speed_mps + 2.0,
+            "board should accelerate rapidly down sloped wave face (speed={speed_after_drop:.3})"
+        );
+        assert!(state.is_planing && last_tel.is_planing);
+        assert!(state.position.x > 4.0, "board must advance down wave face (x={})", state.position.x);
+        assert_eq!(last_tel.rail_spray_intensity, 0.0);
+        assert!(!last_tel.is_barreled && !last_tel.wipeout_triggered);
+
+        // Engage hard right-rail carve and verify turn yaw, bank roll, roostertail spray & wake.
+        let carve_in = SurfRiderInput {
+            rail_lean: 0.85,
+            trim_pitch: 0.0,
+            crouch_tuck: 0.4,
+            paddle: 0.0,
+            pump: 0.5,
+        };
+        let mut max_spray = 0.0_f32;
+        for i in 90..120 {
+            last_tel = step_surfboard_on_tube(&cfg, &mut state, &carve_in, &sampler, i as f32 * dt, dt);
+            max_spray = max_spray.max(last_tel.rail_spray_intensity);
+        }
+
+        assert!(
+            state.heading_rad > 0.35,
+            "rail lean should carve positive heading yaw (heading={:.3})",
+            state.heading_rad
+        );
+        assert!(
+            state.roll_rad > 0.15,
+            "rail carve should bank board roll (roll={:.3})",
+            state.roll_rad
+        );
+        assert!(
+            max_spray > 0.30,
+            "high-speed carve should throw strong rail roostertail spray (max_spray={max_spray:.3})"
+        );
+        assert!(
+            last_tel.carve_wake_pos_xz[0].is_finite()
+                && last_tel.carve_wake_pos_xz[1].is_finite()
+                && last_tel.carve_wake_vel_xz[0].is_finite()
+                && last_tel.carve_wake_vel_xz[1].is_finite()
+        );
+        assert!(
+            last_tel.carve_wake_vel_xz[0].hypot(last_tel.carve_wake_vel_xz[1]) > 2.0,
+            "carve wake velocity should carry live carving energy"
+        );
+    }
+
+    #[test]
+    fn surfboard_gets_tube_speed_boost_and_score_inside_hollow_barrel() {
+        let cfg = SurfboardConfig::shortboard_pro();
+        let dt = 1.0 / 60.0;
+        let input = SurfRiderInput {
+            rail_lean: 0.0,
+            trim_pitch: 0.0,
+            crouch_tuck: 0.8,
+            paddle: 0.0,
+            pump: 0.0,
+        };
+
+        let open_sampler = SlopedWaveFaceSampler {
+            slope_x: 0.25,
+            base_height: 2.0,
+            flow_velocity: Vec3::ZERO,
+            tube: Some(FluidTubeSample {
+                floor_y: 0.0,
+                ceiling_y: 3.0,
+                ceiling_gap: 1.8,
+                lip_thickness: 0.20,
+                tube_cover: 0.15, // below 0.30 barrel threshold
+                is_inside_air_pocket: true,
+                inner_normal: Vec3::NEG_Y,
+            }),
+        };
+        let barrel_sampler = SlopedWaveFaceSampler {
+            slope_x: 0.25,
+            base_height: 2.0,
+            flow_velocity: Vec3::ZERO,
+            tube: Some(FluidTubeSample {
+                floor_y: 0.0,
+                ceiling_y: 2.4,
+                ceiling_gap: 1.4,
+                lip_thickness: 0.22,
+                tube_cover: 0.68,
+                is_inside_air_pocket: true,
+                inner_normal: Vec3::NEG_Y,
+            }),
+        };
+        let deep_barrel_sampler = SlopedWaveFaceSampler {
+            slope_x: 0.25,
+            base_height: 2.0,
+            flow_velocity: Vec3::ZERO,
+            tube: Some(FluidTubeSample {
+                floor_y: 0.0,
+                ceiling_y: 2.1,
+                ceiling_gap: 1.1,
+                lip_thickness: 0.25,
+                tube_cover: 0.92, // > 0.80 triggers foam-ball push
+                is_inside_air_pocket: true,
+                inner_normal: Vec3::NEG_Y,
+            }),
+        };
+
+        let init_state = SurfboardState {
+            position: Vec3::new(0.0, 2.0, 0.0),
+            velocity: Vec3::new(5.0, 0.0, 0.0),
+            heading_rad: 0.0,
+            ..Default::default()
+        };
+
+        let mut open_state = init_state;
+        let mut barrel_state = init_state;
+        let mut deep_state = init_state;
+
+        let mut open_tel = TubeRideTelemetry::default();
+        let mut barrel_tel = TubeRideTelemetry::default();
+        let mut deep_tel = TubeRideTelemetry::default();
+
+        for i in 0..60 {
+            let t = i as f32 * dt;
+            open_tel = step_surfboard_on_tube(&cfg, &mut open_state, &input, &open_sampler, t, dt);
+            barrel_tel = step_surfboard_on_tube(&cfg, &mut barrel_state, &input, &barrel_sampler, t, dt);
+            deep_tel = step_surfboard_on_tube(&cfg, &mut deep_state, &input, &deep_barrel_sampler, t, dt);
+        }
+
+        // Open face (< 0.30 cover): no barrel boost or score.
+        assert!(!open_tel.is_barreled && !open_state.is_barreled);
+        assert_eq!(open_tel.pocket_speed_boost_mps2, 0.0);
+        assert_eq!(open_tel.foam_ball_push_mps2, 0.0);
+        assert_eq!(open_state.tube_time_s, 0.0);
+        assert_eq!(open_state.tube_score, 0.0);
+
+        // Mid-barrel (0.68 cover): Bernoulli air-rush boost & score, no foam-ball push yet.
+        assert!(barrel_tel.is_barreled && barrel_state.is_barreled);
+        assert!(barrel_tel.pocket_speed_boost_mps2 > 1.5);
+        assert_eq!(barrel_tel.foam_ball_push_mps2, 0.0);
+        assert!((barrel_state.tube_time_s - 1.0).abs() < 0.05);
+        assert!(barrel_state.tube_score > 5.0);
+        assert!(
+            barrel_state.velocity.length() > open_state.velocity.length() + 1.0,
+            "barrel air-rush should accelerate rider faster than open face ({:.2} vs {:.2})",
+            barrel_state.velocity.length(),
+            open_state.velocity.length()
+        );
+
+        // Deep barrel (0.92 cover > 0.80): stronger boost, active foam-ball surge, higher score.
+        assert!(deep_tel.is_barreled && deep_state.is_barreled);
+        assert!(deep_tel.foam_ball_push_mps2 > 1.5);
+        assert!(deep_tel.pocket_speed_boost_mps2 > barrel_tel.pocket_speed_boost_mps2);
+        assert!(deep_state.tube_score > barrel_state.tube_score);
+        assert!(deep_state.velocity.length() > barrel_state.velocity.length());
+        assert!(!deep_tel.wipeout_triggered && !deep_state.wiped_out);
+    }
+
+    #[test]
+    fn surfboard_crouch_avoids_lip_wipeout_while_standing_triggers_crush() {
+        let cfg = SurfboardConfig::shortboard_pro();
+        // Standing half-height = 1.75 * 0.50 = 0.875 m; crouch half-height = 0.95 * 0.50 = 0.475 m.
+        // ceiling_gap = 0.65 m sits squarely between crouched clearance and standing collision!
+        let tight_barrel = SlopedWaveFaceSampler {
+            slope_x: 0.30,
+            base_height: 1.5,
+            flow_velocity: Vec3::ZERO,
+            tube: Some(FluidTubeSample {
+                floor_y: 0.0,
+                ceiling_y: 2.15,
+                ceiling_gap: 0.65,
+                lip_thickness: 0.28, // > 0.12 m heavy curling lip
+                tube_cover: 0.85,
+                is_inside_air_pocket: true,
+                inner_normal: Vec3::new(0.25, -0.968, 0.0).normalize(),
+            }),
+        };
+
+        let dt = 1.0 / 60.0;
+        let init_state = SurfboardState {
+            position: Vec3::new(0.0, 1.5, 0.0),
+            velocity: Vec3::new(6.0, 0.0, 0.0),
+            heading_rad: 0.0,
+            ..Default::default()
+        };
+
+        // 1. Deep crouch avoids the lip and scores cleanly inside the barrel.
+        let mut crouched = init_state;
+        let crouch_in = SurfRiderInput {
+            crouch_tuck: 1.0,
+            ..Default::default()
+        };
+        let mut crouch_tel = TubeRideTelemetry::default();
+        for i in 0..60 {
+            crouch_tel = step_surfboard_on_tube(&cfg, &mut crouched, &crouch_in, &tight_barrel, i as f32 * dt, dt);
+            assert!(!crouch_tel.wipeout_triggered, "crouched rider must stay clear of curling lip");
+            assert!(!crouched.wiped_out);
+        }
+        assert!(crouch_tel.is_barreled && crouched.is_barreled);
+        assert_eq!(crouch_tel.wipeout_impulse, Vec3::ZERO);
+        assert!(crouched.tube_time_s > 0.9 && crouched.tube_score > 10.0);
+
+        // 2. Standing tall under the same thick lip triggers downward/shoreward lip-crush wipeout.
+        let mut standing = init_state;
+        let stand_in = SurfRiderInput {
+            crouch_tuck: 0.0,
+            ..Default::default()
+        };
+        let stand_tel = step_surfboard_on_tube(&cfg, &mut standing, &stand_in, &tight_barrel, 0.0, dt);
+        assert!(stand_tel.wipeout_triggered, "standing rider under tight thick lip must wipe out");
+        assert!(standing.wiped_out);
+        assert!(!stand_tel.is_barreled && !standing.is_barreled);
+        assert!(
+            stand_tel.wipeout_impulse.y < -3.0,
+            "lip crush must drive rider downward (impulse={:?})",
+            stand_tel.wipeout_impulse
+        );
+        assert!(
+            stand_tel.wipeout_impulse.x > 1.0,
+            "lip crush should push rider shoreward (impulse={:?})",
+            stand_tel.wipeout_impulse
+        );
+        assert!(stand_tel.wipeout_impulse.is_finite());
+    }
+
+    #[test]
+    fn surfboard_paddles_stably_on_flat_water_and_handles_zero_dt() {
+        let flat = FlatFluidSurface::default();
+        let short_cfg = SurfboardConfig::shortboard_pro();
+        let long_cfg = SurfboardConfig::longboard_cruiser();
+        assert_eq!(SurfboardConfig::default(), short_cfg);
+
+        // 1. Zero, negative, and non-finite dt/time_s guards leave kinematics untouched & finite.
+        let mut guard_state = SurfboardState {
+            position: Vec3::new(3.0, 0.02, -2.0),
+            velocity: Vec3::new(1.5, 0.0, 0.25),
+            heading_rad: 0.2,
+            ..Default::default()
+        };
+        let snapshot = guard_state;
+        let bad_in = SurfRiderInput {
+            rail_lean: f32::NAN,
+            trim_pitch: f32::INFINITY,
+            crouch_tuck: -5.0,
+            paddle: 2.0,
+            pump: f32::NEG_INFINITY,
+        };
+        for (t, dt) in [(0.0, 0.0), (1.0, -0.016), (0.5, f32::NAN), (f32::INFINITY, 0.016)] {
+            let tel = step_surfboard_on_tube(&short_cfg, &mut guard_state, &bad_in, &flat, t, dt);
+            assert_eq!(guard_state.position, snapshot.position);
+            assert_eq!(guard_state.velocity, snapshot.velocity);
+            assert!(tel.surface_normal.is_finite());
+            assert!(tel.carve_wake_pos_xz[0].is_finite() && tel.carve_wake_vel_xz[0].is_finite());
+            assert!(!tel.wipeout_triggered);
+        }
+
+        // 2. Steady flat-water paddling on both shortboard and longboard stays bounded on waterline.
+        let dt = 1.0 / 60.0;
+        let paddle_in = SurfRiderInput {
+            paddle: 1.0,
+            ..Default::default()
+        };
+        for (name, cfg) in [("shortboard", &short_cfg), ("longboard", &long_cfg)] {
+            let mut st = SurfboardState::default();
+            let mut tel = TubeRideTelemetry::default();
+            for i in 0..180 {
+                tel = step_surfboard_on_tube(cfg, &mut st, &paddle_in, &flat, i as f32 * dt, dt);
+                assert!(st.position.is_finite() && st.velocity.is_finite(), "{name} non-finite");
+            }
+            assert!(
+                st.position.x > 2.0,
+                "{name} should glide forward under paddle thrust (x={:.3})",
+                st.position.x
+            );
+            assert!(
+                st.velocity.x > 0.8 && st.velocity.x < cfg.planing_speed_mps,
+                "{name} flat-water paddle speed should settle realistically below planing (vx={:.3})",
+                st.velocity.x
+            );
+            assert!(
+                st.position.y.abs() < 0.12,
+                "{name} should float stably on flat waterline (y={:.4})",
+                st.position.y
+            );
+            assert!(!tel.is_barreled && !tel.wipeout_triggered && !st.wiped_out);
+            assert!((tel.surface_normal - Vec3::Y).length() < 1e-5);
+        }
     }
 }

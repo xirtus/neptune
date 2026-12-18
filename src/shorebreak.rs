@@ -45,10 +45,20 @@ use std::f32::consts::PI;
 
 use bevy_math::{Mat4, Vec3};
 use bytemuck::{Pod, Zeroable};
+use serde::{Deserialize, Serialize};
 use wgpu::util::DeviceExt;
 
 use crate::error::NeptuneError;
-use crate::ocean::solonenko_mobley_jerlov_1c_mu;
+#[cfg(feature = "particles")]
+use crate::particles::{FluidParticleEmitter, FluidParticlesConfig, FluidParticlesGpu};
+use crate::ocean::{
+    IfftCascadeParams, IfftGridSize, IfftOceanConfig, IfftOceanGpu, jonswap_peak_omega,
+    solonenko_mobley_jerlov_1c_mu,
+};
+#[cfg(feature = "swe")]
+use crate::swe_exact::FluxCausticsGpu;
+#[cfg(feature = "vapor")]
+use crate::vapor::{FluidSprayVolume, FluidSprayVolumeFrame, FluidSprayVolumeParams};
 
 /// Standard Earth gravitational acceleration in `m/s²`.
 pub const SHOREBREAK_GRAVITY: f32 = 9.81;
@@ -723,6 +733,210 @@ pub struct CoastalWaterSample {
     pub breaking_intensity: f32,
     /// Sand/surface wetness in `[0, 1]` (includes hysteretic swash pore wetness).
     pub wetness: f32,
+}
+
+/// Hydrodynamic breaker-type classification from the surf similarity (Irribarren) number
+/// `xi = tan(beta) / sqrt(H_0 / L_0)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BreakerTypeKind {
+    /// `xi < 0.5` — gentle beach slope producing softer lip overhang and a broad foamy apron.
+    Spilling,
+    /// `0.5 <= xi < 3.3` — steep reef/sandbar slope throwing hollow curling emerald barrels.
+    Plunging,
+    /// `xi >= 3.3` — very steep shoreface surging directly up the beach with minimal pitch-out.
+    Surging,
+}
+
+/// Morphing profile derived from the surf similarity (Irribarren) number `xi`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IrribarrenProfile {
+    /// Dimensionless surf similarity parameter `xi = tan(beta) / sqrt(H_0 / L_0)`.
+    pub xi: f32,
+    /// Discrete hydrodynamic breaker regime.
+    pub kind: BreakerTypeKind,
+    /// Smooth multiplier controlling ballistic lip pitch-out overhang (`0.15..1.25`).
+    pub lip_overhang_scale: f32,
+    /// Normalized tube hollowness factor (`0..1`, peaking across `xi ~ 1.2..2.2`).
+    pub tube_hollowness: f32,
+    /// Normalized spilling whitewater apron coverage (`0..1`, highest for spilling breakers).
+    pub foam_apron_ratio: f32,
+}
+
+/// Classify a coastal breaker from seabed slope `tan(beta)`, deep-water wave height `H_0` (`m`),
+/// and deep-water wavelength `L_0` (`m`), computing C¹-smooth barrel morphing weights.
+#[must_use]
+pub fn classify_irribarren_breaker(
+    bed_slope_tan_beta: f32,
+    wave_height_m: f32,
+    deep_wavelength_m: f32,
+) -> IrribarrenProfile {
+    let slope = if bed_slope_tan_beta.is_finite() {
+        bed_slope_tan_beta.max(0.0)
+    } else {
+        0.0
+    };
+    let h0 = if wave_height_m.is_finite() {
+        wave_height_m.max(0.01)
+    } else {
+        0.01
+    };
+    let l0 = if deep_wavelength_m.is_finite() {
+        deep_wavelength_m.max(0.5)
+    } else {
+        0.5
+    };
+    let steepness = (h0 / l0).sqrt().max(1e-4);
+    let xi = (slope / steepness).clamp(0.0, 12.0);
+
+    let kind = if xi < 0.5 {
+        BreakerTypeKind::Spilling
+    } else if xi < 3.3 {
+        BreakerTypeKind::Plunging
+    } else {
+        BreakerTypeKind::Surging
+    };
+
+    let (lip_overhang_scale, tube_hollowness, foam_apron_ratio) = if xi < 0.5 {
+        let t = smoothstep(0.0, 0.5, xi);
+        (lerp(0.35, 0.55, t), lerp(0.05, 0.22, t), lerp(1.0, 0.75, t))
+    } else if xi < 1.7 {
+        let t = smoothstep(0.5, 1.7, xi);
+        (lerp(0.55, 1.22, t), lerp(0.22, 0.96, t), lerp(0.75, 0.28, t))
+    } else if xi < 3.3 {
+        let t = smoothstep(1.7, 3.3, xi);
+        (lerp(1.22, 0.35, t), lerp(0.96, 0.14, t), lerp(0.28, 0.42, t))
+    } else {
+        let t = smoothstep(3.3, 6.0, xi);
+        (lerp(0.35, 0.15, t), lerp(0.14, 0.03, t), lerp(0.42, 0.25, t))
+    };
+
+    IrribarrenProfile {
+        xi,
+        kind,
+        lip_overhang_scale,
+        tube_hollowness,
+        foam_apron_ratio,
+    }
+}
+
+/// Live directional swell coupling parameters bridged from [`IfftOceanConfig`] into
+/// [`ShorebreakField`] via linear deep-water dispersion (`L_0 = g * T_p^2 / (2*pi)`) and
+/// JONSWAP / Pierson-Moskowitz scaling.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ShorebreakSwellCoupling {
+    /// Deep-water significant wave height `H_s` in meters.
+    pub significant_height_m: f32,
+    /// Peak spectral wave period `T_p` in seconds.
+    pub peak_period_s: f32,
+    /// Unit horizontal swell propagation direction `[dx, dz]` on the XZ plane.
+    pub swell_dir_xz: [f32; 2],
+    /// Horizontal wind vector `[wx, wz]` in `m/s`.
+    pub wind_xz: [f32; 2],
+    /// Deep-water wavelength `L_0 = g * T_p^2 / (2 * pi)` in meters.
+    pub deep_wavelength_m: f32,
+    /// Deep-water wave steepness `H_0 / L_0` (dimensionless).
+    pub steepness_h0_l0: f32,
+}
+
+impl Default for ShorebreakSwellCoupling {
+    fn default() -> Self {
+        Self::from_ocean_config(&IfftOceanConfig::default())
+    }
+}
+
+impl ShorebreakSwellCoupling {
+    /// Compute directional swell coupling parameters directly from a 3-cascade JONSWAP/Hasselmann
+    /// [`IfftOceanConfig`].
+    #[must_use]
+    pub fn from_ocean_config(cfg: &IfftOceanConfig) -> Self {
+        let g = if cfg.gravity.is_finite() {
+            cfg.gravity.max(0.1)
+        } else {
+            SHOREBREAK_GRAVITY
+        };
+        let u10 = if cfg.wind_speed_mps.is_finite() {
+            cfg.wind_speed_mps.max(0.5)
+        } else {
+            14.0
+        };
+        let fetch_m = if cfg.fetch_km.is_finite() {
+            (cfg.fetch_km * 1000.0).max(100.0)
+        } else {
+            120_000.0
+        };
+        let swell = if cfg.swell_factor.is_finite() {
+            cfg.swell_factor.clamp(0.0, 1.0)
+        } else {
+            0.35
+        };
+        let gamma = if cfg.jonswap_gamma.is_finite() {
+            cfg.jonswap_gamma.clamp(1.0, 7.0)
+        } else {
+            3.3
+        };
+        let amp_scale = if cfg.cascades[0].amplitude_scale.is_finite() {
+            cfg.cascades[0].amplitude_scale.max(0.05)
+        } else {
+            1.0
+        };
+        let dir_rad = if cfg.wind_dir_rad.is_finite() {
+            cfg.wind_dir_rad
+        } else {
+            0.0
+        };
+
+        // JONSWAP fetch-limited peak frequency bounded by Pierson-Moskowitz fully-developed sea,
+        // elongated by Hasselmann directional groundswell factor.
+        let omega_p_jonswap = jonswap_peak_omega(u10, fetch_m, g);
+        let omega_p_pm = 0.877 * g / u10;
+        let omega_p = omega_p_jonswap.max(omega_p_pm * 0.85) / (1.0 + 0.45 * swell);
+        let peak_period_s = (2.0 * PI / omega_p.max(0.1)).clamp(3.0, 22.0);
+
+        // JONSWAP fetch-limited significant wave height capped by Pierson-Moskowitz saturation.
+        let hs_jonswap = 0.0016 * u10 * (fetch_m / g).sqrt();
+        let hs_pm = 0.22 * (u10 * u10) / g;
+        let gamma_gain = (1.0 + 0.06 * (gamma - 3.3)).clamp(0.85, 1.22);
+        let swell_gain = 0.88 + 0.34 * swell;
+        let significant_height_m = (hs_jonswap.min(hs_pm) * gamma_gain * swell_gain * amp_scale)
+            .clamp(0.25, 12.0);
+
+        // Exact linear deep-water dispersion relation: L_0 = g * T_p^2 / (2 * pi).
+        let deep_wavelength_m = (g * peak_period_s * peak_period_s / (2.0 * PI)).max(1.0);
+        let steepness_h0_l0 = (significant_height_m / deep_wavelength_m).clamp(0.001, 0.142);
+
+        let swell_dir_xz = [dir_rad.cos(), dir_rad.sin()];
+        let wind_xz = [u10 * swell_dir_xz[0], u10 * swell_dir_xz[1]];
+
+        Self {
+            significant_height_m,
+            peak_period_s,
+            swell_dir_xz,
+            wind_xz,
+            deep_wavelength_m,
+            steepness_h0_l0,
+        }
+    }
+
+    /// Derive a baseline coupling descriptor from an existing [`ShorebreakConfig`].
+    #[must_use]
+    fn from_shorebreak_config(cfg: &ShorebreakConfig) -> Self {
+        let primary = cfg.wave_trains.first().copied().unwrap_or_default();
+        let h0 = primary.height_m.max(0.25);
+        let tp = primary.period_s.clamp(3.0, 22.0);
+        let l0 = (SHOREBREAK_GRAVITY * tp * tp / (2.0 * PI)).max(1.0);
+        let dir = [
+            primary.approach_angle_rad.cos(),
+            primary.approach_angle_rad.sin(),
+        ];
+        Self {
+            significant_height_m: h0,
+            peak_period_s: tp,
+            swell_dir_xz: dir,
+            wind_xz: cfg.offshore_wind_xz,
+            deep_wavelength_m: l0,
+            steepness_h0_l0: (h0 / l0).clamp(0.001, 0.142),
+        }
+    }
 }
 
 /// Parameters describing one cross-shore wave line at alongshore coordinate `z`.
@@ -1418,6 +1632,8 @@ pub struct ShorebreakField {
     wave_dir_xz: Vec<[f32; 2]>,
     focusing_amp: Vec<f32>,
     impacts: [WaterImpactSlot; MAX_WATER_IMPACT_SLOTS],
+    next_impact_slot: usize,
+    last_swell_coupling: ShorebreakSwellCoupling,
     gpu: Option<ShorebreakFieldGpu>,
     eikonal_dirty: bool,
 }
@@ -1447,6 +1663,7 @@ impl ShorebreakField {
         let shore_dist = compute_signed_shore_distance(&bed_heights, grid_dim, &config);
         let (arrival_phi_s, _slowness, wave_dir_xz, focusing_amp) =
             solve_eikonal_cpu(&bed_heights, grid_dim, &config);
+        let last_swell_coupling = ShorebreakSwellCoupling::from_shorebreak_config(&config);
 
         Self {
             config,
@@ -1457,6 +1674,8 @@ impl ShorebreakField {
             wave_dir_xz,
             focusing_amp,
             impacts: [WaterImpactSlot::default(); MAX_WATER_IMPACT_SLOTS],
+            next_impact_slot: 0,
+            last_swell_coupling,
             gpu: None,
             eikonal_dirty: true,
         }
@@ -1617,7 +1836,8 @@ impl ShorebreakField {
             contents: bytemuck::cast_slice(&indirect_init),
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::INDIRECT
-                | wgpu::BufferUsages::COPY_DST,
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         });
 
         let period = self.config.wave_trains.first().map_or(11.2, |w| w.period_s);
@@ -1926,6 +2146,105 @@ impl ShorebreakField {
     #[must_use]
     pub fn config(&self) -> &ShorebreakConfig {
         &self.config
+    }
+
+    /// Mutable config reference (marks the GPU Eikonal solver dirty so refraction updates on the
+    /// next [`Self::encode_update`]).
+    #[inline]
+    pub fn config_mut(&mut self) -> &mut ShorebreakConfig {
+        self.eikonal_dirty = true;
+        &mut self.config
+    }
+
+    /// Couple live 3-cascade IFFT ocean parameters ([`IfftOceanConfig`]) smoothly into this
+    /// shorebreak field's `wave_line_period_s`, wave-train swell scale/direction, and offshore
+    /// spindrift wind vector, marking Eikonal refraction dirty for GPU update.
+    pub fn apply_ocean_swell(&mut self, ocean_cfg: &IfftOceanConfig) -> ShorebreakSwellCoupling {
+        let coupling = ShorebreakSwellCoupling::from_ocean_config(ocean_cfg);
+
+        // Map deep-water peak period smoothly into coastal wave-line arrival spacing.
+        let target_line_period = (coupling.peak_period_s * 0.52).clamp(2.8, 11.5);
+        self.config.wave_line_period_s = target_line_period;
+
+        // Scale primary and secondary coastal wave trains smoothly from ocean H_s & direction.
+        let target_h = coupling.significant_height_m.clamp(0.35, 6.5);
+        let target_angle = coupling.swell_dir_xz[1]
+            .atan2(coupling.swell_dir_xz[0])
+            .clamp(-0.65, 0.65);
+
+        if self.config.wave_trains.is_empty() {
+            self.config.wave_trains.push(ShorebreakWaveTrain {
+                height_m: target_h,
+                period_s: coupling.peak_period_s,
+                approach_angle_rad: target_angle,
+                phase_offset_rad: 0.0,
+                set_weight: 1.0,
+            });
+        } else {
+            let prev_h = self.config.wave_trains[0].height_m.max(0.25);
+            let scale_ratio = (target_h / prev_h).clamp(0.15, 6.0);
+            self.config.wave_trains[0].height_m = target_h;
+            self.config.wave_trains[0].period_s = coupling.peak_period_s;
+            self.config.wave_trains[0].approach_angle_rad = target_angle;
+            for train in self.config.wave_trains.iter_mut().skip(1) {
+                train.height_m = (train.height_m * scale_ratio).clamp(0.12, target_h * 0.9);
+            }
+        }
+
+        // Couple offshore spindrift shearing wind smoothly from ocean wind magnitude & cross-wind.
+        let wind_speed = coupling.wind_xz[0].hypot(coupling.wind_xz[1]).clamp(0.5, 40.0);
+        let cross_z = coupling.wind_xz[1] * 0.35;
+        let offshore_x = -(wind_speed * 0.52).clamp(1.2, 18.0);
+        self.config.offshore_wind_xz = [offshore_x, cross_z];
+
+        self.last_swell_coupling = coupling;
+        self.eikonal_dirty = true;
+        coupling
+    }
+
+    /// Return the most recently applied (or initialized) [`ShorebreakSwellCoupling`] state.
+    #[inline]
+    #[must_use]
+    pub fn last_swell_coupling(&self) -> ShorebreakSwellCoupling {
+        self.last_swell_coupling
+    }
+
+    /// Inject a high-energy rider carve wake & spray roostertail into the next rotating
+    /// [`WaterImpactSlot`] (`0..MAX_WATER_IMPACT_SLOTS`), returning the slot index written.
+    pub fn inject_rider_carve(
+        &mut self,
+        world_xz: [f32; 2],
+        velocity_xz: [f32; 2],
+        rail_angle_rad: f32,
+        spray_intensity: f32,
+    ) -> usize {
+        let wx = if world_xz[0].is_finite() { world_xz[0] } else { 0.0 };
+        let wz = if world_xz[1].is_finite() { world_xz[1] } else { 0.0 };
+        let vx = if velocity_xz[0].is_finite() { velocity_xz[0] } else { 0.0 };
+        let vz = if velocity_xz[1].is_finite() { velocity_xz[1] } else { 0.0 };
+        let rail = if rail_angle_rad.is_finite() {
+            rail_angle_rad.abs().sin().clamp(0.15, 1.0)
+        } else {
+            0.5
+        };
+        let spray = if spray_intensity.is_finite() {
+            spray_intensity.clamp(0.0, 2.5)
+        } else {
+            0.8
+        };
+
+        let speed = vx.hypot(vz).clamp(0.0, 40.0);
+        let radius_m = (0.52 + 0.13 * speed.min(12.0) * (0.65 + 0.35 * rail)).clamp(0.45, 2.8);
+        let strength = ((0.50 + 0.08 * speed) * (0.55 + 0.45 * rail) * spray.max(0.25)).clamp(0.15, 2.0);
+        let foam_boost = ((0.70 + 0.65 * rail) * spray.max(0.20)).clamp(0.20, 2.2);
+
+        let slot = self.next_impact_slot % MAX_WATER_IMPACT_SLOTS;
+        self.impacts[slot] = WaterImpactSlot {
+            pos_radius_strength: [wx, wz, radius_m, strength],
+            vel_foam_age: [vx, vz, foam_boost, 0.06],
+        };
+        self.next_impact_slot = (slot + 1) % MAX_WATER_IMPACT_SLOTS;
+        slot
     }
 
     /// Set one of the 8 dynamic surfer/boat wake carving impact slots.
@@ -2616,6 +2935,16 @@ impl ShorebreakSwashMap {
         &self.textures[self.active]
     }
 
+    #[inline]
+    fn active_index(&self) -> usize {
+        self.active
+    }
+
+    #[inline]
+    fn view_at(&self, index: usize) -> &wgpu::TextureView {
+        &self.views[index & 1]
+    }
+
     /// VRAM allocated by the ping-pong `Rgba16Float` swash textures.
     #[inline]
     #[must_use]
@@ -2815,7 +3144,7 @@ impl ShorebreakRibbonGpu {
         let ribbon_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shorebreak_barrel_ribbon_shader"),
             source: wgpu::ShaderSource::Wgsl(
-                format!("{SHOREBREAK_COMMON_WGSL}\n{BARREL_RIBBON_WGSL}").into(),
+                format!("{SHOREBREAK_COMMON_WGSL}\n{BARREL_RIBBON_SHARED_FN}\n{BARREL_RIBBON_WGSL}").into(),
             ),
         });
         let ribbon_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -3476,49 +3805,248 @@ const _: () = assert!(std::mem::size_of::<SpindriftEmitParams>() == 64);
 // Complete Golden-Hour Shorebreak Scene Renderer
 // ============================================================================
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+struct PalmShadowUniforms {
+    light_vp: [[f32; 4]; 4],
+    sun_time: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+struct WaveLineLutParams {
+    time_period_tau_sea: [f32; 4],
+    domain_z_min_max: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+struct SkyLutParams {
+    sun_dir_pad: [f32; 4],
+    sun_col_pad: [f32; 4],
+    zenith_pad: [f32; 4],
+    horizon_time: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+struct BloomParams {
+    inv_hdr_size: [f32; 2],
+    threshold: f32,
+    knee: f32,
+    dir_x: f32,
+    dir_y: f32,
+    bloom_gain: f32,
+    exposure: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+struct TonemapParams {
+    bloom_gain: f32,
+    exposure: f32,
+    vibrance: f32,
+    bloom_enabled: f32,
+}
+
+const SHADOW_MAP_SIZE: u32 = 1024;
+const FOAM_LUT_SIZE: u32 = 512;
+const SAND_LUT_SIZE: u32 = 256;
+const SKY_LUT_WIDTH: u32 = 256;
+const SKY_LUT_HEIGHT: u32 = 128;
+const WAVELINE_LUT_WIDTH: u32 = 256;
+const WAVELINE_LUT_ROWS_PER_LINE: u32 = 6;
+#[cfg(feature = "swe")]
+const CAUSTICS_RES: u32 = 256;
+const PALM_VERTS_PER_INSTANCE: u32 = 2352;
+const SCENE_TERRAIN_GRID: u32 = 128;
+const SCENE_OCEAN_GRID: u32 = 128;
+
+fn compute_sun_light_vp(sun_dir: Vec3) -> (Mat4, f32) {
+    let center = Vec3::new(18.0, 2.5, -16.0);
+    let dir = sun_dir.normalize_or_zero();
+    let up = if dir.y.abs() > 0.92 { Vec3::Z } else { Vec3::Y };
+    let eye = center + dir * 110.0;
+    let view = {
+        #[allow(deprecated)]
+        {
+            Mat4::look_at_rh(eye, center, up)
+        }
+    };
+    let proj = {
+        #[allow(deprecated)]
+        {
+            Mat4::orthographic_rh(-68.0, 68.0, -48.0, 56.0, 10.0, 240.0)
+        }
+    };
+    (proj * view, 230.0)
+}
+
+#[cfg(feature = "particles")]
+fn build_surf_particle_emitters(field: &ShorebreakField) -> Vec<FluidParticleEmitter> {
+    let cfg = &field.config;
+    let mut emitters = Vec::with_capacity(6);
+    for (line_idx, z_center, z_half) in [
+        (0usize, 0.0f32, 22.0f32),
+        (0usize, -28.0f32, 18.0f32),
+        (1usize, -8.0f32, 26.0f32),
+        (1usize, 20.0f32, 16.0f32),
+        (2usize, -16.0f32, 28.0f32),
+        (0usize, 10.0f32, 12.0f32),
+    ] {
+        let ws = eval_wave_line_cpu(line_idx, z_center, 0.0, cfg);
+        let x = ws.x_crest + ws.n_shore_xz[0] * (ws.land_l * 0.55);
+        let y = cfg.sea_level_y + ws.height_m * 0.92;
+        emitters.push(FluidParticleEmitter::surf_roller(
+            [x, y, z_center],
+            [0.85, 0.32, z_half],
+            [ws.n_shore_xz[0] * 0.72 + cfg.offshore_wind_xz[0] * 0.05, 0.68, ws.n_shore_xz[1] * 0.35],
+            3.8 + ws.height_m * 0.85,
+            0.75 + ws.height_m * 0.25,
+        ));
+    }
+    emitters
+}
+
 struct RefractionTargets {
     width: u32,
     height: u32,
     color_tex: wgpu::Texture,
-    color_view: wgpu::TextureView,
+    _color_view: wgpu::TextureView,
     depth_tex: wgpu::Texture,
-    depth_view: wgpu::TextureView,
-    ocean_bg: wgpu::BindGroup,
+    _depth_view: wgpu::TextureView,
+    ocean_bgs: [wgpu::BindGroup; 2],
     ribbon_bg: wgpu::BindGroup,
+    wet_ssr_bgs: [wgpu::BindGroup; 2],
     spindrift_bg: wgpu::BindGroup,
     vram_bytes: usize,
 }
 
+struct PostTargets {
+    width: u32,
+    height: u32,
+    bloom_w: u32,
+    bloom_h: u32,
+    _bloom_a_tex: wgpu::Texture,
+    bloom_a_view: wgpu::TextureView,
+    _bloom_b_tex: wgpu::Texture,
+    bloom_b_view: wgpu::TextureView,
+    vram_bytes: usize,
+}
+
+struct ReadbackCache {
+    width: u32,
+    height: u32,
+    hdr_tex: wgpu::Texture,
+    _hdr_view: wgpu::TextureView,
+    depth_tex: wgpu::Texture,
+    _depth_view: wgpu::TextureView,
+    out_tex: wgpu::Texture,
+    out_view: wgpu::TextureView,
+    readback_buf: wgpu::Buffer,
+    padded_row: u32,
+    bloom_h_bg: wgpu::BindGroup,
+    bloom_v_bg: wgpu::BindGroup,
+    tonemap_bg: wgpu::BindGroup,
+    vram_bytes: usize,
+}
+
 /// Complete photorealistic golden-hour shorebreak scene renderer:
-/// Sky dome → Sand beach/seabed/headland terrain with mirror-wet swash & RGB caustics →
-/// Scene refraction copy → Shoaling surf ocean mesh → 3D overhanging barrels & curtains →
-/// Zero-readback sand-churned impact rollers → 4D offshore spindrift & spray sheets.
+/// Live 3-cascade IFFT chop & Toksvig roughness → GPU WaveLine/Sky/Foam/Sand LUTs →
+/// Live `FluxCausticsGpu` submerged caustics → `1024×1024` palm shadow map →
+/// Golden-hour Sky dome → Sand beach/seabed/headland terrain with puffy normal-mapped swash foam →
+/// `reflect_bank` SSR on mirror-wet sand & calm troughs → Shoaling surf ocean →
+/// Seamless 3D overhanging barrels & porous curtains → Cauliflower 3D impact rollers →
+/// 4D spindrift + live `FluidParticlesGpu` + `FluidSprayVolume` → Quarter-res Bloom + RCAS + AgX!
 pub struct ShorebreakSceneRenderer {
     field: ShorebreakField,
     swash: ShorebreakSwashMap,
     ribbon: ShorebreakRibbonGpu,
     spindrift: SpindriftSprayGpu,
+    ifft_ocean: IfftOceanGpu,
+    ifft_primed: bool,
+    #[cfg(feature = "swe")]
+    flux_caustics: FluxCausticsGpu,
+    #[cfg(feature = "swe")]
+    caustics_adapter_pipeline: wgpu::ComputePipeline,
+    #[cfg(feature = "swe")]
+    caustics_adapter_bg: wgpu::BindGroup,
+    #[cfg(feature = "swe")]
+    _caustics_normal_tex: wgpu::Texture,
+    #[cfg(feature = "swe")]
+    caustics_normal_view: wgpu::TextureView,
+    #[cfg(not(feature = "swe"))]
+    _caustics_fallback_tex: wgpu::Texture,
+    _caustics_view: wgpu::TextureView,
+    #[cfg(feature = "particles")]
+    particles: FluidParticlesGpu,
+    #[cfg(feature = "particles")]
+    lip_count_buf: wgpu::Buffer,
+    #[cfg(all(feature = "particles", feature = "vapor"))]
+    spray_volume: Option<FluidSprayVolume>,
     uniforms_buf: wgpu::Buffer,
+    shadow_uniforms_buf: wgpu::Buffer,
+    waveline_params_buf: wgpu::Buffer,
+    sky_lut_params_buf: wgpu::Buffer,
+    bloom_h_params_buf: wgpu::Buffer,
+    bloom_v_params_buf: wgpu::Buffer,
+    tonemap_params_buf: wgpu::Buffer,
+    _repeat_mip_samp: wgpu::Sampler,
+    _sky_samp: wgpu::Sampler,
+    _shadow_cmp_samp: wgpu::Sampler,
+    _foam_lut_tex: wgpu::Texture,
+    _foam_lut_view: wgpu::TextureView,
+    _sand_lut_tex: wgpu::Texture,
+    _sand_lut_view: wgpu::TextureView,
+    _sky_lut_tex: wgpu::Texture,
+    _sky_lut_view: wgpu::TextureView,
+    sky_lut_pipeline: wgpu::ComputePipeline,
+    sky_lut_bg: wgpu::BindGroup,
+    sky_lut_dirty: bool,
+    _waveline_lut_tex: wgpu::Texture,
+    _waveline_lut_view: wgpu::TextureView,
+    waveline_lut_pipeline: wgpu::ComputePipeline,
+    waveline_lut_bg: wgpu::BindGroup,
+    _shadow_tex: wgpu::Texture,
+    shadow_view: wgpu::TextureView,
+    palm_shadow_pipeline: wgpu::RenderPipeline,
+    palm_shadow_bg: wgpu::BindGroup,
     sky_pipeline: wgpu::RenderPipeline,
     sky_bg: wgpu::BindGroup,
     terrain_pipeline: wgpu::RenderPipeline,
     terrain_index_buf: wgpu::Buffer,
     terrain_index_count: u32,
-    terrain_bg: wgpu::BindGroup,
+    terrain_bgs: [wgpu::BindGroup; 2],
+    wet_ssr_pipeline: wgpu::RenderPipeline,
+    wet_ssr_bgl: wgpu::BindGroupLayout,
     ocean_pipeline: wgpu::RenderPipeline,
     ocean_bgl: wgpu::BindGroupLayout,
+    _ocean_aux_bgl: wgpu::BindGroupLayout,
+    ocean_aux_bg: wgpu::BindGroup,
     ocean_index_buf: wgpu::Buffer,
     ocean_index_count: u32,
+    scene_ribbon_pipeline: wgpu::RenderPipeline,
+    scene_curtain_pipeline: wgpu::RenderPipeline,
+    scene_roller_pipeline: wgpu::RenderPipeline,
+    _ribbon_aux_bgl: wgpu::BindGroupLayout,
+    ribbon_aux_bg: wgpu::BindGroup,
+    bloom_pipeline: wgpu::RenderPipeline,
+    bloom_bgl: wgpu::BindGroupLayout,
     tonemap_pipeline: wgpu::RenderPipeline,
     tonemap_bgl: wgpu::BindGroupLayout,
+    _dummy_bloom_tex: wgpu::Texture,
+    dummy_bloom_view: wgpu::TextureView,
     palm_pipeline: wgpu::RenderPipeline,
     palm_bg: wgpu::BindGroup,
     palm_count: u32,
     refract: Option<RefractionTargets>,
-    hdr_fallback: Option<(u32, u32, wgpu::Texture, wgpu::TextureView, wgpu::Texture, wgpu::TextureView)>,
+    post: Option<PostTargets>,
+    readback: Option<ReadbackCache>,
     color_format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
     static_vram_bytes: usize,
+    last_light_vp: [[f32; 4]; 4],
+    last_light_depth_range: f32,
 }
 
 impl ShorebreakSceneRenderer {
@@ -3549,12 +4077,624 @@ impl ShorebreakSceneRenderer {
         let ribbon = ShorebreakRibbonGpu::new(device, color_format, depth_format)?;
         let spindrift = SpindriftSprayGpu::new(device, &field, color_format, depth_format)?;
 
+        // Live 3-cascade IFFT ocean (`Size128`) providing organic chop, normals, Jacobian foam & Toksvig roughness.
+        let wind_dir_rad = field.config.offshore_wind_xz[1]
+            .atan2(field.config.offshore_wind_xz[0]);
+        let ifft_cfg = IfftOceanConfig {
+            grid_size: IfftGridSize::Size128,
+            wind_speed_mps: 11.5,
+            wind_dir_rad,
+            fetch_km: 140.0,
+            swell_factor: 0.45,
+            choppiness: 0.92,
+            foam_threshold: 0.72,
+            foam_decay_rate: 0.65,
+            depth_m: 12.0,
+            jonswap_gamma: 3.3,
+            gravity: SHOREBREAK_GRAVITY,
+            cascades: IfftCascadeParams::default_three_cascades(),
+        };
+        let ifft_ocean = IfftOceanGpu::new(device, queue, ifft_cfg);
+
+        // Shared samplers.
+        let repeat_mip_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shorebreak_repeat_mip_sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let sky_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shorebreak_sky_lut_sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let shadow_cmp_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shorebreak_shadow_cmp_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+
         let uniforms_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("shorebreak_scene_uniforms"),
             size: std::mem::size_of::<ShorebreakGpuUniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let sun = Vec3::from_array(field.config.sun_dir).normalize_or_zero();
+        let (light_vp_mat, light_depth_range) = compute_sun_light_vp(sun);
+        let shadow_uniforms_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("shorebreak_shadow_uniforms"),
+            contents: bytemuck::bytes_of(&PalmShadowUniforms {
+                light_vp: light_vp_mat.to_cols_array_2d(),
+                sun_time: [sun.x, sun.y, sun.z, 0.0],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let waveline_params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("shorebreak_waveline_lut_params"),
+            contents: bytemuck::bytes_of(&WaveLineLutParams {
+                time_period_tau_sea: [
+                    0.0,
+                    field.config.wave_line_period_s,
+                    field.config.tau_phase_base_s,
+                    field.config.sea_level_y,
+                ],
+                domain_z_min_max: [-112.0, 92.0, 0.0, 0.0],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let sky_lut_params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("shorebreak_sky_lut_params"),
+            contents: bytemuck::bytes_of(&SkyLutParams {
+                sun_dir_pad: [sun.x, sun.y, sun.z, 0.0],
+                sun_col_pad: [
+                    field.config.sun_color[0],
+                    field.config.sun_color[1],
+                    field.config.sun_color[2],
+                    0.0,
+                ],
+                zenith_pad: [
+                    field.config.sky_zenith[0],
+                    field.config.sky_zenith[1],
+                    field.config.sky_zenith[2],
+                    0.0,
+                ],
+                horizon_time: [
+                    field.config.sky_horizon[0],
+                    field.config.sky_horizon[1],
+                    field.config.sky_horizon[2],
+                    0.0,
+                ],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let bloom_h_params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("shorebreak_bloom_h_params"),
+            contents: bytemuck::bytes_of(&BloomParams {
+                inv_hdr_size: [1.0 / 1440.0, 1.0 / 810.0],
+                threshold: 1.65,
+                knee: 0.35,
+                dir_x: 1.0,
+                dir_y: 0.0,
+                bloom_gain: 0.055,
+                exposure: 1.12,
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let bloom_v_params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("shorebreak_bloom_v_params"),
+            contents: bytemuck::bytes_of(&BloomParams {
+                inv_hdr_size: [1.0 / 360.0, 1.0 / 202.0],
+                threshold: 0.0,
+                knee: 0.0,
+                dir_x: 0.0,
+                dir_y: 1.0,
+                bloom_gain: 0.055,
+                exposure: 1.12,
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let tonemap_params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("shorebreak_tonemap_params"),
+            contents: bytemuck::bytes_of(&TonemapParams {
+                bloom_gain: 0.055,
+                exposure: 1.12,
+                vibrance: 1.32,
+                bloom_enabled: 1.0,
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        // Prebaked tileable 512x512 Rgba8Unorm Foam Height/Normal LUT (`[Nx, Ny, soft, hard]`).
+        let foam_lut_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shorebreak_foam_lut_512"),
+            size: wgpu::Extent3d {
+                width: FOAM_LUT_SIZE,
+                height: FOAM_LUT_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+            view_formats: &[],
+        });
+        let foam_lut_view = foam_lut_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Prebaked tileable 256x256 Rgba8Unorm Sand Micro-Grain Normal/AO/Glint LUT.
+        let sand_lut_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shorebreak_sand_lut_256"),
+            size: wgpu::Extent3d {
+                width: SAND_LUT_SIZE,
+                height: SAND_LUT_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+            view_formats: &[],
+        });
+        let sand_lut_view = sand_lut_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Baked 256x128 Rgba16Float Sky LUT (1 bilinear fetch per sky/reflection ray).
+        let sky_lut_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shorebreak_sky_lut_256x128"),
+            size: wgpu::Extent3d {
+                width: SKY_LUT_WIDTH,
+                height: SKY_LUT_HEIGHT,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+            view_formats: &[],
+        });
+        let sky_lut_view = sky_lut_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Per-frame 6x256 WaveLine LUT (6 rows per wave line = 36 rows total, Rgba32Float exact f32).
+        let waveline_lut_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shorebreak_waveline_lut_256x36"),
+            size: wgpu::Extent3d {
+                width: WAVELINE_LUT_WIDTH,
+                height: (ACTIVE_WAVE_LINES as u32) * WAVELINE_LUT_ROWS_PER_LINE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+            view_formats: &[],
+        });
+        let waveline_lut_view = waveline_lut_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Dispatch startup bake for Foam LUT + Sand LUT + Sky LUT.
+        let bake_foam_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shorebreak_bake_foam_cs"),
+            source: wgpu::ShaderSource::Wgsl(BAKE_FOAM_LUT_WGSL.into()),
+        });
+        let bake_foam_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shorebreak_bake_foam_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::StorageTexture {
+                    access: wgpu::StorageTextureAccess::WriteOnly,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                },
+                count: None,
+            }],
+        });
+        let bake_foam_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shorebreak_bake_foam_pl"),
+            bind_group_layouts: &[Some(&bake_foam_bgl)],
+            immediate_size: 0,
+        });
+        let bake_foam_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("cs_bake_foam_lut"),
+            layout: Some(&bake_foam_pl),
+            module: &bake_foam_mod,
+            entry_point: Some("cs_bake_foam_lut"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
+            },
+            cache: None,
+        });
+        let bake_foam_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shorebreak_bake_foam_bg"),
+            layout: &bake_foam_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&foam_lut_view),
+            }],
+        });
+
+        let bake_sand_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shorebreak_bake_sand_cs"),
+            source: wgpu::ShaderSource::Wgsl(BAKE_SAND_LUT_WGSL.into()),
+        });
+        let bake_sand_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("cs_bake_sand_lut"),
+            layout: Some(&bake_foam_pl),
+            module: &bake_sand_mod,
+            entry_point: Some("cs_bake_sand_lut"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
+            },
+            cache: None,
+        });
+        let bake_sand_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shorebreak_bake_sand_bg"),
+            layout: &bake_foam_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&sand_lut_view),
+            }],
+        });
+
+        let sky_lut_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shorebreak_bake_sky_cs"),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{SHOREBREAK_COMMON_WGSL}\n{BAKE_SKY_LUT_WGSL}").into(),
+            ),
+        });
+        let sky_lut_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shorebreak_sky_lut_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let sky_lut_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shorebreak_sky_lut_pl"),
+            bind_group_layouts: &[Some(&sky_lut_bgl)],
+            immediate_size: 0,
+        });
+        let sky_lut_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("cs_bake_sky_lut"),
+            layout: Some(&sky_lut_pl),
+            module: &sky_lut_mod,
+            entry_point: Some("cs_bake_sky_lut"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
+            },
+            cache: None,
+        });
+        let sky_lut_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shorebreak_sky_lut_bg"),
+            layout: &sky_lut_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: sky_lut_params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&sky_lut_view),
+                },
+            ],
+        });
+
+        let waveline_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shorebreak_waveline_lut_cs"),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{SHOREBREAK_COMMON_WGSL}\n{BUILD_WAVELINE_LUT_WGSL}").into(),
+            ),
+        });
+        let waveline_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shorebreak_waveline_lut_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba32Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let waveline_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shorebreak_waveline_lut_pl"),
+            bind_group_layouts: &[Some(&waveline_bgl)],
+            immediate_size: 0,
+        });
+        let waveline_lut_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("cs_build_waveline_lut"),
+            layout: Some(&waveline_pl),
+            module: &waveline_mod,
+            entry_point: Some("cs_build_waveline_lut"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
+            },
+            cache: None,
+        });
+        let waveline_lut_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shorebreak_waveline_lut_bg"),
+            layout: &waveline_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: waveline_params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&waveline_lut_view),
+                },
+            ],
+        });
+
+        // Live `FluxCausticsGpu` (256x256) driven by IFFT cascade 2 normals via spheremap adapter.
+        #[cfg(feature = "swe")]
+        let (flux_caustics, caustics_adapter_pipeline, caustics_adapter_bg, caustics_normal_tex, caustics_normal_view, caustics_view) = {
+            let fc = FluxCausticsGpu::new(device, CAUSTICS_RES)
+                .map_err(|e| NeptuneError::Execution(format!("FluxCausticsGpu init failed: {e}")))?;
+            let normal_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("shorebreak_caustics_sphere_normal"),
+                size: wgpu::Extent3d {
+                    width: CAUSTICS_RES,
+                    height: CAUSTICS_RES,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+                view_formats: &[],
+            });
+            let normal_view = normal_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let adapt_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("shorebreak_ifft_nf_to_sphere_cs"),
+                source: wgpu::ShaderSource::Wgsl(IFFT_NF_TO_SPHERE_WGSL.into()),
+            });
+            let adapt_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("shorebreak_ifft_nf_to_sphere_bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: wgpu::TextureFormat::Rgba16Float,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+            let adapt_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("shorebreak_ifft_nf_to_sphere_pl"),
+                bind_group_layouts: &[Some(&adapt_bgl)],
+                immediate_size: 0,
+            });
+            let adapt_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("cs_ifft_nf_to_sphere"),
+                layout: Some(&adapt_pl),
+                module: &adapt_mod,
+                entry_point: Some("cs_ifft_nf_to_sphere"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    zero_initialize_workgroup_memory: false,
+                    ..Default::default()
+                },
+                cache: None,
+            });
+            let adapt_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("shorebreak_ifft_nf_to_sphere_bg"),
+                layout: &adapt_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(ifft_ocean.cascade_normal_foam_view(2)),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&repeat_mip_samp),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&normal_view),
+                    },
+                ],
+            });
+            let cv = fc.caustics_view().clone();
+            (fc, adapt_pipe, adapt_bg, normal_tex, normal_view, cv)
+        };
+        #[cfg(not(feature = "swe"))]
+        let (caustics_fallback_tex, caustics_view) = {
+            let t = device.create_texture_with_data(
+                queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("shorebreak_caustics_fallback"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &[0u8; 8],
+            );
+            let v = t.create_view(&wgpu::TextureViewDescriptor::default());
+            (t, v)
+        };
+
+        // Live `FluidParticlesGpu` fed by `ShorebreakField::lip_segments_buffer()` + surf-roller emitters.
+        #[cfg(feature = "particles")]
+        let (particles, lip_count_buf) = {
+            let emitters = build_surf_particle_emitters(&field);
+            let p_cfg = FluidParticlesConfig {
+                particle_count: 24_576,
+                gravity: -9.81,
+                water_level_y: field.config.sea_level_y,
+                wind_velocity: [
+                    field.config.offshore_wind_xz[0],
+                    0.35,
+                    field.config.offshore_wind_xz[1],
+                ],
+                curl_frequency: 0.42,
+                curl_amplitude: 3.2,
+                mist_drag: 2.6,
+                droplet_drag: 0.65,
+                water_restitution: 0.25,
+                impact_radial_expand: 2.8,
+                mist_growth_rate: 0.55,
+                mist_updraft: 1.4,
+                respawn_enabled: true,
+            };
+            let mut ps = FluidParticlesGpu::new(device, p_cfg, &emitters);
+            let count_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("shorebreak_particles_lip_count"),
+                contents: bytemuck::cast_slice(&[0u32; 4]),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            });
+            if let Some(lip_buf) = field.lip_segments_buffer() {
+                ps.set_lip_segments_buffer(device, queue, lip_buf, &count_buf);
+            }
+            (ps, count_buf)
+        };
+
+        // Bake Foam, Sand, Sky LUTs and prime IFFT ocean once at init so frame 0 is immediately alive!
+        {
+            let mut init_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("shorebreak_startup_bake"),
+            });
+            {
+                let mut cpass = init_enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("shorebreak_bake_luts_pass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&bake_foam_pipe);
+                cpass.set_bind_group(0, &bake_foam_bg, &[]);
+                cpass.dispatch_workgroups(FOAM_LUT_SIZE.div_ceil(8), FOAM_LUT_SIZE.div_ceil(8), 1);
+
+                cpass.set_pipeline(&bake_sand_pipe);
+                cpass.set_bind_group(0, &bake_sand_bg, &[]);
+                cpass.dispatch_workgroups(SAND_LUT_SIZE.div_ceil(8), SAND_LUT_SIZE.div_ceil(8), 1);
+
+                cpass.set_pipeline(&sky_lut_pipeline);
+                cpass.set_bind_group(0, &sky_lut_bg, &[]);
+                cpass.dispatch_workgroups(SKY_LUT_WIDTH.div_ceil(8), SKY_LUT_HEIGHT.div_ceil(8), 1);
+            }
+            ifft_ocean.encode_step(&mut init_enc, queue, 0.0, 1.0 / 60.0);
+            queue.submit(Some(init_enc.finish()));
+        }
+
+        // 1024x1024 Directional Palm/Headland Shadow Map.
+        let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shorebreak_palm_shadow_1024"),
+            size: wgpu::Extent3d {
+                width: SHADOW_MAP_SIZE,
+                height: SHADOW_MAP_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Dummy 1x1 black bloom fallback for direct encode_tonemap_to_rgba8 calls.
+        let dummy_bloom_tex = device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("shorebreak_dummy_bloom"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &[0u8; 8],
+        );
+        let dummy_bloom_view = dummy_bloom_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let bathy_view = field
             .bathymetry_view()
@@ -3563,19 +4703,137 @@ impl ShorebreakSceneRenderer {
             .linear_sampler()
             .ok_or_else(|| NeptuneError::Execution("Missing linear sampler".into()))?;
 
-        // Sky dome pipeline.
+        // Procedural instanced coastal coconut palms & dune/headland foliage silhouettes.
+        let props = if field.config.use_cove_headland {
+            build_coastal_props(&field.config)
+        } else {
+            Vec::new()
+        };
+        let palm_count = props.len() as u32;
+        let palm_buf_bytes: Vec<u8> = if props.is_empty() {
+            bytemuck::bytes_of(&CoastalPropInstance::default()).to_vec()
+        } else {
+            bytemuck::cast_slice(&props).to_vec()
+        };
+        let palm_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("shorebreak_coastal_props"),
+            contents: &palm_buf_bytes,
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
+        // Directional Palm Shadow Pipeline (depth-only 1024x1024).
+        let palm_shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shorebreak_palm_shadow_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let palm_shadow_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shorebreak_palm_shadow_pl"),
+            bind_group_layouts: &[Some(&palm_shadow_bgl)],
+            immediate_size: 0,
+        });
+        let palm_shadow_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shorebreak_palm_shadow_shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{SHOREBREAK_COMMON_WGSL}\n{PALM_SHADOW_WGSL}").into(),
+            ),
+        });
+        let palm_shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shorebreak_palm_shadow_pipeline"),
+            layout: Some(&palm_shadow_pl),
+            vertex: wgpu::VertexState {
+                module: &palm_shadow_mod,
+                entry_point: Some("vs_shadow"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 1.5,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let palm_shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shorebreak_palm_shadow_bg"),
+            layout: &palm_shadow_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: shadow_uniforms_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: palm_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        // Sky dome pipeline (reads baked 256x128 Sky LUT + sharp analytical sun disc).
         let sky_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("shorebreak_sky_bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
         let sky_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("shorebreak_sky_pl"),
@@ -3622,21 +4880,43 @@ impl ShorebreakSceneRenderer {
         let sky_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shorebreak_sky_bg"),
             layout: &sky_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniforms_buf.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniforms_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&sky_lut_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&sky_samp),
+                },
+            ],
         });
 
-        // Terrain / seabed / mirror-wet swash sand mesh (`192x192` quads).
-        let grid_t = 192u32;
-        let terrain_indices = build_grid_indices(grid_t, grid_t);
+        // Adaptive 128x128 Terrain / Swash / Headland mesh with Foam LUT, Sand LUT, FluxCaustics, Shadow Map & Sky LUT.
+        let terrain_indices = build_grid_indices(SCENE_TERRAIN_GRID, SCENE_TERRAIN_GRID);
         let terrain_index_count = terrain_indices.len() as u32;
         let terrain_index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("shorebreak_terrain_indices"),
             contents: bytemuck::cast_slice(&terrain_indices),
             usage: wgpu::BufferUsages::INDEX,
         });
+        let tex_entry = |binding: u32, vis: wgpu::ShaderStages, dim: wgpu::TextureViewDimension, sample_type: wgpu::TextureSampleType| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: vis,
+            ty: wgpu::BindingType::Texture {
+                sample_type,
+                view_dimension: dim,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let flt_2d = |b: u32, vis: wgpu::ShaderStages| {
+            tex_entry(b, vis, wgpu::TextureViewDimension::D2, wgpu::TextureSampleType::Float { filterable: true })
+        };
         let terrain_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("shorebreak_terrain_bgl"),
             entries: &[
@@ -3650,30 +4930,45 @@ impl ShorebreakSceneRenderer {
                     },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
+                flt_2d(1, wgpu::ShaderStages::VERTEX_FRAGMENT), // bathy
+                flt_2d(2, wgpu::ShaderStages::VERTEX_FRAGMENT), // swash
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                flt_2d(4, wgpu::ShaderStages::FRAGMENT), // foam_lut
+                flt_2d(5, wgpu::ShaderStages::FRAGMENT), // sand_lut
+                flt_2d(6, wgpu::ShaderStages::FRAGMENT), // caustics
+                flt_2d(7, wgpu::ShaderStages::FRAGMENT), // sky_lut
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                tex_entry(10, wgpu::ShaderStages::FRAGMENT, wgpu::TextureViewDimension::D2, wgpu::TextureSampleType::Depth), // shadow_tex
+                wgpu::BindGroupLayoutEntry {
+                    binding: 11,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 12,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
             ],
@@ -3724,32 +5019,103 @@ impl ShorebreakSceneRenderer {
             multiview_mask: None,
             cache: None,
         });
-        let terrain_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("shorebreak_terrain_bg"),
-            layout: &terrain_bgl,
+        let make_terrain_bg = |sw_idx: usize, label: &str| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &terrain_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: uniforms_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(bathy_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(swash.view_at(sw_idx)) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(sampler) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&foam_lut_view) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&sand_lut_view) },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&caustics_view) },
+                    wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&sky_lut_view) },
+                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&repeat_mip_samp) },
+                    wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::Sampler(&sky_samp) },
+                    wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&shadow_view) },
+                    wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::Sampler(&shadow_cmp_samp) },
+                    wgpu::BindGroupEntry { binding: 12, resource: shadow_uniforms_buf.as_entire_binding() },
+                ],
+            })
+        };
+        let terrain_bgs = [
+            make_terrain_bg(0, "shorebreak_terrain_bg_0"),
+            make_terrain_bg(1, "shorebreak_terrain_bg_1"),
+        ];
+
+        // Mirror-Wet Sand SSR fullscreen overlay (`reflect_bank` reflecting palms & headland on wet beach).
+        let wet_ssr_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shorebreak_wet_ssr_bgl"),
             entries: &[
-                wgpu::BindGroupEntry {
+                wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    resource: uniforms_buf.as_entire_binding(),
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(bathy_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(swash.view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(sampler),
+                flt_2d(1, wgpu::ShaderStages::FRAGMENT), // bathy
+                flt_2d(2, wgpu::ShaderStages::FRAGMENT), // swash
+                flt_2d(3, wgpu::ShaderStages::FRAGMENT), // refract_col
+                tex_entry(4, wgpu::ShaderStages::FRAGMENT, wgpu::TextureViewDimension::D2, wgpu::TextureSampleType::Depth), // refract_depth
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
                 },
             ],
         });
+        let wet_ssr_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shorebreak_wet_ssr_pl"),
+            bind_group_layouts: &[Some(&wet_ssr_bgl)],
+            immediate_size: 0,
+        });
+        let wet_ssr_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shorebreak_wet_ssr_shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{SHOREBREAK_COMMON_WGSL}\n{WET_SAND_SSR_WGSL}").into(),
+            ),
+        });
+        let wet_ssr_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shorebreak_wet_ssr_pipeline"),
+            layout: Some(&wet_ssr_pl),
+            vertex: wgpu::VertexState {
+                module: &wet_ssr_mod,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &wet_ssr_mod,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
 
-        // Shoaling surf ocean + horizon apron mesh (`192x192` quads).
-        let grid_o = 192u32;
-        let ocean_indices = build_grid_indices(grid_o, grid_o);
+        // Adaptive 128x128 Shoaling Ocean mesh (`@group(0)` = existing 0..5, `@group(1)` = WaveLine/Sky/IFFT/Foam LUTs).
+        let ocean_indices = build_grid_indices(SCENE_OCEAN_GRID, SCENE_OCEAN_GRID);
         let ocean_index_count = ocean_indices.len() as u32;
         let ocean_index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("shorebreak_ocean_indices"),
@@ -3769,57 +5135,57 @@ impl ShorebreakSceneRenderer {
                     },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
+                flt_2d(1, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                flt_2d(2, wgpu::ShaderStages::VERTEX_FRAGMENT),
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
+                flt_2d(4, wgpu::ShaderStages::FRAGMENT),
+                tex_entry(5, wgpu::ShaderStages::FRAGMENT, wgpu::TextureViewDimension::D2, wgpu::TextureSampleType::Depth),
+            ],
+        });
+        let aux_entries = [
+            tex_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT, wgpu::TextureViewDimension::D2, wgpu::TextureSampleType::Float { filterable: false }), // waveline_lut (Rgba32Float)
+            flt_2d(1, wgpu::ShaderStages::FRAGMENT), // sky_lut
+            tex_entry(2, wgpu::ShaderStages::VERTEX_FRAGMENT, wgpu::TextureViewDimension::D2Array, wgpu::TextureSampleType::Float { filterable: true }), // ifft_disp
+            tex_entry(3, wgpu::ShaderStages::FRAGMENT, wgpu::TextureViewDimension::D2Array, wgpu::TextureSampleType::Float { filterable: true }), // ifft_nf
+            flt_2d(4, wgpu::ShaderStages::FRAGMENT), // foam_lut
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ];
+        let ocean_aux_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shorebreak_ocean_aux_bgl"),
+            entries: &aux_entries,
+        });
+        let ocean_aux_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shorebreak_ocean_aux_bg"),
+            layout: &ocean_aux_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&waveline_lut_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&sky_lut_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(ifft_ocean.displacement_view()) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(ifft_ocean.normal_foam_view()) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&foam_lut_view) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&repeat_mip_samp) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&sky_samp) },
             ],
         });
         let ocean_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("shorebreak_ocean_pl"),
-            bind_group_layouts: &[Some(&ocean_bgl)],
+            bind_group_layouts: &[Some(&ocean_bgl), Some(&ocean_aux_bgl)],
             immediate_size: 0,
         });
         let ocean_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -3864,24 +5230,231 @@ impl ShorebreakSceneRenderer {
             cache: None,
         });
 
-        // Optional ACES Filmic HDR -> RGBA8 tonemap helper pipeline.
-        let tonemap_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("shorebreak_tonemap_bgl"),
+        // Upgraded Scene Barrel Ribbon / Curtain / Cauliflower Roller pipelines (`@group(0)` = existing 0..5, `@group(1)` = aux LUTs/IFFT).
+        let ribbon_aux_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shorebreak_ribbon_aux_bgl"),
+            entries: &aux_entries,
+        });
+        let ribbon_aux_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shorebreak_ribbon_aux_bg"),
+            layout: &ribbon_aux_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&waveline_lut_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&sky_lut_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(ifft_ocean.displacement_view()) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(ifft_ocean.normal_foam_view()) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&foam_lut_view) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&repeat_mip_samp) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&sky_samp) },
+            ],
+        });
+        let scene_ribbon_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shorebreak_scene_ribbon_pl"),
+            bind_group_layouts: &[Some(ribbon.bind_group_layout()), Some(&ribbon_aux_bgl)],
+            immediate_size: 0,
+        });
+        let scene_ribbon_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shorebreak_scene_barrel_ribbon_shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{SHOREBREAK_COMMON_WGSL}\n{BARREL_RIBBON_SHARED_FN}\n{BARREL_RIBBON_SCENE_WGSL}").into(),
+            ),
+        });
+        let scene_ribbon_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shorebreak_scene_barrel_ribbon_pipeline"),
+            layout: Some(&scene_ribbon_pl),
+            vertex: wgpu::VertexState {
+                module: &scene_ribbon_mod,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &scene_ribbon_mod,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let scene_curtain_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shorebreak_scene_curtain_shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{SHOREBREAK_COMMON_WGSL}\n{CURTAIN_SCENE_WGSL}").into(),
+            ),
+        });
+        let scene_curtain_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shorebreak_scene_curtain_pipeline"),
+            layout: Some(&scene_ribbon_pl),
+            vertex: wgpu::VertexState {
+                module: &scene_curtain_mod,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &scene_curtain_mod,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let scene_roller_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shorebreak_scene_roller_shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{SHOREBREAK_COMMON_WGSL}\n{IMPACT_ROLLER_SCENE_WGSL}").into(),
+            ),
+        });
+        let scene_roller_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shorebreak_scene_roller_pipeline"),
+            layout: Some(&scene_ribbon_pl),
+            vertex: wgpu::VertexState {
+                module: &scene_roller_mod,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &scene_roller_mod,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // Quarter-res 2-pass separable Bloom pipeline (`threshold = 1.35`, Karis average).
+        let bloom_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shorebreak_bloom_bgl"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
                     count: None,
                 },
+                flt_2d(1, wgpu::ShaderStages::FRAGMENT),
                 wgpu::BindGroupLayoutEntry {
-                    binding: 1,
+                    binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let bloom_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shorebreak_bloom_pl"),
+            bind_group_layouts: &[Some(&bloom_bgl)],
+            immediate_size: 0,
+        });
+        let bloom_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shorebreak_bloom_shader"),
+            source: wgpu::ShaderSource::Wgsl(BLOOM_WGSL.into()),
+        });
+        let bloom_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shorebreak_bloom_pipeline"),
+            layout: Some(&bloom_pl),
+            vertex: wgpu::VertexState {
+                module: &bloom_mod,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &bloom_mod,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // AgX Filmic + Karis-RCAS 5-Tap + Quarter-res Bloom tonemap pipeline.
+        let tonemap_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shorebreak_tonemap_bgl"),
+            entries: &[
+                flt_2d(0, wgpu::ShaderStages::FRAGMENT), // hdr_tex
+                flt_2d(1, wgpu::ShaderStages::FRAGMENT), // bloom_tex
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
             ],
@@ -3921,23 +5494,7 @@ impl ShorebreakSceneRenderer {
             cache: None,
         });
 
-        // Procedural instanced coastal coconut palms & dune/headland foliage silhouettes.
-        let props = if field.config.use_cove_headland {
-            build_coastal_props(&field.config)
-        } else {
-            Vec::new()
-        };
-        let palm_count = props.len() as u32;
-        let palm_buf_bytes: Vec<u8> = if props.is_empty() {
-            bytemuck::bytes_of(&CoastalPropInstance::default()).to_vec()
-        } else {
-            bytemuck::cast_slice(&props).to_vec()
-        };
-        let palm_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("shorebreak_coastal_props"),
-            contents: &palm_buf_bytes,
-            usage: wgpu::BufferUsages::STORAGE,
-        });
+        // Upgraded Coconut Palm & Headland Shrub render pipeline.
         let palm_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("shorebreak_palm_bgl"),
             entries: &[
@@ -3959,6 +5516,13 @@ impl ShorebreakSceneRenderer {
                         has_dynamic_offset: false,
                         min_binding_size: None,
                     },
+                    count: None,
+                },
+                flt_2d(2, wgpu::ShaderStages::FRAGMENT), // sky_lut
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
             ],
@@ -4013,47 +5577,118 @@ impl ShorebreakSceneRenderer {
             label: Some("shorebreak_palm_bg"),
             layout: &palm_bgl,
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: palm_buf.as_entire_binding(),
-                },
+                wgpu::BindGroupEntry { binding: 0, resource: uniforms_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: palm_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&sky_lut_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&sky_samp) },
             ],
         });
 
+        let foam_bytes = (FOAM_LUT_SIZE as usize) * (FOAM_LUT_SIZE as usize) * 4;
+        let sand_bytes = (SAND_LUT_SIZE as usize) * (SAND_LUT_SIZE as usize) * 4;
+        let sky_bytes = (SKY_LUT_WIDTH as usize) * (SKY_LUT_HEIGHT as usize) * 8;
+        let wl_bytes = (WAVELINE_LUT_WIDTH as usize)
+            * ((ACTIVE_WAVE_LINES as u32) * WAVELINE_LUT_ROWS_PER_LINE) as usize
+            * 16;
+        let shadow_bytes = (SHADOW_MAP_SIZE as usize) * (SHADOW_MAP_SIZE as usize) * 4;
         let static_vram_bytes = ((terrain_index_count + ocean_index_count) as usize) * 4
             + std::mem::size_of::<ShorebreakGpuUniforms>()
-            + palm_buf_bytes.len();
+            + palm_buf_bytes.len()
+            + foam_bytes
+            + sand_bytes
+            + sky_bytes
+            + wl_bytes
+            + shadow_bytes;
 
         Ok(Self {
             field,
             swash,
             ribbon,
             spindrift,
+            ifft_ocean,
+            ifft_primed: true,
+            #[cfg(feature = "swe")]
+            flux_caustics,
+            #[cfg(feature = "swe")]
+            caustics_adapter_pipeline,
+            #[cfg(feature = "swe")]
+            caustics_adapter_bg,
+            #[cfg(feature = "swe")]
+            _caustics_normal_tex: caustics_normal_tex,
+            #[cfg(feature = "swe")]
+            caustics_normal_view,
+            #[cfg(not(feature = "swe"))]
+            _caustics_fallback_tex: caustics_fallback_tex,
+            _caustics_view: caustics_view,
+            #[cfg(feature = "particles")]
+            particles,
+            #[cfg(feature = "particles")]
+            lip_count_buf,
+            #[cfg(all(feature = "particles", feature = "vapor"))]
+            spray_volume: None,
             uniforms_buf,
+            shadow_uniforms_buf,
+            waveline_params_buf,
+            sky_lut_params_buf,
+            bloom_h_params_buf,
+            bloom_v_params_buf,
+            tonemap_params_buf,
+            _repeat_mip_samp: repeat_mip_samp,
+            _sky_samp: sky_samp,
+            _shadow_cmp_samp: shadow_cmp_samp,
+            _foam_lut_tex: foam_lut_tex,
+            _foam_lut_view: foam_lut_view,
+            _sand_lut_tex: sand_lut_tex,
+            _sand_lut_view: sand_lut_view,
+            _sky_lut_tex: sky_lut_tex,
+            _sky_lut_view: sky_lut_view,
+            sky_lut_pipeline,
+            sky_lut_bg,
+            sky_lut_dirty: false,
+            _waveline_lut_tex: waveline_lut_tex,
+            _waveline_lut_view: waveline_lut_view,
+            waveline_lut_pipeline,
+            waveline_lut_bg,
+            _shadow_tex: shadow_tex,
+            shadow_view,
+            palm_shadow_pipeline,
+            palm_shadow_bg,
             sky_pipeline,
             sky_bg,
             terrain_pipeline,
             terrain_index_buf,
             terrain_index_count,
-            terrain_bg,
+            terrain_bgs,
+            wet_ssr_pipeline,
+            wet_ssr_bgl,
             ocean_pipeline,
             ocean_bgl,
+            _ocean_aux_bgl: ocean_aux_bgl,
+            ocean_aux_bg,
             ocean_index_buf,
             ocean_index_count,
+            scene_ribbon_pipeline,
+            scene_curtain_pipeline,
+            scene_roller_pipeline,
+            _ribbon_aux_bgl: ribbon_aux_bgl,
+            ribbon_aux_bg,
+            bloom_pipeline,
+            bloom_bgl,
             tonemap_pipeline,
             tonemap_bgl,
+            _dummy_bloom_tex: dummy_bloom_tex,
+            dummy_bloom_view,
             palm_pipeline,
             palm_bg,
             palm_count,
             refract: None,
-            hdr_fallback: None,
+            post: None,
+            readback: None,
             color_format,
             depth_format,
             static_vram_bytes,
+            last_light_vp: light_vp_mat.to_cols_array_2d(),
+            last_light_depth_range: light_depth_range,
         })
     }
 
@@ -4091,16 +5726,33 @@ impl ShorebreakSceneRenderer {
         &self.spindrift
     }
 
-    /// Total GPU VRAM bytes allocated across field, swash map, ribbons, spindrift, and snapshots.
+    /// Total GPU VRAM bytes allocated across field, swash map, IFFT, caustics, particles, vapor, ribbons, spindrift, and snapshots.
     #[must_use]
     pub fn allocated_vram_bytes(&self) -> usize {
-        self.field.allocated_vram_bytes()
+        #[cfg_attr(not(any(feature = "swe", feature = "particles")), allow(unused_mut))]
+        let mut bytes = self.field.allocated_vram_bytes()
             + self.swash.allocated_vram_bytes()
             + self.ribbon.allocated_vram_bytes()
             + self.spindrift.allocated_vram_bytes()
+            + self.ifft_ocean.allocated_vram_bytes()
             + self.static_vram_bytes
             + self.refract.as_ref().map_or(0, |r| r.vram_bytes)
-            + self.hdr_fallback.as_ref().map_or(0, |(w, h, ..)| (*w as usize) * (*h as usize) * 12)
+            + self.post.as_ref().map_or(0, |p| p.vram_bytes)
+            + self.readback.as_ref().map_or(0, |rb| rb.vram_bytes);
+        #[cfg(feature = "swe")]
+        {
+            bytes += self.flux_caustics.allocated_vram_bytes()
+                + (CAUSTICS_RES as usize) * (CAUSTICS_RES as usize) * 8;
+        }
+        #[cfg(feature = "particles")]
+        {
+            bytes += self.particles.allocated_vram_bytes();
+        }
+        #[cfg(all(feature = "particles", feature = "vapor"))]
+        {
+            bytes += self.spray_volume.as_ref().map_or(0, FluidSprayVolume::allocated_vram_bytes);
+        }
+        bytes
     }
 
     fn ensure_refraction_targets(
@@ -4156,179 +5808,276 @@ impl ShorebreakSceneRenderer {
             .breaker_segments_buffer()
             .ok_or_else(|| NeptuneError::Execution("Missing breaker segments buffer".into()))?;
 
-        let ocean_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("shorebreak_ocean_bg"),
-            layout: &self.ocean_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniforms_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(bathy_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(self.swash.view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&color_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&depth_view),
-                },
-            ],
-        });
+        let make_ocean_bg = |sw_idx: usize, label: &str| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &self.ocean_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.uniforms_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(bathy_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(self.swash.view_at(sw_idx)) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(sampler) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&color_view) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&depth_view) },
+                ],
+            })
+        };
+        let ocean_bgs = [
+            make_ocean_bg(0, "shorebreak_ocean_bg_0"),
+            make_ocean_bg(1, "shorebreak_ocean_bg_1"),
+        ];
+        let make_wet_ssr_bg = |sw_idx: usize, label: &str| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &self.wet_ssr_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.uniforms_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(bathy_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(self.swash.view_at(sw_idx)) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&color_view) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&depth_view) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(sampler) },
+                ],
+            })
+        };
+        let wet_ssr_bgs = [
+            make_wet_ssr_bg(0, "shorebreak_wet_ssr_bg_0"),
+            make_wet_ssr_bg(1, "shorebreak_wet_ssr_bg_1"),
+        ];
         let ribbon_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shorebreak_ribbon_bg"),
             layout: self.ribbon.bind_group_layout(),
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniforms_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(bathy_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&color_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: seg_buf.as_entire_binding(),
-                },
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniforms_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(bathy_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&color_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&depth_view) },
+                wgpu::BindGroupEntry { binding: 5, resource: seg_buf.as_entire_binding() },
             ],
         });
         let spindrift_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shorebreak_spindrift_bg"),
             layout: self.spindrift.render_bind_group_layout(),
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniforms_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.spindrift.splats_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(bathy_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniforms_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: self.spindrift.splats_buffer().as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&depth_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(bathy_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(sampler) },
             ],
         });
 
-        let vram_bytes = (width as usize) * (height as usize) * 12; // Rgba16Float (8) + Depth32Float (4)
+        #[cfg(all(feature = "particles", feature = "vapor"))]
+        {
+            let mut sv = FluidSprayVolume::new(
+                device,
+                self.particles.particle_buffer(),
+                self.particles.alive_indices_buffer(),
+                self.color_format,
+                width,
+                height,
+                &depth_view,
+            );
+            sv.params = FluidSprayVolumeParams {
+                k_ext: 1.25,
+                k_sun: 1.15,
+                phase_g: 0.68,
+                powder_k: 2.4,
+                shutter_s: 1.0 / 60.0,
+                max_stretch_radii: 3.5,
+                sun_radiance: [2.25, 1.55, 0.88],
+                sky_ambient: [0.22, 0.31, 0.42],
+                rainbow_intensity: 0.0,
+                ..Default::default()
+            };
+            self.spray_volume = Some(sv);
+        }
+
+        let vram_bytes = (width as usize) * (height as usize) * 12;
         self.refract = Some(RefractionTargets {
             width,
             height,
             color_tex,
-            color_view,
+            _color_view: color_view,
             depth_tex,
-            depth_view,
-            ocean_bg,
+            _depth_view: depth_view,
+            ocean_bgs,
             ribbon_bg,
+            wet_ssr_bgs,
             spindrift_bg,
             vram_bytes,
         });
         Ok(())
     }
 
-    fn rebuild_swash_bind_groups(&mut self, device: &wgpu::Device) -> Result<(), NeptuneError> {
-        let bathy_view = self
-            .field
-            .bathymetry_view()
-            .ok_or_else(|| NeptuneError::Execution("Missing bathymetry view".into()))?;
+    fn ensure_post_targets(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        if let Some(p) = &self.post
+            && p.width == width
+            && p.height == height
+        {
+            return;
+        }
+        let bloom_w = (width / 4).max(1);
+        let bloom_h = (height / 4).max(1);
+        let bsize = wgpu::Extent3d {
+            width: bloom_w,
+            height: bloom_h,
+            depth_or_array_layers: 1,
+        };
+        let make_b = |label: &str| {
+            let t = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: bsize,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let v = t.create_view(&wgpu::TextureViewDescriptor::default());
+            (t, v)
+        };
+        let (bloom_a_tex, bloom_a_view) = make_b("shorebreak_bloom_a");
+        let (bloom_b_tex, bloom_b_view) = make_b("shorebreak_bloom_b");
+        self.post = Some(PostTargets {
+            width,
+            height,
+            bloom_w,
+            bloom_h,
+            _bloom_a_tex: bloom_a_tex,
+            bloom_a_view,
+            _bloom_b_tex: bloom_b_tex,
+            bloom_b_view,
+            vram_bytes: (bloom_w as usize) * (bloom_h as usize) * 16,
+        });
+        // Invalidate cached readback bind groups since bloom views changed.
+        self.readback = None;
+    }
+
+    fn ensure_readback_cache(
+        &mut self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+    ) -> Result<(), NeptuneError> {
+        self.ensure_post_targets(device, width, height);
+        if let Some(rb) = &self.readback
+            && rb.width == width
+            && rb.height == height
+        {
+            return Ok(());
+        }
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let hdr_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shorebreak_hdr_target"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.color_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let hdr_view = hdr_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shorebreak_depth_target"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.depth_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shorebreak_rgba8_out"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let row_bytes = width * 4;
+        let padded_row = row_bytes.div_ceil(256) * 256;
+        let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shorebreak_rgba8_readback"),
+            size: (padded_row as u64) * (height as u64),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let sampler = self
             .field
             .linear_sampler()
             .ok_or_else(|| NeptuneError::Execution("Missing linear sampler".into()))?;
-        let terrain_bgl = self.terrain_pipeline.get_bind_group_layout(0);
-        self.terrain_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("shorebreak_terrain_bg"),
-            layout: &terrain_bgl,
+        let post = self
+            .post
+            .as_ref()
+            .ok_or_else(|| NeptuneError::Execution("Post targets missing".into()))?;
+        let bloom_h_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shorebreak_bloom_h_bg"),
+            layout: &self.bloom_bgl,
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniforms_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(bathy_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(self.swash.view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
+                wgpu::BindGroupEntry { binding: 0, resource: self.bloom_h_params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&hdr_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
             ],
         });
-        if let Some(r) = &mut self.refract {
-            r.ocean_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("shorebreak_ocean_bg"),
-                layout: &self.ocean_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.uniforms_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(bathy_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(self.swash.view()),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Sampler(sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&r.color_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::TextureView(&r.depth_view),
-                    },
-                ],
-            });
-        }
+        let bloom_v_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shorebreak_bloom_v_bg"),
+            layout: &self.bloom_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.bloom_v_params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&post.bloom_a_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
+            ],
+        });
+        let tonemap_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shorebreak_tonemap_cached_bg"),
+            layout: &self.tonemap_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&hdr_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&post.bloom_b_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: self.tonemap_params_buf.as_entire_binding() },
+            ],
+        });
+        let vram_bytes = (width as usize) * (height as usize) * 16
+            + (padded_row as usize) * (height as usize);
+        self.readback = Some(ReadbackCache {
+            width,
+            height,
+            hdr_tex,
+            _hdr_view: hdr_view,
+            depth_tex,
+            _depth_view: depth_view,
+            out_tex,
+            out_view,
+            readback_buf,
+            padded_row,
+            bloom_h_bg,
+            bloom_v_bg,
+            tonemap_bg,
+            vram_bytes,
+        });
         Ok(())
     }
 
-    /// Encode compute updates (Eikonal wavefront, zero-readback breakers, hysteretic swash, and
-    /// spindrift emission) followed by the two-pass HDR coastal render into caller-owned
-    /// `color_tex` (`COPY_SRC | RENDER_ATTACHMENT`) and `depth_tex` (`COPY_SRC | RENDER_ATTACHMENT`).
+    /// Encode compute updates (IFFT ocean, WaveLine LUT, FluxCaustics, Eikonal wavefront, breakers,
+    /// hysteretic swash, spindrift, and `FluidParticlesGpu`), shadow map, opaque terrain/palms,
+    /// wet-sand SSR, ocean, 3D barrels/curtains/cauliflower rollers, and volumetric spray into
+    /// caller-owned `color_tex` and `depth_tex`.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_render(
         &mut self,
@@ -4407,20 +6156,143 @@ impl ShorebreakSceneRenderer {
         };
         queue.write_buffer(&self.uniforms_buf, 0, bytemuck::bytes_of(&uniforms));
 
-        // 1) Compute passes: Eikonal refinement, zero-readback breaker/lip emit, swash, spindrift.
+        let (light_vp_mat, light_depth_range) = compute_sun_light_vp(sun);
+        self.last_light_vp = light_vp_mat.to_cols_array_2d();
+        self.last_light_depth_range = light_depth_range;
+        queue.write_buffer(
+            &self.shadow_uniforms_buf,
+            0,
+            bytemuck::bytes_of(&PalmShadowUniforms {
+                light_vp: self.last_light_vp,
+                sun_time: [sun.x, sun.y, sun.z, camera.time_secs],
+            }),
+        );
+        queue.write_buffer(
+            &self.waveline_params_buf,
+            0,
+            bytemuck::bytes_of(&WaveLineLutParams {
+                time_period_tau_sea: [
+                    camera.time_secs,
+                    cfg.wave_line_period_s,
+                    cfg.tau_phase_base_s,
+                    cfg.sea_level_y,
+                ],
+                domain_z_min_max: [-112.0, 92.0, 0.0, 0.0],
+            }),
+        );
+
+        // 1) Compute passes: Sky LUT (when dirty), IFFT ocean, WaveLine LUT, Caustics, Eikonal, Swash, Spindrift, Particles.
+        if self.sky_lut_dirty {
+            queue.write_buffer(
+                &self.sky_lut_params_buf,
+                0,
+                bytemuck::bytes_of(&SkyLutParams {
+                    sun_dir_pad: [sun.x, sun.y, sun.z, 0.0],
+                    sun_col_pad: [cfg.sun_color[0], cfg.sun_color[1], cfg.sun_color[2], 0.0],
+                    zenith_pad: [cfg.sky_zenith[0], cfg.sky_zenith[1], cfg.sky_zenith[2], 0.0],
+                    horizon_time: [cfg.sky_horizon[0], cfg.sky_horizon[1], cfg.sky_horizon[2], camera.time_secs],
+                }),
+            );
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("shorebreak_sky_lut_refresh"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.sky_lut_pipeline);
+            cpass.set_bind_group(0, &self.sky_lut_bg, &[]);
+            cpass.dispatch_workgroups(SKY_LUT_WIDTH.div_ceil(8), SKY_LUT_HEIGHT.div_ceil(8), 1);
+            self.sky_lut_dirty = false;
+        }
+
+        if step_sim || !self.ifft_primed {
+            self.ifft_ocean.encode_step(
+                encoder,
+                queue,
+                camera.time_secs,
+                camera.dt_secs.max(1.0 / 120.0),
+            );
+            self.ifft_primed = true;
+        }
+
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("shorebreak_waveline_lut_pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.waveline_lut_pipeline);
+            cpass.set_bind_group(0, &self.waveline_lut_bg, &[]);
+            cpass.dispatch_workgroups(
+                WAVELINE_LUT_WIDTH.div_ceil(64),
+                ACTIVE_WAVE_LINES as u32,
+                1,
+            );
+            #[cfg(feature = "swe")]
+            {
+                cpass.set_pipeline(&self.caustics_adapter_pipeline);
+                cpass.set_bind_group(0, &self.caustics_adapter_bg, &[]);
+                cpass.dispatch_workgroups(CAUSTICS_RES.div_ceil(8), CAUSTICS_RES.div_ceil(8), 1);
+            }
+        }
+
+        #[cfg(feature = "swe")]
+        {
+            self.flux_caustics.encode_step_from_normal_map(
+                device,
+                queue,
+                encoder,
+                &self.caustics_normal_view,
+                sun.to_array(),
+                camera.time_secs,
+                0.85,
+                2.6,
+            );
+        }
+
         self.field.encode_update(queue, encoder, camera.time_secs, false);
+
         if step_sim && camera.dt_secs > 0.0 {
             self.swash
                 .encode_step(queue, encoder, &self.field.config, camera.time_secs, camera.dt_secs);
-            self.rebuild_swash_bind_groups(device)?;
             self.spindrift
                 .encode_emit(queue, encoder, &self.field.config, camera.time_secs, camera.dt_secs);
+            #[cfg(feature = "particles")]
+            {
+                if let Some(ind_buf) = self.field.indirect_roller_buffer() {
+                    encoder.copy_buffer_to_buffer(ind_buf, 4, &self.lip_count_buf, 0, 4);
+                    encoder.copy_buffer_to_buffer(ind_buf, 4, &self.lip_count_buf, 4, 4);
+                }
+                self.particles.upload_uniforms(queue, camera.dt_secs);
+                self.particles.encode_step(encoder);
+                self.particles.encode_compact_alive(encoder);
+            }
         }
 
+        // 2) Directional Palm/Headland Shadow Pass (1024x1024 Depth32Float).
+        if self.palm_count > 0 {
+            let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shorebreak_palm_shadow_pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            spass.set_pipeline(&self.palm_shadow_pipeline);
+            spass.set_bind_group(0, &self.palm_shadow_bg, &[]);
+            spass.draw(0..PALM_VERTS_PER_INSTANCE, 0..self.palm_count);
+        }
+
+        let sw_idx = self.swash.active_index();
         let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        // 2) Pass 1: Golden-hour Rayleigh/Mie sky + sand beach/seabed/headland/swash/RGB caustics.
+        // 3) Pass 1: Baked Sky dome + 128x128 Terrain/Swash/FoamLUT/SandLUT/FluxCaustics/Shadow + Detailed Palms.
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shorebreak_pass1_opaque"),
@@ -4455,18 +6327,18 @@ impl ShorebreakSceneRenderer {
             pass.draw(0..3, 0..1);
 
             pass.set_pipeline(&self.terrain_pipeline);
-            pass.set_bind_group(0, &self.terrain_bg, &[]);
+            pass.set_bind_group(0, &self.terrain_bgs[sw_idx], &[]);
             pass.set_index_buffer(self.terrain_index_buf.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..self.terrain_index_count, 0, 0..1);
 
             if self.palm_count > 0 {
                 pass.set_pipeline(&self.palm_pipeline);
                 pass.set_bind_group(0, &self.palm_bg, &[]);
-                pass.draw(0..1284, 0..self.palm_count);
+                pass.draw(0..PALM_VERTS_PER_INSTANCE, 0..self.palm_count);
             }
         }
 
-        // 3) Copy color & depth for Beer-Lambert shallow seabed refraction and soft particle fade.
+        // 4) Copy color & depth for seabed refraction, wet-sand SSR, ocean SSR, and soft particle fade.
         let copy_size = wgpu::Extent3d {
             width,
             height,
@@ -4512,7 +6384,7 @@ impl ShorebreakSceneRenderer {
             .indirect_roller_buffer()
             .ok_or_else(|| NeptuneError::Execution("Indirect roller buffer missing".into()))?;
 
-        // 4) Pass 2: Shoaling surf ocean + 3D barrels + falling curtains + rollers + spindrift.
+        // 5) Pass 2: Wet-sand SSR (`reflect_bank`) + Shoaling Ocean + Seamless 3D Barrels + Porous Curtains + Cauliflower Rollers + Spindrift.
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shorebreak_pass2_water_fx"),
@@ -4537,21 +6409,164 @@ impl ShorebreakSceneRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            pass.set_pipeline(&self.wet_ssr_pipeline);
+            pass.set_bind_group(0, &refract.wet_ssr_bgs[sw_idx], &[]);
+            pass.draw(0..3, 0..1);
+
             pass.set_pipeline(&self.ocean_pipeline);
-            pass.set_bind_group(0, &refract.ocean_bg, &[]);
+            pass.set_bind_group(0, &refract.ocean_bgs[sw_idx], &[]);
+            pass.set_bind_group(1, &self.ocean_aux_bg, &[]);
             pass.set_index_buffer(self.ocean_index_buf.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..self.ocean_index_count, 0, 0..1);
 
-            self.ribbon.encode_draw(&mut pass, &refract.ribbon_bg, indirect_buf);
+            pass.set_bind_group(0, &refract.ribbon_bg, &[]);
+            pass.set_bind_group(1, &self.ribbon_aux_bg, &[]);
+            pass.set_pipeline(&self.scene_ribbon_pipeline);
+            pass.set_index_buffer(self.ribbon.ribbon_index_buf.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..self.ribbon.ribbon_index_count, 0, 0..(ACTIVE_WAVE_LINES as u32));
+
+            pass.set_pipeline(&self.scene_curtain_pipeline);
+            pass.set_index_buffer(self.ribbon.curtain_index_buf.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..self.ribbon.curtain_index_count, 0, 0..(ACTIVE_WAVE_LINES as u32));
+
+            pass.set_pipeline(&self.scene_roller_pipeline);
+            pass.draw_indirect(indirect_buf, 0);
+
             self.spindrift.encode_draw(&mut pass, &refract.spindrift_bg);
         }
 
-        let _ = (refract.color_tex.width(), refract.depth_tex.width());
+        // 6) Copy final water depth for soft volumetric spray clipping, then composite `FluidSprayVolume`.
+        #[cfg(all(feature = "particles", feature = "vapor"))]
+        if let Some(sv) = self.spray_volume.as_mut() {
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: depth_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::DepthOnly,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &refract.depth_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::DepthOnly,
+                },
+                copy_size,
+            );
+            let v = camera.view;
+            let cam_right = [v[0][0], v[1][0], v[2][0]];
+            let cam_up = [v[0][1], v[1][1], v[2][1]];
+            let cam_forward = [-v[0][2], -v[1][2], -v[2][2]];
+            let spray_frame = FluidSprayVolumeFrame {
+                view_proj: camera.view_proj,
+                inv_view_proj: camera.inv_view_proj,
+                sun_view_proj: self.last_light_vp,
+                sun_depth_range_m: self.last_light_depth_range,
+                cam_pos: camera.position,
+                cam_right,
+                cam_up,
+                cam_forward,
+                sun_dir: sun.to_array(),
+                near: camera.near,
+                far: camera.far,
+            };
+            sv.set_time_s(camera.time_secs);
+            sv.encode(
+                queue,
+                encoder,
+                self.particles.indirect_args_buffer(),
+                &spray_frame,
+                &color_view,
+            );
+        }
+
         Ok(())
     }
 
-    /// Encode ACES Filmic tonemapping + subtle golden highlight roll-off from an HDR `Rgba16Float`
-    /// view into an `Rgba8Unorm` target view (convenient for headless PNG capture).
+    fn encode_bloom_passes(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        bloom_h_bg: &wgpu::BindGroup,
+        bloom_v_bg: &wgpu::BindGroup,
+        width: u32,
+        height: u32,
+    ) {
+        let Some(post) = &self.post else {
+            return;
+        };
+        queue.write_buffer(
+            &self.bloom_h_params_buf,
+            0,
+            bytemuck::bytes_of(&BloomParams {
+                inv_hdr_size: [1.0 / width.max(1) as f32, 1.0 / height.max(1) as f32],
+                threshold: 1.65,
+                knee: 0.35,
+                dir_x: 1.0,
+                dir_y: 0.0,
+                bloom_gain: 0.055,
+                exposure: 1.12,
+            }),
+        );
+        queue.write_buffer(
+            &self.bloom_v_params_buf,
+            0,
+            bytemuck::bytes_of(&BloomParams {
+                inv_hdr_size: [1.0 / post.bloom_w.max(1) as f32, 1.0 / post.bloom_h.max(1) as f32],
+                threshold: 0.0,
+                knee: 0.0,
+                dir_x: 0.0,
+                dir_y: 1.0,
+                bloom_gain: 0.055,
+                exposure: 1.12,
+            }),
+        );
+        {
+            let mut p = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shorebreak_bloom_h_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &post.bloom_a_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            p.set_pipeline(&self.bloom_pipeline);
+            p.set_bind_group(0, bloom_h_bg, &[]);
+            p.draw(0..3, 0..1);
+        }
+        {
+            let mut p = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shorebreak_bloom_v_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &post.bloom_b_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            p.set_pipeline(&self.bloom_pipeline);
+            p.set_bind_group(0, bloom_v_bg, &[]);
+            p.draw(0..3, 0..1);
+        }
+    }
+
+    /// Encode AgX Filmic + Karis-RCAS 5-Tap tonemapping from an HDR `Rgba16Float` view into an
+    /// `Rgba8Unorm` target view (uses cached quarter-res bloom when available).
     pub fn encode_tonemap_to_rgba8(
         &self,
         device: &wgpu::Device,
@@ -4563,18 +6578,18 @@ impl ShorebreakSceneRenderer {
             .field
             .linear_sampler()
             .ok_or_else(|| NeptuneError::Execution("Missing linear sampler".into()))?;
+        let bloom_view = self
+            .post
+            .as_ref()
+            .map_or(&self.dummy_bloom_view, |p| &p.bloom_b_view);
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shorebreak_tonemap_bg"),
             layout: &self.tonemap_bgl,
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(hdr_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(hdr_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(bloom_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: self.tonemap_params_buf.as_entire_binding() },
             ],
         });
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -4599,7 +6614,80 @@ impl ShorebreakSceneRenderer {
         Ok(())
     }
 
-    /// Render a single frame headlessly and return tightly-packed `width * height * 4` RGBA8 bytes.
+    /// Render a single frame to cached GPU targets (zero CPU readback) and wait for GPU completion
+    /// — ideal for accurate real-time frame-time benchmarking on Metal/Vulkan/DX12.
+    pub fn render_frame_gpu_timing_blocking(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        camera: &ShorebreakCamera,
+        step_sim: bool,
+    ) -> Result<(), NeptuneError> {
+        if width == 0 || height == 0 {
+            return Err(NeptuneError::InvalidDimensions(width, height));
+        }
+        self.ensure_readback_cache(device, width, height)?;
+        let (hdr_tex, depth_tex, out_view, bloom_h_bg, bloom_v_bg, tonemap_bg) = {
+            let Some(rb) = self.readback.as_ref() else {
+                return Err(NeptuneError::Execution("Readback cache missing".into()));
+            };
+            (
+                rb.hdr_tex.clone(),
+                rb.depth_tex.clone(),
+                rb.out_view.clone(),
+                rb.bloom_h_bg.clone(),
+                rb.bloom_v_bg.clone(),
+                rb.tonemap_bg.clone(),
+            )
+        };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("shorebreak_gpu_frame"),
+        });
+        self.encode_render(
+            device,
+            queue,
+            &mut encoder,
+            &hdr_tex,
+            &depth_tex,
+            width,
+            height,
+            camera,
+            step_sim,
+        )?;
+        self.encode_bloom_passes(queue, &mut encoder, &bloom_h_bg, &bloom_v_bg, width, height);
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shorebreak_tonemap_cached_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &out_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.tonemap_pipeline);
+            pass.set_bind_group(0, &tonemap_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit(Some(encoder.finish()));
+        device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })?;
+        Ok(())
+    }
+
+    /// Render a single frame headlessly using cached targets and return tightly-packed
+    /// `width * height * 4` RGBA8 bytes.
     pub fn render_to_rgba8_blocking(
         &mut self,
         device: &wgpu::Device,
@@ -4617,62 +6705,23 @@ impl ShorebreakSceneRenderer {
             height,
             depth_or_array_layers: 1,
         };
-        let need_fallback = !matches!(&self.hdr_fallback, Some((w, h, ..)) if *w == width && *h == height);
-        if need_fallback {
-            let hdr_tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("shorebreak_hdr_target"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: self.color_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
-            let hdr_view = hdr_tex.create_view(&wgpu::TextureViewDescriptor::default());
-            let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("shorebreak_depth_target"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: self.depth_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-            let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
-            self.hdr_fallback = Some((width, height, hdr_tex, hdr_view, depth_tex, depth_view));
-        }
+        self.ensure_readback_cache(device, width, height)?;
 
-        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("shorebreak_rgba8_out"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let row_bytes = width * 4;
-        let padded_row = row_bytes.div_ceil(256) * 256;
-        let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("shorebreak_rgba8_readback"),
-            size: (padded_row as u64) * (height as u64),
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        // Clone lightweight texture handles via split borrow.
-        let (hdr_tex, hdr_view, depth_tex) = {
-            let Some((_, _, ht, hv, dt, _)) = self.hdr_fallback.as_ref() else {
-                return Err(NeptuneError::Execution("HDR target missing".into()));
+        let (hdr_tex, depth_tex, out_tex, out_view, readback_buf, padded_row, bloom_h_bg, bloom_v_bg, tonemap_bg) = {
+            let Some(rb) = self.readback.as_ref() else {
+                return Err(NeptuneError::Execution("Readback cache missing".into()));
             };
-            (ht.clone(), hv.clone(), dt.clone())
+            (
+                rb.hdr_tex.clone(),
+                rb.depth_tex.clone(),
+                rb.out_tex.clone(),
+                rb.out_view.clone(),
+                rb.readback_buf.clone(),
+                rb.padded_row,
+                rb.bloom_h_bg.clone(),
+                rb.bloom_v_bg.clone(),
+                rb.tonemap_bg.clone(),
+            )
         };
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -4689,7 +6738,28 @@ impl ShorebreakSceneRenderer {
             camera,
             step_sim,
         )?;
-        self.encode_tonemap_to_rgba8(device, &mut encoder, &hdr_view, &out_view)?;
+        self.encode_bloom_passes(queue, &mut encoder, &bloom_h_bg, &bloom_v_bg, width, height);
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shorebreak_tonemap_cached_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &out_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.tonemap_pipeline);
+            pass.set_bind_group(0, &tonemap_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &out_tex,
@@ -4721,6 +6791,7 @@ impl ShorebreakSceneRenderer {
         rx.recv()
             .map_err(|e| NeptuneError::Execution(format!("Readback channel failed: {e}")))??;
 
+        let row_bytes = width * 4;
         let mapped = slice
             .get_mapped_range()
             .map_err(|e| NeptuneError::Execution(format!("Map range failed: {e}")))?;
@@ -4752,68 +6823,68 @@ fn build_coastal_props(cfg: &ShorebreakConfig) -> Vec<CoastalPropInstance> {
             .wrapping_add(1442695040888963407);
         ((seed_state >> 40) as u32 as f32) / 16_777_216.0_f32
     };
-    let mut out = Vec::with_capacity(240);
-    // 1) Right-side tropical dune-line palm grove curving toward the headland.
-    for i in 0..76 {
-        let t = (i as f32) / 75.0;
-        let z = 34.0 - t * 144.0 + (rand01() - 0.5) * 3.8;
+    let mut out = Vec::with_capacity(280);
+    // 1) Lush right-side tropical dune-line palm grove curving gracefully toward the headland.
+    for i in 0..88 {
+        let t = (i as f32) / 87.0;
+        let z = 38.0 - t * 148.0 + (rand01() - 0.5) * 3.6;
         let x_sh = cove_shore_x_cpu(z);
         let inland = if z > -55.0 {
-            16.0 + rand01() * 14.5
+            11.8 + rand01() * 17.5
         } else {
-            3.8 + rand01() * 24.0
+            3.5 + rand01() * 26.0
         };
         let x = x_sh + inland;
         let y = cove_bed_height_cpu(x, z);
-        if y < cfg.sea_level_y + 0.55 {
+        if y < cfg.sea_level_y + 0.50 {
             continue;
         }
         let h = if z > -55.0 {
-            6.8 + rand01() * 4.4
+            6.5 + rand01() * 5.2
         } else {
-            5.6 + rand01() * 5.2
+            5.4 + rand01() * 5.6
         };
-        let lean_x = -0.22 - rand01() * 0.42;
+        let lean_x = -0.20 - rand01() * 0.44;
         let lean_z = (rand01() - 0.5) * 0.36;
         out.push(CoastalPropInstance {
-            base_h: [x, y - 0.15, z, h],
+            base_h: [x, y - 0.18, z, h],
             lean_seed_kind: [lean_x, lean_z, rand01() * 100.0, 0.0],
         });
     }
-    // 2) Dense headland crown palms forming the classic silhouette against golden sky.
-    for _ in 0..48 {
-        let z = -62.0 - rand01() * 52.0;
+    // 2) Dense headland crown palms forming the signature silhouette against golden sky haze.
+    for _ in 0..56 {
+        let z = -60.0 - rand01() * 54.0;
         let x_sh = cove_shore_x_cpu(z);
-        let inland = 5.0 + rand01() * 34.0;
+        let inland = 4.2 + rand01() * 34.0;
         let x = x_sh + inland;
         let y = cove_bed_height_cpu(x, z);
-        if y < cfg.sea_level_y + 1.2 {
+        if y < cfg.sea_level_y + 1.1 {
             continue;
         }
-        let h = 4.8 + rand01() * 5.4;
+        let h = 4.8 + rand01() * 5.8;
         out.push(CoastalPropInstance {
-            base_h: [x, y - 0.15, z, h],
-            lean_seed_kind: [-0.28 + (rand01() - 0.5) * 0.45, (rand01() - 0.5) * 0.45, rand01() * 100.0, 0.0],
+            base_h: [x, y - 0.18, z, h],
+            lean_seed_kind: [-0.26 + (rand01() - 0.5) * 0.45, (rand01() - 0.5) * 0.45, rand01() * 100.0, 0.0],
         });
     }
-    // 3) Low tropical shrub/fern clusters grounding the dune line and headland ridge.
-    for i in 0..108 {
-        let t = (i as f32) / 107.0;
-        let z = 36.0 - t * 148.0 + (rand01() - 0.5) * 3.2;
+    // 3) Lush tropical sea-grape / fern clusters grounding the dune line and headland ridge.
+    for i in 0..136 {
+        let t = (i as f32) / 135.0;
+        let z = 38.0 - t * 150.0 + (rand01() - 0.5) * 3.0;
         let x_sh = cove_shore_x_cpu(z);
         let inland = if z > -55.0 {
-            14.2 + rand01() * 12.0
+            10.8 + rand01() * 14.0
         } else {
-            2.5 + rand01() * 28.0
+            2.2 + rand01() * 28.0
         };
         let x = x_sh + inland;
         let y = cove_bed_height_cpu(x, z);
-        if y < cfg.sea_level_y + 0.45 {
+        if y < cfg.sea_level_y + 0.42 {
             continue;
         }
-        let rad = 1.25 + rand01() * 1.45;
+        let rad = 1.25 + rand01() * 1.65;
         out.push(CoastalPropInstance {
-            base_h: [x, y - 0.12, z, rad],
+            base_h: [x, y - 0.14, z, rad],
             lean_seed_kind: [(rand01() - 0.5) * 0.15, (rand01() - 0.5) * 0.15, rand01() * 100.0, 1.0],
         });
     }
@@ -4836,7 +6907,7 @@ fn build_grid_indices(nx: u32, nz: u32) -> Vec<u32> {
 }
 
 // ============================================================================
-// WGSL Shaders (Shared Physics, Eikonal, Breaker Emit, Swash, Spindrift, Render)
+// WGSL Shaders (Shared Physics, LUT Bakes, IFFT, Caustics, SSR, AgX/RCAS/Bloom)
 // ============================================================================
 
 const SHOREBREAK_COMMON_WGSL: &str = r#"
@@ -4846,6 +6917,9 @@ const SB_ACTIVE_LINES: u32 = 6u;
 const SB_RIBBON_NU: u32 = 84u;
 const SB_RIBBON_NALONG: u32 = 256u;
 const SB_CURTAIN_NV: u32 = 12u;
+const SB_WL_WIDTH: i32 = 256;
+const SB_WL_Z_MIN: f32 = -112.0;
+const SB_WL_Z_MAX: f32 = 92.0;
 
 struct ImpactSlot {
     pos_radius_strength: vec4<f32>,
@@ -4931,6 +7005,7 @@ fn sb_voronoi_lace(p: vec2<f32>) -> f32 {
     return 1.0 - smoothstep(0.02, 0.14, edge);
 }
 
+// Physical Schlick Fresnel for air-water dielectric interface (IOR 1.333 -> F0 = 0.0204).
 fn sb_fresnel_water(cos_theta: f32) -> f32 {
     let r0 = 0.0204;
     return r0 + (1.0 - r0) * pow(max(1.0 - clamp(cos_theta, 0.0, 1.0), 0.0), 5.0);
@@ -4946,44 +7021,54 @@ fn sb_sky_color(dir_in: vec3<f32>, sun_dir: vec3<f32>, sun_col: vec3<f32>, zenit
     let d = normalize(dir_in);
     let elev = clamp(d.y, 0.0, 1.0);
     let sun_dot = max(dot(d, sun_dir), 0.0);
-    let horiz_d = normalize(vec3<f32>(d.x, 0.02, d.z));
-    let horiz_s = normalize(vec3<f32>(sun_dir.x, 0.02, sun_dir.z));
+    let horiz_d = normalize(vec3<f32>(d.x, 0.015, d.z));
+    let horiz_s = normalize(vec3<f32>(sun_dir.x, 0.015, sun_dir.z));
     let az = max(dot(horiz_d, horiz_s), 0.0);
-    let az_glow = pow(az, 2.4);
+    let az_glow = pow(az, 2.1);
 
-    // 3-stop golden-hour Rayleigh sky: warm amber horizon -> luminous champagne/pale powder-blue mid-sky -> clear azure zenith.
-    // Avoids linear orange-to-blue mixing through muddy purple!
-    let warm_hor = mix(horizon * vec3<f32>(0.84, 0.90, 1.04), horizon * vec3<f32>(1.24, 1.05, 0.80), az_glow);
-    let mid_cool = vec3<f32>(0.38, 0.56, 0.72);
-    let mid_warm = vec3<f32>(0.92, 0.78, 0.58);
-    let mid_sky = mix(mid_cool, mid_warm, pow(az, 1.55) * 0.82);
-    let t1 = smoothstep(0.0, 0.22, pow(max(elev, 0.0001), 0.72));
-    let t2 = smoothstep(0.16, 0.72, elev);
+    // Hero-concept golden-hour Rayleigh sky: warm apricot horizon left -> soft champagne mid -> crisp pastel azure right/upper sky!
+    let cool_hor = vec3<f32>(0.52, 0.64, 0.78);
+    let warm_hor = mix(cool_hor, horizon * vec3<f32>(1.36, 1.06, 0.70), 0.22 + 0.78 * pow(az, 2.6));
+    let mid_cool = vec3<f32>(0.18, 0.42, 0.72);
+    let mid_warm = vec3<f32>(0.98, 0.76, 0.46);
+    let mid_sky = mix(mid_cool, mid_warm, pow(az, 2.8) * 0.85);
+    let t1 = smoothstep(0.0, 0.22, pow(max(elev, 0.0001), 0.66));
+    let t2 = smoothstep(0.14, 0.68, elev);
     var col = mix(warm_hor, mid_sky, t1);
-    col = mix(col, zenith * vec3<f32>(1.10, 1.18, 1.24), t2);
+    col = mix(col, vec3<f32>(0.11, 0.31, 0.62), t2);
 
-    // Soft golden Mie horizon scatter + sun-kissed haze wrapping low sky.
-    col += sun_col * (0.20 * pow(sun_dot, 5.5) + 0.12 * pow(az, 2.8) * exp(-elev * 7.5));
-    // Soft diffused low golden sun disc (no harsh pasted-on white circle!).
-    col += sun_col * (0.48 * pow(sun_dot, 72.0) + 1.15 * pow(sun_dot, 320.0) + 2.2 * smoothstep(0.99945, 0.99992, sun_dot));
+    // Focused warm Mie glow hugging the western sunset (keeps upper-right sky pastel blue!).
+    col += sun_col * (0.20 * pow(sun_dot, 6.2) + 0.16 * pow(az, 3.2) * exp(-elev * 6.8));
+    col += sun_col * (0.44 * pow(sun_dot, 54.0));
 
-    // Layered warm golden-hour coastal cumulus clouds lit bright peach-gold on sunward undersides.
-    if (d.y > 0.025) {
-        let cp = d.xz / (d.y + 0.14) * 1.45;
-        let warp = vec2<f32>(sb_fbm2(cp * 0.6 + vec2<f32>(2.1, 4.3)), sb_fbm2(cp * 0.6 + vec2<f32>(-1.7, 3.2))) - 0.5;
-        let c1 = sb_fbm2(cp * vec2<f32>(1.1, 1.35) + warp * 0.85 + vec2<f32>(1.4, -0.6));
-        let c2 = sb_fbm2(cp * 2.4 + vec2<f32>(4.2, 1.9));
-        let cloud_base = c1 * 0.76 + c2 * 0.24;
-        let cmask = smoothstep(0.47, 0.76, cloud_base) * smoothstep(0.03, 0.14, d.y) * smoothstep(0.86, 0.24, d.y);
-        let cp_s = cp + horiz_s.xz * 0.16;
-        let c_sun = sb_fbm2(cp_s * vec2<f32>(1.1, 1.35) + warp * 0.85 + vec2<f32>(1.4, -0.6));
-        let edge_lit = clamp((cloud_base - c_sun) * 4.2 + 0.50, 0.0, 1.0);
-        let c_shadow = mix(vec3<f32>(0.24, 0.31, 0.40), vec3<f32>(0.42, 0.35, 0.30), az_glow * 0.72);
-        let c_gold = warm_hor * 1.05 + sun_col * (0.16 + 0.30 * pow(sun_dot, 2.2));
-        let c_lit = mix(c_shadow, c_gold, edge_lit * (0.45 + 0.55 * pow(az, 0.8)));
-        col = mix(col, c_lit, cmask * 0.78);
+    // Layered coastal cumulus clouds lit peach-gold underneath with crisp slate-blue shadows.
+    if (d.y > 0.018) {
+        let cp = d.xz / (d.y + 0.12) * 1.35;
+        let warp = vec2<f32>(sb_fbm2(cp * 0.58 + vec2<f32>(2.1, 4.3)), sb_fbm2(cp * 0.58 + vec2<f32>(-1.7, 3.2))) - 0.5;
+        let c1 = sb_fbm2(cp * vec2<f32>(1.05, 1.28) + warp * 0.90 + vec2<f32>(1.4, -0.6));
+        let c2 = sb_fbm2(cp * 2.55 + vec2<f32>(4.2, 1.9));
+        let cloud_base = c1 * 0.74 + c2 * 0.26;
+        let cmask = smoothstep(0.46, 0.76, cloud_base) * smoothstep(0.02, 0.11, d.y) * smoothstep(0.88, 0.20, d.y);
+        let cp_s = cp + horiz_s.xz * 0.18;
+        let c_sun = sb_fbm2(cp_s * vec2<f32>(1.05, 1.28) + warp * 0.90 + vec2<f32>(1.4, -0.6));
+        let edge_lit = clamp((cloud_base - c_sun) * 4.8 + 0.50, 0.0, 1.0);
+        let c_shadow = mix(vec3<f32>(0.20, 0.27, 0.37), vec3<f32>(0.42, 0.33, 0.27), az_glow * 0.65);
+        let c_gold = warm_hor * 1.15 + sun_col * (0.22 + 0.36 * pow(sun_dot, 2.0));
+        let c_lit = mix(c_shadow, c_gold, edge_lit * (0.38 + 0.62 * pow(az, 0.78)));
+        col = mix(col, c_lit, cmask * 0.86);
     }
     return col;
+}
+
+fn sb_sky_lut_uv(dir_in: vec3<f32>) -> vec2<f32> {
+    let d = normalize(dir_in);
+    let u = fract(atan2(d.z, d.x) / (2.0 * SB_PI) + 0.5);
+    let v = 1.0 - sqrt(clamp(d.y, 0.0, 1.0));
+    return vec2<f32>(u, clamp(v, 0.004, 0.996));
+}
+
+fn sb_sample_sky_lut(dir_in: vec3<f32>, sky_lut: texture_2d<f32>, sky_samp: sampler) -> vec3<f32> {
+    return textureSampleLevel(sky_lut, sky_samp, sb_sky_lut_uv(dir_in), 0.0).rgb;
 }
 
 fn sb_cove_shore_x(z: f32) -> f32 {
@@ -5042,12 +7127,88 @@ fn sb_iribarren(slope_tan: f32, h: f32, period_s: f32) -> f32 {
     return clamp(max(slope_tan, 0.015) / max(st, 0.02), 0.15, 3.5);
 }
 
+// Moonshot #12: C1-smooth Irribarren breaker-type morphing weights matching CPU classify_irribarren_breaker:
+// .x = lip_overhang_scale, .y = tube_hollowness, .z = foam_apron_ratio.
+fn sb_irribarren_morph(slope_tan: f32, h_m: f32, period_s: f32) -> vec3<f32> {
+    let l0 = max(SB_G * period_s * period_s / (2.0 * SB_PI), 0.5);
+    let steepness = sqrt(max(h_m, 0.01) / l0);
+    let xi = clamp(max(slope_tan, 0.0) / max(steepness, 0.0001), 0.0, 12.0);
+    var lip_scale = 0.35;
+    var hollow = 0.05;
+    var foam_apron = 1.0;
+    if (xi < 0.5) {
+        let t = sb_sstep(0.0, 0.5, xi);
+        lip_scale = mix(0.35, 0.55, t);
+        hollow = mix(0.05, 0.22, t);
+        foam_apron = mix(1.0, 0.75, t);
+    } else if (xi < 1.7) {
+        let t = sb_sstep(0.5, 1.7, xi);
+        lip_scale = mix(0.55, 1.22, t);
+        hollow = mix(0.22, 0.96, t);
+        foam_apron = mix(0.75, 0.28, t);
+    } else if (xi < 3.3) {
+        let t = sb_sstep(1.7, 3.3, xi);
+        lip_scale = mix(1.22, 0.35, t);
+        hollow = mix(0.96, 0.14, t);
+        foam_apron = mix(0.28, 0.42, t);
+    } else {
+        let t = sb_sstep(3.3, 6.0, xi);
+        lip_scale = mix(0.35, 0.15, t);
+        hollow = mix(0.14, 0.03, t);
+        foam_apron = mix(0.42, 0.25, t);
+    }
+    return vec3<f32>(lip_scale, hollow, foam_apron);
+}
+
+// Directional rider carve V-wake & spray roostertail evaluation for a single WaterImpactSlot.
+// Returns vec4(grad_x, grad_z, foam_boost, glassy_rail_sheen) with a crisp narrow rail track.
+fn sb_eval_impact_slot(wxz: vec2<f32>, sl: ImpactSlot) -> vec4<f32> {
+    let strength = sl.pos_radius_strength.w;
+    if (strength <= 0.001) {
+        return vec4<f32>(0.0);
+    }
+    let dvec = wxz - sl.pos_radius_strength.xy;
+    let d = length(dvec);
+    let rad = clamp(sl.pos_radius_strength.z, 0.35, 2.2);
+    let vel = sl.vel_foam_age.xy;
+    let spd = length(vel);
+    let vdir = select(vec2<f32>(0.0, -1.0), vel / max(spd, 0.001), spd > 0.12);
+    let vperp = vec2<f32>(-vdir.y, vdir.x);
+
+    let s_along = dot(dvec, vdir);
+    let s_perp = dot(dvec, vperp);
+    let trail_len = rad * (1.55 + min(spd * 0.14, 1.4));
+    let behind = clamp(-s_along / max(trail_len, 0.5), 0.0, 1.8);
+    let in_trail = smoothstep(rad * 0.32, -rad * 0.06, s_along) * exp(-behind * 1.55);
+
+    // Razor-sharp carved rail core + tight Kelvin V-wake arms + compact roostertail spray plume.
+    let rail_w = clamp(rad * 0.14, 0.11, 0.28);
+    let arm_w = clamp(rad * 0.15, 0.12, 0.30);
+    let v_spread = abs(s_perp) - max(-s_along, 0.0) * 0.26;
+    let rail_core = exp(-pow(s_perp / rail_w, 2.0)) * in_trail;
+    let v_arms = exp(-pow(v_spread / arm_w, 2.0)) * in_trail * smoothstep(0.05, 0.55, -s_along);
+    let roostertail = exp(-pow((s_perp - rail_w * 0.85) / (rail_w * 1.65), 2.0))
+        * exp(-pow((s_along + rad * 0.36) / max(rad * 0.55, 0.32), 2.0));
+
+    let ripple = sin((abs(v_spread) - sl.vel_foam_age.w * 2.8) * 6.4) * exp(-d / (rad * 1.8));
+    let dir_side = select(-1.0, 1.0, s_perp >= 0.0);
+    let groove_n = vperp * (dir_side * rail_core * 0.65 + dir_side * ripple * v_arms * 0.42);
+    let radial_n = select(vec2<f32>(0.0), (dvec / max(d, 0.05)) * sin((d - sl.vel_foam_age.w * 2.8) * 4.5) * exp(-d / (rad * 1.6)) * 0.14, d > 0.05);
+    let grad = (groove_n + radial_n) * clamp(strength, 0.0, 1.5);
+
+    let foam = clamp(sl.vel_foam_age.z * 0.65, 0.0, 1.15) * clamp(strength, 0.0, 1.35)
+        * clamp(rail_core * 0.88 + v_arms * 0.52 + roostertail * 0.72, 0.0, 1.0);
+    let sheen = clamp(strength, 0.0, 1.4) * clamp(rail_core * 1.0 + v_arms * 0.45, 0.0, 1.0);
+    return vec4<f32>(grad.x, grad.y, foam, sheen);
+}
+
 struct WaveLine {
     u_crest: f32,
     x_crest: f32,
     n_shore: vec2<f32>,
     t_along: vec2<f32>,
     depth_m: f32,
+    slope_tan: f32,
     height_m: f32,
     stand: f32,
     peel_age: f32,
@@ -5069,10 +7230,20 @@ struct WaveLine {
     active_ribbon: f32,
     bay_taper: f32,
     break_boost: f32,
+    lip_warp_x: f32,
+    lip_warp_y: f32,
+    peak_n: f32,
 };
 
 fn sb_rem_euclid(x: f32, m: f32) -> f32 {
     return x - floor(x / m) * m;
+}
+
+fn sb_lip_warp(z: f32, li: f32, time_s: f32) -> vec2<f32> {
+    let coarse = sb_fbm2(vec2<f32>(z * 0.16 + li * 3.1, time_s * 0.18)) - 0.5;
+    let fine = sb_noise2(vec2<f32>(z * 0.72 - li * 1.7, time_s * 0.42)) - 0.5;
+    let lobe = sin(z * 0.48 + li * 2.3 + coarse * 2.4) * 0.5 + 0.5;
+    return vec2<f32>(coarse * 0.55 + fine * 0.24, (lobe - 0.45) * 0.34 + fine * 0.18);
 }
 
 fn sb_eval_wave_line(line_idx: u32, z: f32, time_s: f32, line_period: f32, tau_base: f32, sea_y: f32) -> WaveLine {
@@ -5120,7 +7291,6 @@ fn sb_eval_wave_line(line_idx: u32, z: f32, time_s: f32, line_period: f32, tau_b
         peel_age = 0.18 * zone_outer - (z_rel - 8.0) * 0.015;
     }
     let stand = clamp(break_boost * 0.85 + sb_sstep(-0.6, 0.05, peel_age) * 0.72, 0.0, 1.0);
-    // C1-smooth continuous pitching transition (eliminates vertical step seam between shoulder and barrel!)
     let pitched = sb_sstep(-0.28, 0.30, peel_age) * sb_sstep(0.18, 0.48, break_boost) * sb_sstep(0.08, 0.34, bay_taper);
     let eff_slope = clamp(slope_tan + zone_inner * 0.095 + zone_mid * 0.04, 0.03, 0.28);
     let xi = sb_iribarren(eff_slope, h, 11.4);
@@ -5155,6 +7325,7 @@ fn sb_eval_wave_line(line_idx: u32, z: f32, time_s: f32, line_period: f32, tau_b
     w.n_shore = n_shore;
     w.t_along = t_along;
     w.depth_m = depth_m;
+    w.slope_tan = eff_slope;
     w.height_m = h;
     w.stand = stand;
     w.peel_age = peel_age;
@@ -5176,58 +7347,611 @@ fn sb_eval_wave_line(line_idx: u32, z: f32, time_s: f32, line_period: f32, tau_b
     w.active_ribbon = sb_sstep(5.2, 8.8, u_crest) * sb_sstep(74.0, 56.0, u_crest) * bay_taper;
     w.bay_taper = bay_taper;
     w.break_boost = break_boost;
+    w.lip_warp_x = 0.0;
+    w.lip_warp_y = 0.0;
+    w.peak_n = 0.5;
     return w;
+}
+
+// Fast cached exact-f32 lookup into the 6x256 GPU WaveLine LUT (replaces 5x ribbon VS & 4x ocean FS trig loops!).
+fn sb_load_waveline(lut: texture_2d<f32>, li: u32, z: f32) -> WaveLine {
+    let fj = clamp((z - SB_WL_Z_MIN) / (SB_WL_Z_MAX - SB_WL_Z_MIN), 0.0, 1.0);
+    let fx = fj * f32(SB_WL_WIDTH - 1);
+    let ix0 = clamp(i32(floor(fx)), 0, SB_WL_WIDTH - 1);
+    let ix1 = min(ix0 + 1, SB_WL_WIDTH - 1);
+    let t = fx - floor(fx);
+    let row = i32(li) * 6;
+    let l0 = mix(textureLoad(lut, vec2<i32>(ix0, row + 0), 0), textureLoad(lut, vec2<i32>(ix1, row + 0), 0), t);
+    let l1 = mix(textureLoad(lut, vec2<i32>(ix0, row + 1), 0), textureLoad(lut, vec2<i32>(ix1, row + 1), 0), t);
+    let l2 = mix(textureLoad(lut, vec2<i32>(ix0, row + 2), 0), textureLoad(lut, vec2<i32>(ix1, row + 2), 0), t);
+    let l3 = mix(textureLoad(lut, vec2<i32>(ix0, row + 3), 0), textureLoad(lut, vec2<i32>(ix1, row + 3), 0), t);
+    let l4 = mix(textureLoad(lut, vec2<i32>(ix0, row + 4), 0), textureLoad(lut, vec2<i32>(ix1, row + 4), 0), t);
+    let l5 = mix(textureLoad(lut, vec2<i32>(ix0, row + 5), 0), textureLoad(lut, vec2<i32>(ix1, row + 5), 0), t);
+    var w: WaveLine;
+    w.u_crest = l0.x;
+    w.x_crest = l0.y;
+    w.n_shore = l0.zw;
+    w.t_along = vec2<f32>(-l0.w, l0.z);
+    w.height_m = l1.x;
+    w.stand = l1.y;
+    w.pitched = l1.z;
+    w.collapse_c = l1.w;
+    w.tj = l2.x;
+    w.t_land = l2.y;
+    w.thick_root = l2.z;
+    w.thick_tip = l2.w;
+    w.zt_face = l3.x;
+    w.q_face = l3.y;
+    w.back_len = l3.z;
+    w.active_ribbon = l3.w;
+    w.spill = l4.x;
+    w.sediment = l4.y;
+    w.bay_taper = l4.z;
+    w.lip_warp_x = l4.w;
+    w.lip_warp_y = l5.x;
+    w.break_boost = l5.y;
+    w.peak_n = l5.z;
+    w.slope_tan = max(l5.w, 0.025);
+    w.peel_age = 0.0;
+    w.depth_m = 1.0;
+    w.vz_jet = 0.0;
+    w.vy_jet = 0.0;
+    w.land_l = 0.0;
+    w.iribarren = 1.0;
+    return w;
+}
+
+// Blend 3-cascade live IFFT displacement so shoaling ocean and barrel skirts match seamlessly!
+fn sb_sample_ifft_disp(
+    wxz: vec2<f32>,
+    ifft_disp: texture_2d_array<f32>,
+    rep_samp: sampler,
+    lod_base: f32,
+) -> vec3<f32> {
+    let d0 = textureSampleLevel(ifft_disp, rep_samp, wxz / 250.0, 0, clamp(lod_base, 0.0, 4.0)).xyz;
+    let d1 = textureSampleLevel(ifft_disp, rep_samp, wxz / 67.0, 1, clamp(lod_base + 0.3, 0.0, 4.0)).xyz;
+    let d2 = textureSampleLevel(ifft_disp, rep_samp, wxz / 17.0, 2, clamp(lod_base + 0.6, 0.0, 4.0)).xyz;
+    return d0 * 0.24 + d1 * 0.28 + d2 * 0.16;
+}
+
+// Sample 3-cascade IFFT analytical normals + Jacobian foam + Toksvig lostVar roughness.
+struct IfftNfSample {
+    slope: vec2<f32>,
+    foam: f32,
+    rough: f32,
+    spec_rough: f32,
+};
+
+fn sb_sample_ifft_nf_toksvig(
+    uv_xz: vec2<f32>,
+    foot_m: f32,
+    ifft_nf: texture_2d_array<f32>,
+    rep_samp: sampler,
+) -> IfftNfSample {
+    let l0 = clamp(log2(max(foot_m * (128.0 / 250.0), 1.0)), 0.0, 4.0);
+    let l1 = clamp(log2(max(foot_m * (128.0 / 67.0), 1.0)), 0.0, 4.0);
+    let l2 = clamp(log2(max(foot_m * (128.0 / 17.0), 1.0)), 0.0, 4.0);
+    let rot = mat2x2<f32>(0.80, -0.60, 0.60, 0.80);
+    let nf0 = textureSampleLevel(ifft_nf, rep_samp, uv_xz / 250.0, 0, l0);
+    let nf1 = textureSampleLevel(ifft_nf, rep_samp, uv_xz / 67.0, 1, l1);
+    let nf2 = textureSampleLevel(ifft_nf, rep_samp, uv_xz / 17.0, 2, l2);
+    let nf2b = textureSampleLevel(ifft_nf, rep_samp, (rot * uv_xz) / 6.8, 2, clamp(l2 + 0.5, 0.0, 4.0));
+    let n_avg = normalize(nf0.xyz * 0.30 + nf1.xyz * 0.40 + nf2.xyz * 0.42 + nf2b.xyz * 0.24);
+    let n_raw = nf0.xyz * 0.30 + nf1.xyz * 0.40 + nf2.xyz * 0.42 + nf2b.xyz * 0.24;
+    let n_sum_len = max(length(n_raw) / 1.36, 0.12);
+    let lost_var = clamp((1.0 - n_sum_len * n_sum_len) / max(n_sum_len * n_sum_len, 0.08), 0.0, 1.0);
+    let rough = clamp(0.075 + 0.60 * lost_var + 0.30 * clamp(foot_m * 0.55, 0.0, 1.0), 0.075, 0.60);
+    let spec_rough = clamp(rough, 0.12, 0.40);
+    var out: IfftNfSample;
+    out.slope = -n_avg.xz / max(n_avg.y, 0.28);
+    out.foam = clamp(nf0.w * 0.4 + nf1.w * 0.65 + nf2.w * 0.5, 0.0, 1.0);
+    out.rough = rough;
+    out.spec_rough = spec_rough;
+    return out;
 }
 
 fn sb_domain_uv(wxz: vec2<f32>, rect: vec4<f32>) -> vec2<f32> {
     return (wxz - rect.xy) / rect.zw;
 }
 
-// Reconstruct world-space linear distance to camera from non-linear Depth32Float value.
+fn sb_reconstruct_world(px: vec2<i32>, z_ndc: f32, inv_vp: mat4x4<f32>, vp_size: vec2<f32>) -> vec3<f32> {
+    let uv = (vec2<f32>(px) + 0.5) / vp_size;
+    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0, z_ndc, 1.0);
+    let world_h = inv_vp * ndc;
+    return world_h.xyz / max(world_h.w, 1e-5);
+}
+
 fn sb_linear_view_depth(px: vec2<i32>, depth_tex: texture_depth_2d, inv_vp: mat4x4<f32>, vp_size: vec2<f32>, cam_pos: vec3<f32>) -> f32 {
     let clamped = clamp(px, vec2<i32>(0, 0), vec2<i32>(i32(vp_size.x) - 1, i32(vp_size.y) - 1));
     let z_ndc = textureLoad(depth_tex, clamped, 0);
     if (z_ndc >= 0.99995) {
         return 800.0;
     }
-    let uv = (vec2<f32>(clamped) + 0.5) / vp_size;
-    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0, z_ndc, 1.0);
-    let world_h = inv_vp * ndc;
-    let world_p = world_h.xyz / max(world_h.w, 1e-5);
+    let world_p = sb_reconstruct_world(clamped, z_ndc, inv_vp, vp_size);
     return length(world_p - cam_pos);
 }
 
-// Organic domain-warped chromatic RGB seabed caustics for shallow tropical sand ripples.
-// Produces shimmering bright golden filament webs with subtle prism dispersion (no dry cracked-mud polygons!).
-fn sb_rgb_caustics(wxz: vec2<f32>, time_s: f32) -> vec3<f32> {
-    let w1 = vec2<f32>(sb_fbm2(wxz * 0.68 + vec2<f32>(time_s * 0.11, 1.4)), sb_fbm2(wxz * 0.68 + vec2<f32>(5.2, -time_s * 0.13))) - 0.5;
-    let w2 = vec2<f32>(sb_fbm2(wxz * 1.22 + vec2<f32>(-2.1, time_s * 0.15)), sb_fbm2(wxz * 1.22 + vec2<f32>(3.4, 7.1))) - 0.5;
-    let p = wxz * 1.65 + w1 * 3.45 + vec2<f32>(time_s * 0.32, -time_s * 0.22);
-    let p2 = mat2x2<f32>(0.76, 0.65, -0.65, 0.76) * wxz * 2.75 + w2 * 2.85 + vec2<f32>(-time_s * 0.26, time_s * 0.34);
-    let mod_mask = smoothstep(0.26, 0.78, sb_fbm2(wxz * 0.52 + vec2<f32>(time_s * 0.09, -time_s * 0.07)));
-    let r = pow(max(sb_voronoi_lace(p + vec2<f32>(0.012, 0.0)), 0.0), 8.2) * 1.15
-        + 0.65 * pow(max(sb_voronoi_lace(p2 + vec2<f32>(-0.010, 0.008)), 0.0), 7.5);
-    let g = pow(max(sb_voronoi_lace(p), 0.0), 8.2) * 1.15
-        + 0.65 * pow(max(sb_voronoi_lace(p2), 0.0), 7.5);
-    let b = pow(max(sb_voronoi_lace(p - vec2<f32>(0.012, 0.006)), 0.0), 8.2) * 1.15
-        + 0.65 * pow(max(sb_voronoi_lace(p2 + vec2<f32>(0.010, -0.008)), 0.0), 7.5);
-    let warm_tint = vec3<f32>(1.28, 1.06, 0.68);
-    return clamp(vec3<f32>(r, g, b) * warm_tint * (0.30 + 1.05 * mod_mask) * 1.65, vec3<f32>(0.0), vec3<f32>(2.4));
+// `reflect_bank` SSR port (oxide_mst_view/water.rs): 15 exponential steps + 4-step bisection + 5-tap cone filter.
+struct SbReflectionSample {
+    color: vec3<f32>,
+    weight: f32,
+};
+
+fn sb_project_uv(ndc: vec3<f32>) -> vec2<f32> {
+    return ndc.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
 }
 
-// Shared organic alongshore lip/crest warp locking BARREL_RIBBON_WGSL and CURTAIN_WGSL seamlessly.
-fn sb_lip_warp(z: f32, li: f32, time_s: f32) -> vec2<f32> {
-    let coarse = sb_fbm2(vec2<f32>(z * 0.16 + li * 3.1, time_s * 0.18)) - 0.5;
-    let fine = sb_noise2(vec2<f32>(z * 0.72 - li * 1.7, time_s * 0.42)) - 0.5;
-    let lobe = sin(z * 0.48 + li * 2.3 + coarse * 2.4) * 0.5 + 0.5;
-    return vec2<f32>(coarse * 0.55 + fine * 0.24, (lobe - 0.45) * 0.34 + fine * 0.18);
+fn sb_reflection_color(
+    uv: vec2<f32>,
+    size: vec2<i32>,
+    travel: f32,
+    roughness: f32,
+    opaque: texture_2d<f32>,
+    lin_samp: sampler,
+) -> vec3<f32> {
+    let radius = clamp(1.5 + travel * (0.08 + roughness * 0.6), 1.5, 11.0);
+    let d = vec2<f32>(radius) / vec2<f32>(size);
+    var col = textureSampleLevel(opaque, lin_samp, clamp(uv, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb * 0.40;
+    col += textureSampleLevel(opaque, lin_samp, clamp(uv + vec2<f32>(d.x, 0.0), vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb * 0.15;
+    col += textureSampleLevel(opaque, lin_samp, clamp(uv + vec2<f32>(0.0, d.y), vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb * 0.15;
+    col += textureSampleLevel(opaque, lin_samp, clamp(uv - vec2<f32>(d.x, 0.0), vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb * 0.15;
+    col += textureSampleLevel(opaque, lin_samp, clamp(uv - vec2<f32>(0.0, d.y), vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb * 0.15;
+    return col;
+}
+
+fn sb_reflect_bank(
+    p: vec3<f32>,
+    ray: vec3<f32>,
+    size: vec2<i32>,
+    roughness: f32,
+    vp: mat4x4<f32>,
+    inv_vp: mat4x4<f32>,
+    opaque: texture_2d<f32>,
+    depth_tex: texture_depth_2d,
+    lin_samp: sampler,
+) -> SbReflectionSample {
+    let vp_f = vec2<f32>(size);
+    var travel = 0.78;
+    var previous = 0.4;
+    for (var i = 0u; i < 15u; i = i + 1u) {
+        let h = vp * vec4<f32>(p + ray * travel, 1.0);
+        if (h.w <= 0.0) {
+            break;
+        }
+        let ndc = h.xyz / h.w;
+        let uv = sb_project_uv(ndc);
+        if (any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) {
+            break;
+        }
+        let pixel = clamp(vec2<i32>(uv * vp_f), vec2<i32>(0), size - vec2<i32>(1));
+        let z = textureLoad(depth_tex, pixel, 0);
+        if (z < 0.9999 && z < ndc.z) {
+            var lo = previous;
+            var hi = travel;
+            var hit_uv = uv;
+            var hit_pixel = pixel;
+            var hit_depth = z;
+            for (var j = 0u; j < 4u; j = j + 1u) {
+                let mid = (lo + hi) * 0.5;
+                let hmid = vp * vec4<f32>(p + ray * mid, 1.0);
+                let ndc_mid = hmid.xyz / max(hmid.w, 1e-5);
+                let uv_mid = sb_project_uv(ndc_mid);
+                let pixel_mid = clamp(vec2<i32>(uv_mid * vp_f), vec2<i32>(0), size - vec2<i32>(1));
+                let z_mid = textureLoad(depth_tex, pixel_mid, 0);
+                if (z_mid < 0.9999 && z_mid < ndc_mid.z && all(uv_mid >= vec2<f32>(0.0)) && all(uv_mid < vec2<f32>(1.0))) {
+                    hi = mid;
+                    hit_uv = uv_mid;
+                    hit_pixel = pixel_mid;
+                    hit_depth = z_mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            let hit = sb_reconstruct_world(hit_pixel, hit_depth, inv_vp, vp_f);
+            let height = hit.y - p.y;
+            let along = dot(hit - p, ray);
+            let lateral = length(hit - (p + ray * along));
+            let edge = min(min(hit_uv.x, 1.0 - hit_uv.x), min(hit_uv.y, 1.0 - hit_uv.y));
+            let tolerance = 0.45 + hi * 0.04;
+            let valid = height > 0.12 && along > 0.65 && abs(along - hi) < 1.2 + hi * 0.18;
+            if (valid && lateral < tolerance) {
+                let weight = smoothstep(0.0, 0.14, edge)
+                    * smoothstep(0.12, 0.85, height)
+                    * (1.0 - smoothstep(tolerance * 0.25, tolerance, lateral))
+                    * (1.0 - smoothstep(42.0, 125.0, hi));
+                return SbReflectionSample(
+                    sb_reflection_color(hit_uv, size, hi, roughness, opaque, lin_samp),
+                    weight,
+                );
+            }
+        }
+        previous = travel;
+        travel = travel * 1.36 + 0.34;
+    }
+    return SbReflectionSample(vec3<f32>(0.0), 0.0);
 }
 
 fn sb_aerial_fog(col: vec3<f32>, dist_m: f32, view_dir: vec3<f32>, sun_dir: vec3<f32>, horizon_col: vec3<f32>, sun_col: vec3<f32>) -> vec3<f32> {
-    let fog = 1.0 - exp(-max(dist_m - 48.0, 0.0) * 0.0024);
-    let sun_amt = pow(max(dot(view_dir, sun_dir), 0.0), 3.8);
-    let haze = horizon_col * 0.64 + sun_col * (0.14 * sun_amt);
-    return mix(col, haze, clamp(fog, 0.0, 0.52));
+    let fog = 1.0 - exp(-max(dist_m - 52.0, 0.0) * 0.0021);
+    let sun_amt = pow(max(dot(view_dir, sun_dir), 0.0), 3.6);
+    let haze = horizon_col * 0.58 + sun_col * (0.12 * sun_amt);
+    return mix(col, haze, clamp(fog, 0.0, 0.48));
+}
+
+// Shared high-detail coastal palm / coconut / shrub geometry (2352 verts/instance).
+struct CoastalPropInstance {
+    base_h: vec4<f32>,
+    lean_seed_kind: vec4<f32>,
+};
+
+struct PalmGeom {
+    wp: vec3<f32>,
+    normal: vec3<f32>,
+    uv_part: vec4<f32>, // u, v, part(0=trunk,1=frond,2=shrub,3=coconut), seed
+    valid: bool,
+};
+
+fn sb_eval_palm_geom(vid: u32, p: CoastalPropInstance, time_s: f32) -> PalmGeom {
+    var g: PalmGeom;
+    g.wp = p.base_h.xyz;
+    g.normal = vec3<f32>(0.0, 1.0, 0.0);
+    g.uv_part = vec4<f32>(0.0, 0.0, 0.0, p.lean_seed_kind.z);
+    g.valid = false;
+
+    let base = p.base_h.xyz;
+    let h = p.base_h.w;
+    let lean = p.lean_seed_kind.xy;
+    let seed = p.lean_seed_kind.z;
+    let is_shrub = p.lean_seed_kind.w > 0.5;
+    let corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+    );
+
+    // 1) Curved ringed palm trunk: 14 segs x 10 sides = 140 quads = 840 verts.
+    if (!is_shrub && vid < 840u) {
+        let quad_id = vid / 6u;
+        let seg = quad_id / 10u;
+        let side = quad_id % 10u;
+        let c = corners[vid % 6u];
+        let t = (f32(seg) + c.y) / 14.0;
+        let ang = (f32(side) + c.x) * (6.2831853 / 10.0);
+        let sway = sin(time_s * 0.85 + seed) * 0.09 * t * t;
+        let curve = 0.16 * t + 0.36 * t * t;
+        let spine = base + vec3<f32>(
+            lean.x * h * curve + sway,
+            h * (t - 0.045 * t * t),
+            lean.y * h * curve,
+        );
+        let root_flare = 1.0 + 0.42 * exp(-t * 9.0);
+        let ring_bulge = 1.0 + 0.055 * sin(t * 78.0 + seed);
+        let rad = mix(0.24, 0.095, pow(t, 0.62)) * root_flare * ring_bulge * clamp(h / 8.5, 0.72, 1.28);
+        let n_rad = vec3<f32>(cos(ang), 0.06, sin(ang));
+        g.wp = spine + n_rad * rad;
+        g.normal = normalize(n_rad);
+        g.uv_part = vec4<f32>(c.x, t, 0.0, seed);
+        g.valid = true;
+        return g;
+    }
+
+    let crown = base + vec3<f32>(
+        lean.x * h * 0.52 + sin(time_s * 0.85 + seed) * 0.09,
+        h * 0.955,
+        lean.y * h * 0.52,
+    );
+
+    // 2) Cluster of 7 coconuts tucked cleanly under the crown: 7 x 24 = 168 verts (840..1008).
+    if (!is_shrub && vid < 1008u) {
+        let cv = vid - 840u;
+        let nut = cv / 24u;
+        let nv = cv % 24u;
+        let face = nv / 3u;
+        let corner_i = nv % 3u;
+        let nf = f32(nut);
+        let az = nf * (6.2831853 / 7.0) + seed * 1.1;
+        let nut_c = crown + vec3<f32>(cos(az) * 0.21, -0.18 - fract(nf * 0.37) * 0.14, sin(az) * 0.21);
+        let oct_v = array<vec3<f32>, 6>(
+            vec3<f32>(1.0, 0.0, 0.0),
+            vec3<f32>(-1.0, 0.0, 0.0),
+            vec3<f32>(0.0, 1.0, 0.0),
+            vec3<f32>(0.0, -1.0, 0.0),
+            vec3<f32>(0.0, 0.0, 1.0),
+            vec3<f32>(0.0, 0.0, -1.0),
+        );
+        let faces = array<vec3<u32>, 8>(
+            vec3<u32>(0u, 2u, 4u), vec3<u32>(4u, 2u, 1u), vec3<u32>(1u, 2u, 5u), vec3<u32>(5u, 2u, 0u),
+            vec3<u32>(4u, 3u, 0u), vec3<u32>(1u, 3u, 4u), vec3<u32>(5u, 3u, 1u), vec3<u32>(0u, 3u, 5u),
+        );
+        let fi_idx = faces[face];
+        var v_i = fi_idx.x;
+        if (corner_i == 1u) { v_i = fi_idx.y; }
+        else if (corner_i == 2u) { v_i = fi_idx.z; }
+        let n_loc = normalize(oct_v[v_i]);
+        g.wp = nut_c + n_loc * vec3<f32>(0.115, 0.135, 0.115);
+        g.normal = n_loc;
+        g.uv_part = vec4<f32>(0.5, 0.5, 3.0, seed + nf);
+        g.valid = true;
+        return g;
+    }
+
+    // 3) 14 arching tapered pinnate palm fronds OR dense coastal dune shrubs: 14 x 8 x 2 x 6 = 1344 verts (1008..2352).
+    if (vid >= 1008u && vid < 2352u) {
+        let lv = vid - 1008u;
+        let f_id = lv / 96u;
+        let rem = lv % 96u;
+        let seg = rem / 12u;
+        let half = (rem % 12u) / 6u;
+        let c = corners[rem % 6u];
+        let t = (f32(seg) + c.x) / 8.0;
+        let side_sgn = select(-1.0, 1.0, half == 1u);
+        let w_frac = c.y;
+        let fi = f32(f_id);
+        let az = fi * (6.2831853 / 14.0) + seed * 1.7 + sin(fi * 2.3 + seed) * 0.24;
+        let dir = vec3<f32>(cos(az), 0.0, sin(az));
+        let right = vec3<f32>(-dir.z, 0.0, dir.x);
+
+        if (is_shrub) {
+            let rad = h;
+            let pitch = mix(0.20, 1.12, fract(fi * 0.37 + seed * 0.11));
+            let droop = pitch - t * 0.78;
+            let len = rad * mix(0.85, 1.32, fract(fi * 0.61 + seed));
+            let sway = sin(time_s * 1.1 + seed + fi) * 0.045 * t;
+            let mid = base + vec3<f32>(0.0, rad * 0.30, 0.0)
+                + dir * (len * t * cos(droop) + sway)
+                + vec3<f32>(0.0, len * sin(droop) * 0.74, 0.0);
+            let width = rad * 0.58 * sin(max(t, 0.02) * 3.05 + 0.16);
+            g.wp = mid + right * (side_sgn * width * w_frac) + vec3<f32>(0.0, -0.20 * w_frac * width, 0.0);
+            g.normal = normalize(mix(dir, vec3<f32>(0.0, 1.0, 0.0), 0.64) + right * (side_sgn * 0.24));
+            g.uv_part = vec4<f32>(t, w_frac, 2.0, seed + fi * 1.3);
+            g.valid = true;
+            return g;
+        }
+
+        let tier = f_id % 3u;
+        let elev0 = select(select(0.62, 0.28, tier == 1u), -0.06, tier == 2u)
+            + sin(fi * 3.1 + seed) * 0.14;
+        let f_len = h * mix(0.42, 0.60, fract(fi * 0.73 + seed * 0.2));
+        let droop = elev0 - pow(t, 1.28) * 1.22;
+        let wind_sway = sin(time_s * 1.15 + seed + fi * 0.8) * 0.13 * t;
+        let spine = crown + dir * (f_len * t + wind_sway)
+            + vec3<f32>(0.0, f_len * (elev0 * t - 0.56 * t * t), 0.0);
+        let env = sin(clamp(t, 0.0, 1.0) * 3.14159);
+        let half_w = f_len * 0.20 * (0.28 + 0.72 * env) * (1.0 - 0.50 * pow(t, 2.4));
+        g.wp = spine + right * (side_sgn * half_w * w_frac)
+            + vec3<f32>(0.0, -half_w * 0.54 * w_frac * w_frac + 0.05 * cos(droop), 0.0);
+        g.normal = normalize(vec3<f32>(0.0, 0.88, 0.0) + right * (side_sgn * 0.44) + dir * 0.24);
+        g.uv_part = vec4<f32>(t, w_frac, 1.0, seed + fi * 2.1);
+        g.valid = true;
+        return g;
+    }
+    return g;
+}
+"#;
+
+const BAKE_FOAM_LUT_WGSL: &str = r#"
+@group(0) @binding(0) var out_tex: texture_storage_2d<rgba8unorm, write>;
+
+fn pf_hash2(p_in: vec2<i32>, per: i32) -> vec2<f32> {
+    let px = ((p_in.x % per) + per) % per;
+    let py = ((p_in.y % per) + per) % per;
+    var p3 = fract(vec3<f32>(f32(px), f32(py), f32(px)) * vec3<f32>(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+fn pf_noise_t(uv: vec2<f32>, per: i32) -> f32 {
+    let p = uv * f32(per);
+    let ip = vec2<i32>(floor(p));
+    let fp = fract(p);
+    let u = fp * fp * (3.0 - 2.0 * fp);
+    let a = pf_hash2(ip, per).x;
+    let b = pf_hash2(ip + vec2<i32>(1, 0), per).x;
+    let c = pf_hash2(ip + vec2<i32>(0, 1), per).x;
+    let d = pf_hash2(ip + vec2<i32>(1, 1), per).x;
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn pf_fbm_t(uv: vec2<f32>) -> f32 {
+    var acc = 0.0;
+    acc += 0.45 * pf_noise_t(uv, 8);
+    acc += 0.28 * pf_noise_t(uv, 16);
+    acc += 0.17 * pf_noise_t(uv, 32);
+    acc += 0.10 * pf_noise_t(uv, 64);
+    return acc;
+}
+
+fn pf_voronoi_ridge_t(uv: vec2<f32>, per: i32) -> f32 {
+    let p = uv * f32(per);
+    let ip = vec2<i32>(floor(p));
+    let fp = fract(p);
+    var d1 = 8.0;
+    var d2 = 8.0;
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let g = vec2<i32>(dx, dy);
+            let rnd = pf_hash2(ip + g, per);
+            let o = 0.12 + 0.76 * rnd;
+            let r = vec2<f32>(f32(dx), f32(dy)) + o - fp;
+            let d = dot(r, r);
+            if (d < d1) {
+                d2 = d1;
+                d1 = d;
+            } else if (d < d2) {
+                d2 = d;
+            }
+        }
+    }
+    let edge = sqrt(d2) - sqrt(d1);
+    return 1.0 - smoothstep(0.015, 0.24, edge);
+}
+
+fn pf_foam_vals(uv: vec2<f32>) -> vec2<f32> {
+    let warp = vec2<f32>(pf_fbm_t(uv + vec2<f32>(0.13, 0.41)), pf_fbm_t(uv + vec2<f32>(0.71, 0.19))) - 0.5;
+    let uvw = uv + warp * 0.085;
+    let v_big = pf_voronoi_ridge_t(uvw, 6);
+    let v_mid = pf_voronoi_ridge_t(uvw + vec2<f32>(0.27, 0.63), 14);
+    let v_fine = pf_voronoi_ridge_t(uvw + vec2<f32>(0.53, 0.11), 28);
+    let puffs = pf_fbm_t(uvw * 2.0 + warp * 0.05);
+    // Soft puffy foam body + crisp thick lacy ridge crest (never flat thin lightning bolts!).
+    let soft = clamp(puffs * 0.62 + v_big * 0.42 + v_mid * 0.24 - 0.14, 0.0, 1.0);
+    let hard = clamp(smoothstep(0.32, 0.88, v_big * 0.58 + v_mid * 0.44 + v_fine * 0.28 + puffs * 0.32), 0.0, 1.0);
+    return vec2<f32>(soft, hard);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_bake_foam_lut(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= 512u || gid.y >= 512u) {
+        return;
+    }
+    let uv = (vec2<f32>(gid.xy) + 0.5) / 512.0;
+    let e = 1.0 / 512.0;
+    let c = pf_foam_vals(uv);
+    let r = pf_foam_vals(uv + vec2<f32>(e, 0.0));
+    let l = pf_foam_vals(uv - vec2<f32>(e, 0.0));
+    let u = pf_foam_vals(uv + vec2<f32>(0.0, e));
+    let d = pf_foam_vals(uv - vec2<f32>(0.0, e));
+    let hr = r.x * 0.55 + r.y * 0.45;
+    let hl = l.x * 0.55 + l.y * 0.45;
+    let hu = u.x * 0.55 + u.y * 0.45;
+    let hd = d.x * 0.55 + d.y * 0.45;
+    let nx = clamp((hl - hr) * 10.5, -1.0, 1.0) * 0.5 + 0.5;
+    let ny = clamp((hd - hu) * 10.5, -1.0, 1.0) * 0.5 + 0.5;
+    textureStore(out_tex, vec2<i32>(gid.xy), vec4<f32>(nx, ny, c.x, c.y));
+}
+"#;
+
+const BAKE_SAND_LUT_WGSL: &str = r#"
+@group(0) @binding(0) var out_tex: texture_storage_2d<rgba8unorm, write>;
+
+fn sd_hash21(p_in: vec2<i32>, per: i32) -> f32 {
+    let px = ((p_in.x % per) + per) % per;
+    let py = ((p_in.y % per) + per) % per;
+    var p3 = fract(vec3<f32>(f32(px), f32(py), f32(px)) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+fn sd_noise_t(uv: vec2<f32>, per: i32) -> f32 {
+    let p = uv * f32(per);
+    let ip = vec2<i32>(floor(p));
+    let fp = fract(p);
+    let u = fp * fp * (3.0 - 2.0 * fp);
+    return mix(
+        mix(sd_hash21(ip, per), sd_hash21(ip + vec2<i32>(1, 0), per), u.x),
+        mix(sd_hash21(ip + vec2<i32>(0, 1), per), sd_hash21(ip + vec2<i32>(1, 1), per), u.x),
+        u.y,
+    );
+}
+
+fn sd_height(uv: vec2<f32>) -> f32 {
+    let grain = sd_noise_t(uv, 64) * 0.45 + sd_noise_t(uv, 128) * 0.35 + sd_noise_t(uv, 32) * 0.20;
+    let ripple = 0.5 + 0.5 * sin(uv.x * 6.2831853 * 4.0 + sd_noise_t(uv, 8) * 1.4);
+    return grain * 0.72 + ripple * 0.28;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_bake_sand_lut(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= 256u || gid.y >= 256u) {
+        return;
+    }
+    let uv = (vec2<f32>(gid.xy) + 0.5) / 256.0;
+    let e = 1.0 / 256.0;
+    let h = sd_height(uv);
+    let hr = sd_height(uv + vec2<f32>(e, 0.0));
+    let hl = sd_height(uv - vec2<f32>(e, 0.0));
+    let hu = sd_height(uv + vec2<f32>(0.0, e));
+    let hd = sd_height(uv - vec2<f32>(0.0, e));
+    let nx = clamp((hl - hr) * 7.5, -1.0, 1.0) * 0.5 + 0.5;
+    let ny = clamp((hd - hu) * 7.5, -1.0, 1.0) * 0.5 + 0.5;
+    let ao = clamp(0.72 + 0.34 * h, 0.0, 1.0);
+    let glint = smoothstep(0.955, 0.998, sd_hash21(vec2<i32>(gid.xy), 256));
+    textureStore(out_tex, vec2<i32>(gid.xy), vec4<f32>(nx, ny, ao, glint));
+}
+"#;
+
+const BAKE_SKY_LUT_WGSL: &str = r#"
+struct SkyLutParams {
+    sun_dir_pad: vec4<f32>,
+    sun_col_pad: vec4<f32>,
+    zenith_pad: vec4<f32>,
+    horizon_time: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> p: SkyLutParams;
+@group(0) @binding(1) var out_sky: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_bake_sky_lut(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= 256u || gid.y >= 128u) {
+        return;
+    }
+    let u = (f32(gid.x) + 0.5) / 256.0;
+    let v = (f32(gid.y) + 0.5) / 128.0;
+    let az = (u - 0.5) * (2.0 * SB_PI);
+    let s = 1.0 - v;
+    let dy = clamp(s * s, 0.0, 1.0);
+    let r = sqrt(max(1.0 - dy * dy, 0.0));
+    let dir = vec3<f32>(cos(az) * r, dy, sin(az) * r);
+    let col = sb_sky_color(dir, p.sun_dir_pad.xyz, p.sun_col_pad.xyz, p.zenith_pad.xyz, p.horizon_time.xyz);
+    textureStore(out_sky, vec2<i32>(gid.xy), vec4<f32>(col, 1.0));
+}
+"#;
+
+const BUILD_WAVELINE_LUT_WGSL: &str = r#"
+struct WaveLineLutParams {
+    time_period_tau_sea: vec4<f32>,
+    domain_z_min_max: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> p: WaveLineLutParams;
+@group(0) @binding(1) var out_wl: texture_storage_2d<rgba32float, write>;
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_build_waveline_lut(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= 256u || gid.y >= SB_ACTIVE_LINES) {
+        return;
+    }
+    let li = gid.y;
+    let fj = f32(gid.x) / 255.0;
+    let z = mix(p.domain_z_min_max.x, p.domain_z_min_max.y, fj);
+    let time_s = p.time_period_tau_sea.x;
+    let ws = sb_eval_wave_line(li, z, time_s, p.time_period_tau_sea.y, p.time_period_tau_sea.z, p.time_period_tau_sea.w);
+    let peak_n = sb_fbm2(vec2<f32>(z * 0.042 + f32(li) * 3.7, time_s * 0.04 + f32(li) * 1.9));
+    let sub_n = sb_noise2(vec2<f32>(z * 0.16 - time_s * 0.12, f32(li) * 5.3));
+    let lobe = clamp(0.68 + 0.62 * smoothstep(0.18, 0.82, peak_n) + (sub_n - 0.5) * 0.18, 0.48, 1.38);
+    let warp = sb_lip_warp(z, f32(li), time_s);
+    let ix = i32(gid.x);
+    let row = i32(li) * 6;
+    textureStore(out_wl, vec2<i32>(ix, row + 0), vec4<f32>(ws.u_crest, ws.x_crest, ws.n_shore.x, ws.n_shore.y));
+    textureStore(out_wl, vec2<i32>(ix, row + 1), vec4<f32>(ws.height_m * lobe, ws.stand, ws.pitched, ws.collapse_c));
+    textureStore(out_wl, vec2<i32>(ix, row + 2), vec4<f32>(ws.tj, ws.t_land, ws.thick_root, ws.thick_tip));
+    textureStore(out_wl, vec2<i32>(ix, row + 3), vec4<f32>(ws.zt_face, ws.q_face, ws.back_len, ws.active_ribbon));
+    textureStore(out_wl, vec2<i32>(ix, row + 4), vec4<f32>(ws.spill, ws.sediment, ws.bay_taper, warp.x));
+    textureStore(out_wl, vec2<i32>(ix, row + 5), vec4<f32>(warp.y, ws.break_boost, peak_n, ws.slope_tan));
+}
+"#;
+
+#[cfg(feature = "swe")]
+const IFFT_NF_TO_SPHERE_WGSL: &str = r#"
+@group(0) @binding(0) var ifft_nf_c2: texture_2d<f32>;
+@group(0) @binding(1) var rep_samp: sampler;
+@group(0) @binding(2) var out_sphere: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_ifft_nf_to_sphere(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= 256u || gid.y >= 256u) {
+        return;
+    }
+    let uv = (vec2<f32>(gid.xy) + 0.5) / 256.0;
+    let nf = textureSampleLevel(ifft_nf_c2, rep_samp, uv, 0.0).xyz;
+    // Amplify ripple slope gently so shallow sunlit caustics sparkle crisply over the sand ripples.
+    let n = normalize(vec3<f32>(nf.x * 1.65, max(nf.y, 0.25), nf.z * 1.65));
+    let enc = n.xz / sqrt(max(8.0 * n.y + 8.0, 1e-4)) + vec2<f32>(0.5);
+    textureStore(out_sphere, vec2<i32>(gid.xy), vec4<f32>(clamp(enc, vec2<f32>(0.02), vec2<f32>(0.98)), 0.0, 1.0));
 }
 "#;
 
@@ -5260,7 +7984,6 @@ fn cs_eikonal_sweep(@builtin(global_invocation_id) gid: vec3<u32>) {
     let k0 = (omega * omega) / 9.81;
     let c0 = max(params.angle_bounds.y, 1.0);
 
-    // Offshore western boundary holds incoming oblique swell phase.
     if (gid.x == 0u) {
         let wz = (f32(gid.y) + 0.5) * dz;
         let phi0 = max(wz * sin(params.angle_bounds.x) / c0, 0.0);
@@ -5301,7 +8024,6 @@ fn cs_eikonal_sweep(@builtin(global_invocation_id) gid: vec3<u32>) {
     let grad_len = length(vec2<f32>(dphi_dx, dphi_dz));
     let wdir = select(vec2<f32>(1.0, 0.0), vec2<f32>(dphi_dx, dphi_dz) / grad_len, grad_len > 1e-5);
 
-    // Focusing amplitude from Green's law shoaling + smooth neighbor ray convergence.
     let dl = textureLoad(wf_src, vec2<i32>(im, ip.y), 0).yz;
     let dr = textureLoad(wf_src, vec2<i32>(ir, ip.y), 0).yz;
     let dd = textureLoad(wf_src, vec2<i32>(ip.x, jm), 0).yz;
@@ -5377,10 +8099,9 @@ fn cs_emit_breaker_segments(@builtin(global_invocation_id) gid: vec3<u32>) {
     var crest_y = sea_y + 1.0;
 
     if (use_cove) {
-        // Align emitted breaker & lip segments directly to the visible pitching barrels!
         for (var li = 0u; li < 4u; li = li + 1u) {
             let ws = sb_eval_wave_line(li, wz, time_s, line_period, tau_base, sea_y);
-            if (ws.pitched > 0.5 && ws.active_ribbon > 0.25 && abs(wx - ws.x_crest) < dx * 2.2) {
+            if (ws.pitched > 0.42 && ws.active_ribbon > 0.22 && abs(wx - ws.x_crest) < dx * 2.2) {
                 matched = true;
                 crest_wx = ws.x_crest;
                 h_local = ws.height_m;
@@ -5420,7 +8141,6 @@ fn cs_emit_breaker_segments(@builtin(global_invocation_id) gid: vec3<u32>) {
         vec4<f32>(depth_m, iribarren, sed_load, fract(wz * 0.045 + time_s * 0.1)),
     );
 
-    // Compatible 48-byte GpuLipSegment layout for FluidParticlesGpu / FluidSprayVolume interop.
     let v_out = 0.62 * sqrt(9.81 * h_local);
     let vy = 0.42;
     let t_land = (vy + sqrt(vy * vy + 2.0 * 9.81 * max(h_local - 0.15, 0.1))) / 9.81;
@@ -5469,25 +8189,23 @@ fn cs_update_swash(@builtin(global_invocation_id) gid: vec3<u32>) {
     var film = prev.b;
     var delay = prev.a;
 
-    let inland = -bathy.w; // > 0 dry sand, <= 0 sea
+    let inland = -bathy.w;
     let scallop_a = 1.65 * sin(wz * 0.145 + 0.4) + 0.85 * cos(wz * 0.31 - 0.6);
     let scallop_b = 1.30 * sin(wz * 0.19 - 1.1) + 0.70 * cos(wz * 0.42 + 0.8);
     let phase = time_s * (6.2831853 / period) + wz * 0.04;
-    let surge = 4.1 + 3.2 * (0.5 + 0.5 * sin(phase));
+    let surge = 4.3 + 3.4 * (0.5 + 0.5 * sin(phase));
     let edge = surge + scallop_a * 0.85;
-    let secondary_edge = 3.2 + 2.1 * (0.5 + 0.5 * cos(phase * 0.5 + 0.9)) + scallop_b * 0.65;
+    let secondary_edge = 3.2 + 2.2 * (0.5 + 0.5 * cos(phase * 0.5 + 0.9)) + scallop_b * 0.65;
 
     if (inland <= edge) {
-        // Active bore washes over pores: instant wetting + foam edge deposit + dry-delay reset.
         wet = max(wet, 1.0);
         let depth_fac = clamp((edge - inland) / max(edge, 1.0), 0.0, 1.0);
-        film = max(film, 0.012 + 0.052 * depth_fac);
+        film = max(film, 0.015 + 0.056 * depth_fac);
         delay = 3.6;
-        let leading = smoothstep(1.3, 0.0, abs(inland - edge));
-        let lace_edge = smoothstep(0.9, 0.0, abs(inland - secondary_edge));
-        foam = max(foam, clamp(leading * 0.92 + lace_edge * 0.72 + select(0.0, 0.35, inland < 1.2), 0.0, 1.0));
+        let leading = smoothstep(1.35, 0.0, abs(inland - edge));
+        let lace_edge = smoothstep(0.95, 0.0, abs(inland - secondary_edge));
+        foam = max(foam, clamp(leading * 0.95 + lace_edge * 0.78 + select(0.0, 0.38, inland < 1.4), 0.0, 1.0));
     } else {
-        // Hysteretic drying: delay timer holds full mirror wetness before slow evaporation.
         delay = max(delay - dt, 0.0);
         let dry_factor = select(exp(-dt / 14.0), 1.0, delay > 0.0);
         wet = wet * dry_factor;
@@ -5495,8 +8213,7 @@ fn cs_update_swash(@builtin(global_invocation_id) gid: vec3<u32>) {
         foam = foam * exp(-dt / 6.0);
     }
 
-    // Advect thin residual foam gently seaward during backwash.
-    if (inland > 0.2 && inland < 8.5 && ip.x + 1 < i32(g)) {
+    if (inland > 0.2 && inland < 8.8 && ip.x + 1 < i32(g)) {
         let up_sample = textureLoad(swash_src, vec2<i32>(ip.x + 1, ip.y), 0);
         foam = mix(foam, max(foam, up_sample.r * 0.92), clamp(dt * 0.45, 0.0, 0.15));
     }
@@ -5573,55 +8290,55 @@ fn cs_emit_spindrift(@builtin(global_invocation_id) gid: vec3<u32>) {
     var vz = wind.y;
     var sed = 0.0;
 
-    if (r1 < 0.30) {
-        // MIST: airy backlit offshore spindrift feathers blowing seaward (-X) off peaking crests.
-        let peak_cluster = 0.55 + 0.45 * sin(z * 0.13 + f32(line_idx) * 1.9);
+    if (r1 < 0.34) {
+        // Luminous backlit offshore spindrift feathers shearing seaward off peaking crests!
+        let peak_cluster = 0.48 + 0.52 * sin(z * 0.13 + f32(line_idx) * 1.9);
         kind = 0.0;
-        life = mix(0.65, 1.45, r2);
-        size = mix(0.28, 0.58, r3);
-        aspect = 0.85;
-        growth = 0.52;
-        grav = 0.18;
-        opacity = mix(0.11, 0.24, r4) * peak_cluster * clamp(ws.stand + 0.25, 0.25, 1.0);
-        ox = ws.x_crest - ws.n_shore.x * (0.28 * ws.height_m + 0.25) + (r2 - 0.5) * 0.4;
-        oy = sea_y + ws.height_m * mix(0.98, 1.22, r3);
-        oz = z + (r4 - 0.5) * 0.7;
-        vx = wind.x * mix(0.55, 1.05, r2);
-        vy = mix(1.25, 2.85, r3);
-        vz = wind.y * mix(0.50, 1.00, r4) + (r1 - 0.15) * 1.2;
-    } else if (r1 < 0.72) {
-        // DROPS: crisp sparkling ballistic droplet spray flung off the throwing lip.
+        life = mix(0.75, 1.55, r2);
+        size = mix(0.32, 0.72, r3);
+        aspect = 1.35;
+        growth = 0.62;
+        grav = 0.16;
+        opacity = mix(0.18, 0.36, r4) * peak_cluster * clamp(ws.stand + 0.32, 0.3, 1.0);
+        ox = ws.x_crest - ws.n_shore.x * (0.22 * ws.height_m + 0.18) + (r2 - 0.5) * 0.5;
+        oy = sea_y + ws.height_m * mix(0.95, 1.24, r3);
+        oz = z + (r4 - 0.5) * 0.8;
+        vx = wind.x * mix(0.62, 1.15, r2);
+        vy = mix(1.4, 3.1, r3);
+        vz = wind.y * mix(0.55, 1.05, r4) + (r1 - 0.17) * 1.2;
+    } else if (r1 < 0.78) {
+        // Crisp sparkling ballistic droplet spray flung in an arc off the throwing barrel lip!
         kind = 1.0;
-        life = mix(0.38, 0.88, r2);
-        size = mix(0.032, 0.088, r3);
+        life = mix(0.42, 0.90, r2);
+        size = mix(0.022, 0.056, r3);
         aspect = 2.8;
-        growth = 0.05;
+        growth = 0.02;
         grav = 9.81;
-        opacity = mix(0.68, 0.96, r4);
-        ox = ws.x_crest + ws.n_shore.x * (ws.land_l * mix(0.45, 1.15, r2) + 0.18);
-        oy = sea_y + ws.height_m * mix(0.52, 1.18, r3);
-        oz = z + (r4 - 0.5) * 0.65;
-        let out_spd = mix(1.6, 5.2, r2);
-        vx = ws.n_shore.x * out_spd + wind.x * 0.22;
-        vy = mix(1.8, 4.6, r3);
+        opacity = mix(0.82, 1.0, r4);
+        ox = ws.x_crest + ws.n_shore.x * (ws.land_l * mix(0.45, 1.15, r2) + 0.16);
+        oy = sea_y + ws.height_m * mix(0.62, 1.16, r3);
+        oz = z + (r4 - 0.5) * 0.75;
+        let out_spd = mix(1.8, 5.4, r2);
+        vx = ws.n_shore.x * out_spd + wind.x * 0.18;
+        vy = mix(2.0, 4.8, r3);
         vz = ws.n_shore.y * out_spd + (r4 - 0.5) * 1.8;
-        sed = 0.05 * ws.sediment;
+        sed = 0.04 * ws.sediment;
     } else {
-        // FOAM: sculpted billowing whitewater & golden sand-churned impact clumps.
+        // Sculpted cauliflower splash clumps erupting strictly inside the shallow plunging impact trough.
         kind = 2.0;
-        life = mix(0.45, 1.05, r2);
-        size = mix(0.26, 0.62, r3);
-        aspect = 0.62;
-        growth = 0.36;
-        grav = 6.8;
-        opacity = mix(0.54, 0.86, r4);
-        ox = ws.x_crest + ws.n_shore.x * (ws.land_l * mix(0.72, 1.55, r2) + 0.35);
-        oy = sea_y + mix(0.10, 0.68, r3);
-        oz = z + (r4 - 0.5) * 0.65;
-        vx = ws.n_shore.x * mix(1.2, 2.8, r2);
-        vy = mix(1.3, 3.0, r3);
+        life = mix(0.42, 0.90, r2);
+        size = mix(0.14, 0.34, r3);
+        aspect = 0.55;
+        growth = 0.22;
+        grav = 8.4;
+        opacity = mix(0.55, 0.85, r4);
+        ox = ws.x_crest + ws.n_shore.x * (ws.land_l * mix(0.88, 1.62, r2) + 0.38);
+        oy = sea_y + mix(0.06, 0.38, r3);
+        oz = z + (r4 - 0.5) * 0.70;
+        vx = ws.n_shore.x * mix(1.2, 2.9, r2);
+        vy = mix(1.0, 2.4, r3);
         vz = (r4 - 0.5) * 1.2;
-        sed = ws.sediment * params.extra.z * 1.1;
+        sed = ws.sediment * params.extra.z * 0.92;
     }
 
     splats[slot] = GpuSpindriftSplat(
@@ -5633,128 +8350,53 @@ fn cs_emit_spindrift(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-const COASTAL_PALM_WGSL: &str = r#"
-struct CoastalPropInstance {
-    base_h: vec4<f32>,
-    lean_seed_kind: vec4<f32>,
+const PALM_SHADOW_WGSL: &str = r#"
+struct PalmShadowUniforms {
+    light_vp: mat4x4<f32>,
+    sun_time: vec4<f32>,
 };
 
+@group(0) @binding(0) var<uniform> su: PalmShadowUniforms;
+@group(0) @binding(1) var<storage, read> props: array<CoastalPropInstance>;
+
+@vertex
+fn vs_shadow(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst: u32) -> @builtin(position) vec4<f32> {
+    let g = sb_eval_palm_geom(vid, props[inst], su.sun_time.w);
+    if (!g.valid) {
+        return vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    }
+    return su.light_vp * vec4<f32>(g.wp, 1.0);
+}
+"#;
+
+const COASTAL_PALM_WGSL: &str = r#"
 @group(0) @binding(0) var<uniform> u: ShorebreakUniforms;
 @group(0) @binding(1) var<storage, read> props: array<CoastalPropInstance>;
+@group(0) @binding(2) var sky_lut: texture_2d<f32>;
+@group(0) @binding(3) var sky_samp: sampler;
 
 struct PalmOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) uv_part: vec4<f32>, // u, v, part(0=trunk,1=frond,2=shrub), seed
+    @location(2) uv_part: vec4<f32>,
 };
 
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst: u32) -> PalmOut {
-    let p = props[inst];
-    let base = p.base_h.xyz;
-    let h = p.base_h.w;
-    let lean = p.lean_seed_kind.xy;
-    let seed = p.lean_seed_kind.z;
-    let is_shrub = p.lean_seed_kind.w > 0.5;
-    let time_s = u.cam_time.w;
-
+    let g = sb_eval_palm_geom(vid, props[inst], u.cam_time.w);
     var out: PalmOut;
-    out.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
-    out.world_pos = base;
-    out.normal = vec3<f32>(0.0, 1.0, 0.0);
-    out.uv_part = vec4<f32>(0.0, 0.0, 0.0, seed);
-
-    let corners = array<vec2<f32>, 6>(
-        vec2<f32>(0.0, 0.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(0.0, 1.0),
-        vec2<f32>(0.0, 1.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(1.0, 1.0),
-    );
-
-    if (!is_shrub && vid < 360u) {
-        let quad_id = vid / 6u;
-        let seg = quad_id / 6u;
-        let side = quad_id % 6u;
-        let c = corners[vid % 6u];
-        let t = (f32(seg) + c.y) / 10.0;
-        let ang = (f32(side) + c.x) * (6.2831853 / 6.0);
-        let sway = sin(time_s * 0.85 + seed) * 0.08 * t * t;
-        let spine = base + vec3<f32>(
-            lean.x * h * (0.18 * t + 0.34 * t * t) + sway,
-            h * (t - 0.04 * t * t),
-            lean.y * h * (0.18 * t + 0.34 * t * t),
-        );
-        let rad = mix(0.24, 0.095, pow(t, 0.65)) * clamp(h / 8.5, 0.72, 1.25);
-        let n_rad = vec3<f32>(cos(ang), 0.06, sin(ang));
-        let wp = spine + n_rad * rad;
-        out.world_pos = wp;
-        out.pos = u.view_proj * vec4<f32>(wp, 1.0);
-        out.normal = normalize(n_rad);
-        out.uv_part = vec4<f32>(c.x, t, 0.0, seed);
+    if (!g.valid) {
+        out.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        out.world_pos = g.wp;
+        out.normal = g.normal;
+        out.uv_part = g.uv_part;
         return out;
     }
-
-    if (vid >= 360u) {
-        let lv = vid - 360u;
-        let f_id = lv / 84u;
-        let rem = lv % 84u;
-        let seg = rem / 12u;
-        let half = (rem % 12u) / 6u;
-        let c = corners[rem % 6u];
-        let s0 = f32(seg);
-        let t = (s0 + c.x) / 7.0;
-        let side_sgn = select(-1.0, 1.0, half == 1u);
-        let w_frac = c.y;
-
-        let fi = f32(f_id);
-        let az = fi * (6.2831853 / 11.0) + seed * 1.7 + sin(fi * 2.3 + seed) * 0.22;
-        let dir = vec3<f32>(cos(az), 0.0, sin(az));
-        let right = vec3<f32>(-dir.z, 0.0, dir.x);
-
-        if (is_shrub) {
-            let rad = h;
-            let pitch = mix(0.18, 1.05, fract(fi * 0.37 + seed * 0.11));
-            let droop = pitch - t * 0.72;
-            let len = rad * mix(0.85, 1.25, fract(fi * 0.61 + seed));
-            let sway = sin(time_s * 1.1 + seed + fi) * 0.04 * t;
-            let mid = base + vec3<f32>(0.0, rad * 0.28, 0.0)
-                + dir * (len * t * cos(droop) + sway)
-                + vec3<f32>(0.0, len * sin(droop) * 0.72, 0.0);
-            let width = rad * 0.56 * sin(max(t, 0.02) * 3.05 + 0.18);
-            let wp = mid + right * (side_sgn * width * w_frac) + vec3<f32>(0.0, -0.18 * w_frac * width, 0.0);
-            out.world_pos = wp;
-            out.pos = u.view_proj * vec4<f32>(wp, 1.0);
-            out.normal = normalize(mix(dir, vec3<f32>(0.0, 1.0, 0.0), 0.62) + right * (side_sgn * 0.25));
-            out.uv_part = vec4<f32>(t, w_frac, 2.0, seed + fi * 1.3);
-            return out;
-        }
-
-        let crown = base + vec3<f32>(
-            lean.x * h * 0.52 + sin(time_s * 0.85 + seed) * 0.08,
-            h * 0.96,
-            lean.y * h * 0.52,
-        );
-        let tier = f_id % 3u;
-        let elev0 = select(select(0.58, 0.26, tier == 1u), -0.05, tier == 2u)
-            + sin(fi * 3.1 + seed) * 0.12;
-        let f_len = h * mix(0.42, 0.58, fract(fi * 0.73 + seed * 0.2));
-        let droop = elev0 - pow(t, 1.25) * 1.18;
-        let wind_sway = sin(time_s * 1.15 + seed + fi * 0.8) * 0.12 * t;
-        let spine = crown + dir * (f_len * t + wind_sway)
-            + vec3<f32>(0.0, f_len * (elev0 * t - 0.52 * t * t), 0.0);
-        let env = sin(clamp(t, 0.0, 1.0) * 3.14159);
-        let half_w = f_len * 0.21 * (0.35 + 0.65 * env) * (1.0 - 0.45 * pow(t, 2.5));
-        let wp = spine + right * (side_sgn * half_w * w_frac)
-            + vec3<f32>(0.0, -half_w * 0.48 * w_frac * w_frac + 0.05 * cos(droop), 0.0);
-        out.world_pos = wp;
-        out.pos = u.view_proj * vec4<f32>(wp, 1.0);
-        out.normal = normalize(vec3<f32>(0.0, 0.88, 0.0) + right * (side_sgn * 0.42) + dir * 0.25);
-        out.uv_part = vec4<f32>(t, w_frac, 1.0, seed + fi * 2.1);
-        return out;
-    }
+    out.world_pos = g.wp;
+    out.pos = u.view_proj * vec4<f32>(g.wp, 1.0);
+    out.normal = g.normal;
+    out.uv_part = g.uv_part;
     return out;
 }
 
@@ -5772,39 +8414,50 @@ fn fs_main(in: PalmOut) -> @location(0) vec4<f32> {
     let v_f = in.uv_part.y;
     let seed = in.uv_part.w;
 
-    var albedo = vec3<f32>(0.10, 0.12, 0.04);
+    var albedo = vec3<f32>(0.09, 0.11, 0.035);
     var N = normalize(in.normal);
     if (dot(N, V) < 0.0) {
         N = -N;
     }
 
     if (part < 0.5) {
-        let rings = 0.72 + 0.28 * sin(v_f * 78.0 + seed);
-        let grain = sb_noise2(vec2<f32>(u_f * 8.0 + seed, v_f * 26.0));
-        albedo = mix(vec3<f32>(0.11, 0.08, 0.055), vec3<f32>(0.24, 0.18, 0.12), rings * (0.65 + 0.35 * grain));
+        // Annular ringed coconut palm bark with warm golden-hour rim light & dark crevices.
+        let rings = 0.62 + 0.38 * sin(v_f * 84.0 + seed);
+        let grain = sb_noise2(vec2<f32>(u_f * 10.0 + seed, v_f * 28.0));
+        albedo = mix(vec3<f32>(0.10, 0.072, 0.048), vec3<f32>(0.26, 0.19, 0.125), rings * (0.60 + 0.40 * grain));
+    } else if (part > 2.5) {
+        // Dark russet-olive coconuts tucked beneath fronds.
+        albedo = mix(vec3<f32>(0.12, 0.078, 0.032), vec3<f32>(0.24, 0.16, 0.055), sb_noise2(vec2<f32>(seed * 3.1, wp.y * 9.0)));
     } else if (part < 1.5) {
-        let rib = v_f < 0.085;
-        let blade = sin(u_f * 52.0 - v_f * 10.0 + seed) * 0.5 + 0.5;
-        let taper = 1.0 - smoothstep(0.32, 0.96, v_f);
-        let leaf_mask = blade * 0.85 + taper * 0.35;
-        if (!rib && (v_f > 0.98 || leaf_mask < 0.44)) {
+        // Tapered pinnate leaflet silhouettes fanning sharply from central rachis.
+        let rib = v_f < 0.075;
+        let blade_phase = u_f * 64.0 - v_f * 14.0 + seed;
+        let blade = smoothstep(0.18, 0.68, sin(blade_phase) * 0.5 + 0.5);
+        let leaflet_len = (1.0 - smoothstep(0.28, 0.96, v_f)) * (0.85 + 0.15 * sin(u_f * 22.0 + seed));
+        if (!rib && (v_f > 0.98 || blade * 0.80 + leaflet_len * 0.48 < 0.56)) {
             discard;
         }
-        let tip_gold = smoothstep(0.35, 1.0, u_f) * 0.35;
-        albedo = mix(vec3<f32>(0.035, 0.075, 0.022), vec3<f32>(0.13, 0.18, 0.045), sb_noise2(vec2<f32>(u_f * 12.0 + seed, v_f * 8.0)) * 0.65 + tip_gold);
+        let tip_gold = smoothstep(0.32, 1.0, u_f) * 0.34;
+        albedo = mix(
+            vec3<f32>(0.018, 0.048, 0.012),
+            vec3<f32>(0.105, 0.155, 0.030),
+            sb_noise2(vec2<f32>(u_f * 14.0 + seed, v_f * 9.0)) * 0.60 + tip_gold,
+        );
     } else {
-        // Dense serrated coastal dune shrub / sea-grape cluster.
-        let edge_n = sb_fbm2(vec2<f32>(u_f * 8.5 + seed, v_f * 8.5 - seed));
-        if (v_f + edge_n * 0.55 > 1.02 || edge_n < 0.34) {
+        // Dense coastal sea-grape & fern clusters grounding the dune line.
+        let edge_n = sb_fbm2(vec2<f32>(u_f * 9.0 + seed, v_f * 9.0 - seed));
+        if (v_f + edge_n * 0.52 > 1.02 || edge_n < 0.33) {
             discard;
         }
-        albedo = mix(vec3<f32>(0.025, 0.058, 0.018), vec3<f32>(0.10, 0.145, 0.038), edge_n);
+        albedo = mix(vec3<f32>(0.014, 0.040, 0.010), vec3<f32>(0.082, 0.125, 0.026), edge_n);
     }
 
+    let sky_hemi = sb_sample_sky_lut(N, sky_lut, sky_samp);
     let NoL = max(dot(N, sun_dir), 0.0);
-    let back_sss = pow(max(dot(-V, sun_dir), 0.0), 3.0) * select(0.55, 0.0, part < 0.5);
-    let col = albedo * (amb * 0.88 + sun_col * (NoL * 0.62 + 0.12))
-        + vec3<f32>(0.18, 0.22, 0.04) * sun_col * back_sss * 0.36;
+    let wrap_nl = clamp((dot(N, sun_dir) + 0.32) / 1.32, 0.0, 1.0);
+    let back_sss = pow(max(dot(-V, sun_dir), 0.0), 3.0) * select(0.70, 0.0, part < 0.5 || part > 2.5);
+    let col = albedo * (amb * 0.52 + sky_hemi * 0.34 + sun_col * (mix(NoL, wrap_nl, 0.42) * 0.72 + 0.05))
+        + vec3<f32>(0.20, 0.23, 0.040) * sun_col * back_sss * 0.32;
     let final_col = sb_aerial_fog(col, dist_m, -V, sun_dir, u.sky_horizon_tau.xyz, sun_col);
     return vec4<f32>(final_col, 1.0);
 }
@@ -5812,6 +8465,8 @@ fn fs_main(in: PalmOut) -> @location(0) vec4<f32> {
 
 const SKY_WGSL: &str = r#"
 @group(0) @binding(0) var<uniform> u: ShorebreakUniforms;
+@group(0) @binding(1) var sky_lut: texture_2d<f32>;
+@group(0) @binding(2) var sky_samp: sampler;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -5837,22 +8492,33 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let far_h = u.inv_view_proj * vec4<f32>(in.ndc, 0.999, 1.0);
     let far_w = far_h.xyz / max(far_h.w, 1e-5);
     let ray = normalize(far_w - u.cam_time.xyz);
-    let col = sb_sky_color(
-        ray,
-        u.sun_dt.xyz,
-        u.sun_color_sss.xyz,
-        u.sky_zenith_period.xyz,
-        u.sky_horizon_tau.xyz,
-    );
+    var col = sb_sample_sky_lut(ray, sky_lut, sky_samp);
+    // Crisp soft solar core added analytically over the baked 256x128 Sky LUT.
+    let sun_dot = max(dot(ray, u.sun_dt.xyz), 0.0);
+    col += u.sun_color_sss.xyz * (0.65 * pow(sun_dot, 360.0) + 1.9 * smoothstep(0.99945, 0.99992, sun_dot));
     return vec4<f32>(col, 1.0);
 }
 "#;
 
 const TERRAIN_SWASH_WGSL: &str = r#"
+struct PalmShadowUniforms {
+    light_vp: mat4x4<f32>,
+    sun_time: vec4<f32>,
+};
+
 @group(0) @binding(0) var<uniform> u: ShorebreakUniforms;
 @group(0) @binding(1) var bathy_tex: texture_2d<f32>;
 @group(0) @binding(2) var swash_tex: texture_2d<f32>;
 @group(0) @binding(3) var lin_samp: sampler;
+@group(0) @binding(4) var foam_lut: texture_2d<f32>;
+@group(0) @binding(5) var sand_lut: texture_2d<f32>;
+@group(0) @binding(6) var caustics_tex: texture_2d<f32>;
+@group(0) @binding(7) var sky_lut: texture_2d<f32>;
+@group(0) @binding(8) var rep_samp: sampler;
+@group(0) @binding(9) var sky_samp: sampler;
+@group(0) @binding(10) var shadow_tex: texture_depth_2d;
+@group(0) @binding(11) var shadow_cmp: sampler_comparison;
+@group(0) @binding(12) var<uniform> shadow_u: PalmShadowUniforms;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -5862,20 +8528,19 @@ struct VsOut {
 
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
-    let nx = 192u;
+    let nx = 128u;
     let stride = nx + 1u;
     let ix = vid % stride;
     let iz = vid / stride;
     let fx = f32(ix) / f32(nx);
     let fz = f32(iz) / f32(nx);
-
-    // Concentrate mesh resolution across the curved swash beach, sandbars, and inner cove.
-    let wx = mix(-110.0, 92.0, fx);
+    // Concentrate terrain detail across the curved beach, swash zone & shallow bar.
+    let sfx = fx + 0.14 * sin((fx - 0.5) * 6.2831853);
+    let wx = mix(-110.0, 92.0, clamp(sfx, 0.0, 1.0));
     let wz = mix(-122.0, 92.0, fz);
     let uv_dom = sb_domain_uv(vec2<f32>(wx, wz), u.domain_rect);
-    let use_cove = u.wind_grid.w > 0.5;
     var wy = 0.0;
-    if (use_cove) {
+    if (u.wind_grid.w > 0.5) {
         wy = sb_cove_bed_height(wx, wz);
     } else {
         wy = textureSampleLevel(bathy_tex, lin_samp, clamp(uv_dom, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).x;
@@ -5886,6 +8551,22 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     out.pos = u.view_proj * vec4<f32>(out.world_pos, 1.0);
     out.uv_dom = uv_dom;
     return out;
+}
+
+fn sb_sample_palm_shadow(wp: vec3<f32>, n: vec3<f32>) -> f32 {
+    let lc = shadow_u.light_vp * vec4<f32>(wp + n * 0.12, 1.0);
+    let ndc = lc.xyz / max(lc.w, 1e-5);
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (any(uv < vec2<f32>(0.002)) || any(uv > vec2<f32>(0.998)) || ndc.z < 0.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+    let texel = 1.0 / 1024.0;
+    let d = ndc.z - 0.0025;
+    let s0 = textureSampleCompareLevel(shadow_tex, shadow_cmp, uv + vec2<f32>(-texel, -texel), d);
+    let s1 = textureSampleCompareLevel(shadow_tex, shadow_cmp, uv + vec2<f32>(texel, -texel), d);
+    let s2 = textureSampleCompareLevel(shadow_tex, shadow_cmp, uv + vec2<f32>(-texel, texel), d);
+    let s3 = textureSampleCompareLevel(shadow_tex, shadow_cmp, uv + vec2<f32>(texel, texel), d);
+    return 0.25 * (s0 + s1 + s2 + s3);
 }
 
 @fragment
@@ -5903,10 +8584,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let uv_c = clamp(in.uv_dom, vec2<f32>(0.0), vec2<f32>(1.0));
     let bathy = textureSampleLevel(bathy_tex, lin_samp, uv_c, 0.0);
     let swash = textureSampleLevel(swash_tex, lin_samp, uv_c, 0.0);
-    let shore_dist = bathy.w;
-    let inland = -shore_dist;
+    let inland = -bathy.w;
 
-    // High-resolution terrain normal + subtle sand ripples & footprint dimples on foreground dry beach.
+    // Terrain normal from analytic cove heightfield or bathymetry LUT.
     let eps = 0.35;
     var h_l = bathy.x;
     var h_r = bathy.x;
@@ -5927,107 +8607,200 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     var N = normalize(vec3<f32>(h_l - h_r, 2.0 * eps, h_d - h_u));
 
-    let sand_grain = sb_noise2(wp.xz * 18.0) * 0.5 + sb_noise2(wp.xz * 47.0 + vec2<f32>(5.2, -3.1)) * 0.5;
+    // Tileable 256x256 micro-grain sand normal/AO/glint LUT at two rotated scales.
+    let rot_s = mat2x2<f32>(0.76, -0.65, 0.65, 0.76);
+    let sg0 = textureSampleLevel(sand_lut, rep_samp, wp.xz * 0.48, 0.0);
+    let sg1 = textureSampleLevel(sand_lut, rep_samp, (rot_s * wp.xz) * 1.95, 0.0);
+    let sand_nxy = ((sg0.rg - 0.5) * 0.65 + (sg1.rg - 0.5) * 0.55) * 2.0;
+    let sand_ao = mix(0.84, 1.04, sg0.b * 0.6 + sg1.b * 0.4);
+    let sand_glint = max(sg0.a, sg1.a);
     let wind_ripple = sin(wp.x * 4.2 + sb_fbm2(wp.xz * 0.25) * 4.5);
     let underwater_ripple = sin((wp.x - wp.z * 0.18) * 6.5 + sb_fbm2(wp.xz * 0.55) * 2.2);
 
-    // Subtle procedural footprints along dry foreground beach sand.
-    var footprint = 0.0;
-    if (inland > 3.5 && inland < 18.0 && wp.z > -18.0 && wp.z < 42.0) {
-        let track_z = wp.z * 0.72;
+    // Sculpted beach footprints: soft dark depression + raised sunlit sand rim!
+    var fp_dep = 0.0;
+    var fp_rim = 0.0;
+    var fp_grad = vec2<f32>(0.0);
+    if (inland > 3.2 && inland < 19.0 && wp.z > -20.0 && wp.z < 44.0) {
+        let track_z = wp.z * 0.76;
         let step_id = floor(track_z);
-        let side = select(-0.28, 0.28, fract(step_id * 0.5) > 0.25);
-        let f_pos = vec2<f32>(wp.x - (sb_cove_shore_x(wp.z) + 7.2 + side + sin(step_id * 0.35) * 1.1), fract(track_z) - 0.5);
-        let fp_d = length(f_pos * vec2<f32>(2.4, 1.35));
-        footprint = (1.0 - smoothstep(0.18, 0.42, fp_d)) * 0.85;
+        let side = select(-0.30, 0.30, fract(step_id * 0.5) > 0.25);
+        let f_pos = vec2<f32>(wp.x - (sb_cove_shore_x(wp.z) + 7.4 + side + sin(step_id * 0.35) * 1.15), fract(track_z) - 0.5);
+        let fp_d = length(f_pos * vec2<f32>(2.35, 1.32));
+        fp_dep = (1.0 - smoothstep(0.16, 0.36, fp_d)) * 0.92;
+        fp_rim = smoothstep(0.24, 0.38, fp_d) * (1.0 - smoothstep(0.38, 0.58, fp_d)) * 0.85;
+        fp_grad = normalize(f_pos + vec2<f32>(1e-4)) * (fp_rim * 0.42 - fp_dep * 0.32);
     }
 
-    // Wild Bet #6: Hysteretic mirror-wet swash state with scalloped run-up & Voronoi foam lace.
     let wet = clamp(max(swash.g, sb_sstep(0.35, -0.35, wp.y - sea_y)), 0.0, 1.0);
     let film = swash.b;
     let foam_state = swash.r;
+    // Sharp capillary dark-wet meniscus ring right at the swash drying boundary.
+    let meniscus_ring = smoothstep(0.22, 0.52, wet) * (1.0 - smoothstep(0.56, 0.86, wet));
 
-    // Warm golden dry beach sand -> dark rich glossy honey-brown mirror-wet sand.
-    let dry_sand = mix(vec3<f32>(0.54, 0.39, 0.22), vec3<f32>(0.70, 0.52, 0.31), sand_grain * 0.55 + wind_ripple * 0.14);
-    let wet_tint = vec3<f32>(0.36, 0.31, 0.24);
+    // Warm rich golden-amber coastal sand -> glossy dark espresso-honey mirror-wet swash sand.
+    let macro_var = 0.94 + 0.12 * sb_fbm2(wp.xz * 0.16);
+    let dry_sand = mix(vec3<f32>(0.48, 0.33, 0.16), vec3<f32>(0.68, 0.48, 0.25), clamp(sand_ao * 0.55 + wind_ripple * 0.10, 0.0, 1.0)) * macro_var;
+    let wet_tint = vec3<f32>(0.26, 0.21, 0.15);
     var albedo = mix(dry_sand, dry_sand * wet_tint, wet);
-    albedo *= 1.0 - footprint * 0.34 * (1.0 - wet);
+    albedo *= 1.0 - meniscus_ring * 0.28;
+    albedo *= 1.0 - fp_dep * 0.42 * (1.0 - wet);
+    albedo *= 1.0 + fp_rim * 0.16 * (1.0 - wet);
 
-    // Underwater sunlit golden sand ripples + delicate sparkling chromatic caustics!
+    // Single crisp layer of live `FluxCausticsGpu` RGB caustics projected STRICTLY underwater (`depth_m > 0.03`)!
     let depth_m = max(sea_y - wp.y, 0.0);
     if (depth_m > 0.008) {
-        let bed_col = mix(vec3<f32>(0.48, 0.40, 0.23), vec3<f32>(0.18, 0.24, 0.16), sb_sstep(0.4, 3.8, depth_m));
-        let rip_shade = 0.84 + 0.26 * underwater_ripple * sb_sstep(3.6, 0.18, depth_m);
-        let caustics = sb_rgb_caustics(wp.xz, time_s) * exp(-depth_m * 0.52) * sb_sstep(0.03, 0.20, depth_m);
-        albedo = bed_col * rip_shade + caustics * sun_col * 0.34;
-        N = normalize(N + vec3<f32>(underwater_ripple * 0.12, 0.0, underwater_ripple * 0.05));
+        let bed_col = mix(vec3<f32>(0.47, 0.38, 0.21), vec3<f32>(0.10, 0.19, 0.15), sb_sstep(0.45, 4.2, depth_m));
+        let rip_shade = 0.88 + 0.18 * underwater_ripple * sb_sstep(3.6, 0.18, depth_m);
+        let c_uv0 = wp.xz / 7.5 + vec2<f32>(time_s * 0.014, -time_s * 0.010);
+        let c0 = textureSampleLevel(caustics_tex, rep_samp, c_uv0, 0.0).rgb;
+        // Sharp glowing golden caustic filament webs (zero doubled bokeh dots!).
+        let c_live = pow(max(c0 - vec3<f32>(0.10), vec3<f32>(0.0)), vec3<f32>(1.15)) * vec3<f32>(1.32, 1.12, 0.72) * 2.1;
+        let c_mask = exp(-depth_m * 0.56) * smoothstep(0.03, 0.16, depth_m);
+        albedo = bed_col * rip_shade + c_live * sun_col * c_mask * 0.42;
+        N = normalize(N + vec3<f32>(underwater_ripple * 0.06, 0.0, underwater_ripple * 0.03));
     }
 
-    // Distant tropical headland lush olive-green canopy, volcanic bluff strata & sunlit mossy ridges.
+    // Distant tropical headland lush olive-green canopy & volcanic bluff strata.
     if (u.wind_grid.w > 0.5) {
-        let foliage_mask = sb_sstep(1.25, 3.0, wp.y) * sb_sstep(-52.0, -72.0, wp.z);
-        let rock_mask = sb_sstep(0.18, 0.46, 1.0 - N.y) * sb_sstep(0.4, 2.8, wp.y) * sb_sstep(-54.0, -78.0, wp.z);
+        let foliage_mask = sb_sstep(1.2, 2.9, wp.y) * sb_sstep(-50.0, -70.0, wp.z);
+        let rock_mask = sb_sstep(0.18, 0.46, 1.0 - N.y) * sb_sstep(0.35, 2.6, wp.y) * sb_sstep(-52.0, -76.0, wp.z);
         let canopy_n = sb_fbm2(wp.xz * 0.42 + vec2<f32>(1.3, 4.1));
         let canopy_hi = sb_noise2(wp.xz * 1.85);
         let strata = sin(wp.y * 5.2 + canopy_n * 3.8) * 0.5 + 0.5;
-        let palm_col = mix(vec3<f32>(0.035, 0.072, 0.022), vec3<f32>(0.16, 0.20, 0.055), canopy_n * 0.65 + canopy_hi * 0.35);
-        let rock_col = mix(vec3<f32>(0.09, 0.075, 0.06), vec3<f32>(0.24, 0.19, 0.14), strata * 0.55 + canopy_n * 0.45);
+        let palm_col = mix(vec3<f32>(0.032, 0.068, 0.020), vec3<f32>(0.15, 0.19, 0.052), canopy_n * 0.65 + canopy_hi * 0.35);
+        let rock_col = mix(vec3<f32>(0.085, 0.072, 0.058), vec3<f32>(0.22, 0.175, 0.13), strata * 0.55 + canopy_n * 0.45);
         albedo = mix(albedo, rock_col, rock_mask * 0.88);
         albedo = mix(albedo, palm_col, foliage_mask * (0.94 - rock_mask * 0.38));
         let hd_bump = vec3<f32>((canopy_hi - 0.5) * 0.32, 0.0, (canopy_n - 0.5) * 0.32) * max(foliage_mask, rock_mask);
         N = normalize(N + hd_bump);
     }
 
-    // Subtle sand-grain normal perturbation on dry beach vs glass-flat mirror water film on wet swash.
-    let dry_bump = vec3<f32>((sand_grain - 0.5) * 0.18 + wind_ripple * 0.04, 0.0, (sb_noise2(wp.xz * 23.0) - 0.5) * 0.18);
-    let smooth_n = mix(normalize(N + dry_bump), vec3<f32>(N.x * 0.18, 1.0, N.z * 0.18), clamp(wet * 0.88 + film * 6.5, 0.0, 0.97));
+    // Silky fine coastal sand normal (zero rough concrete stucco) -> glass-flat mirror film on wet swash.
+    let dry_bump = vec3<f32>(sand_nxy.x * 0.068 + wind_ripple * 0.025 + fp_grad.x, 0.0, sand_nxy.y * 0.068 + fp_grad.y);
+    let smooth_n = mix(normalize(N + dry_bump), vec3<f32>(N.x * 0.12, 1.0, N.z * 0.12), clamp(wet * 0.92 + film * 6.5, 0.0, 0.98));
     let Nf = normalize(smooth_n);
     let NoL = max(dot(Nf, sun_dir), 0.0);
     let NoV = max(dot(Nf, V), 0.0);
     let H = normalize(sun_dir + V);
     let NoH = max(dot(Nf, H), 0.0);
 
-    let rough = mix(0.84, 0.045, clamp(wet * 0.85 + film * 10.0, 0.0, 1.0));
+    let shadow = sb_sample_palm_shadow(wp, N);
+    let sky_hemi = sb_sample_sky_lut(Nf, sky_lut, sky_samp);
+    let rough = mix(0.84, 0.042, clamp(wet * 0.86 + film * 10.0, 0.0, 1.0));
     let alpha_r = rough * rough;
     let spec_pow = max(2.0 / max(alpha_r * alpha_r, 0.0004) - 2.0, 4.0);
     let fres = sb_fresnel_water(NoV);
     let refl_dir = reflect(-V, Nf);
-    var refl_col = sb_sky_color(vec3<f32>(refl_dir.x, max(refl_dir.y, 0.012), refl_dir.z), sun_dir, sun_col, u.sky_zenith_period.xyz, u.sky_horizon_tau.xyz);
-    let wave_band = sb_sstep(6.5, 0.5, inland) * sb_sstep(-0.5, 0.25, inland) * smoothstep(0.18, 0.0, refl_dir.y);
-    refl_col = mix(refl_col, vec3<f32>(0.08, 0.26, 0.20) * (sun_col * 0.45 + amb * 1.1) + sun_col * 0.14, wave_band * 0.48);
+    let refl_col = sb_sample_sky_lut(vec3<f32>(refl_dir.x, max(refl_dir.y, 0.01), refl_dir.z), sky_lut, sky_samp);
 
-    var lit = albedo * (amb * 0.92 + sun_col * (NoL * 0.82 + 0.08));
-    let wet_refl_strength = clamp(wet * (0.16 + 0.62 * fres) + film * 1.8, 0.0, 0.68) * sb_sstep(0.24, -0.04, depth_m);
+    var lit = albedo * (amb * 0.40 + sky_hemi * 0.36 + sun_col * (NoL * 0.92 * mix(0.24, 1.0, shadow) + 0.04));
+    let wet_refl_strength = clamp(wet * (0.18 + 0.72 * fres) + film * 2.0, 0.0, 0.76) * sb_sstep(0.24, -0.04, depth_m);
     lit = mix(lit, refl_col, wet_refl_strength);
-    let spec = sun_col * pow(NoH, min(spec_pow, 360.0)) * (mix(0.03, 0.92, wet) + 0.14 * fres);
-    lit += spec;
+    lit += sun_col * pow(NoH, min(spec_pow, 420.0)) * (mix(0.02, 0.98, wet) + 0.18 * fres) * shadow;
 
-    if (wet < 0.35 && wp.y > sea_y && wp.y < 3.0) {
-        let spark = smoothstep(0.985, 0.999, sb_hash21(floor(wp.xz * 85.0)));
-        lit += sun_col * spark * NoL * 0.35 * (1.0 - wet);
+    if (wet < 0.35 && wp.y > sea_y && wp.y < 3.2) {
+        lit += sun_col * sand_glint * NoL * 0.42 * (1.0 - wet) * shadow;
     }
 
-    // Lush creamy multi-scale bubbly whitewater bores & dual-phase spiderweb foam lace draped over dark mirror sand!
-    if (foam_state > 0.03 && wp.y >= sea_y - 0.12 && inland > -2.4) {
-        let warp = vec2<f32>(sb_fbm2(wp.xz * 0.85), sb_fbm2(wp.xz * 0.85 + vec2<f32>(4.1, 7.3))) - 0.5;
-        let flow_p = wp.xz + warp * 1.85 + vec2<f32>(time_s * 0.05, 0.0);
-        let lace_a = sb_voronoi_lace(flow_p * 1.75);
-        let lace_b = sb_voronoi_lace(mat2x2<f32>(0.76, -0.65, 0.65, 0.76) * flow_p * 3.55 + vec2<f32>(1.7, -time_s * 0.04));
-        let bubbles = sb_fbm2(wp.xz * 6.5 + warp * 1.6);
-        let breakup = sb_fbm2(wp.xz * 1.8 + warp * 2.2);
-        let web = clamp((lace_a * 0.85 + lace_b * 0.62) * smoothstep(0.28, 0.74, breakup), 0.0, 1.0);
-        let rim = smoothstep(0.76, 0.96, foam_state);
-        let creamy_body = rim * smoothstep(0.32, 0.72, bubbles);
-        let lace_cov = clamp(max(web * smoothstep(0.08, 0.56, foam_state) * 1.25, creamy_body * 0.92), 0.0, 1.0);
-        let f_shade = 0.88 + 0.18 * bubbles + 0.18 * rim;
-        let sandy_edge = sb_sstep(0.45, 2.2, inland) * (1.0 - rim) * 0.16;
-        let foam_tint = mix(vec3<f32>(0.98, 0.96, 0.92), vec3<f32>(0.78, 0.66, 0.48), sandy_edge);
-        let foam_col = foam_tint * f_shade * (amb * 0.92 + sun_col * (0.30 + 0.36 * NoL));
-        lit = mix(lit, foam_col, lace_cov * 0.94);
+    // Tileable 512x512 puffy normal-mapped 3D swash foam ridges + thin dark wet contact shadow!
+    if (foam_state > 0.025 && wp.y >= sea_y - 0.12 && inland > -2.6) {
+        let warp = vec2<f32>(sb_fbm2(wp.xz * 0.62), sb_fbm2(wp.xz * 0.62 + vec2<f32>(4.1, 7.3))) - 0.5;
+        let f_uv0 = wp.xz * 0.145 + warp * 0.22 + vec2<f32>(time_s * 0.008, 0.0);
+        let f_uv1 = (rot_s * wp.xz) * 0.34 - warp * 0.14 + vec2<f32>(0.0, -time_s * 0.006);
+        let fs0 = textureSampleLevel(foam_lut, rep_samp, f_uv0, 0.0);
+        let fs1 = textureSampleLevel(foam_lut, rep_samp, f_uv1, 0.0);
+        let soft_f = fs0.b * 0.62 + fs1.b * 0.38;
+        let hard_f = max(fs0.a, fs1.a * 0.82);
+        let rim = smoothstep(0.70, 0.95, foam_state);
+        let f_mask = clamp(
+            max(hard_f * smoothstep(0.08, 0.52, foam_state) * 1.15, soft_f * smoothstep(0.28, 0.82, foam_state) * 0.95)
+            + rim * smoothstep(0.18, 0.65, soft_f) * 0.82,
+            0.0,
+            1.0,
+        );
+        // Dark contact shadow immediately down-sun of thick raised foam ridges!
+        let sh_uv = f_uv0 + sun_dir.xz * 0.018;
+        let f_up = textureSampleLevel(foam_lut, rep_samp, sh_uv, 0.0);
+        let ridge_shadow = smoothstep(0.32, 0.72, max(f_up.b, f_up.a)) * (1.0 - f_mask) * smoothstep(0.08, 0.55, foam_state);
+        lit *= 1.0 - ridge_shadow * 0.44;
+
+        let fn_xy = ((fs0.rg - 0.5) * 0.72 + (fs1.rg - 0.5) * 0.48) * 3.4;
+        let foam_n = normalize(vec3<f32>(fn_xy.x, 1.0, fn_xy.y));
+        let f_wrap = clamp((dot(foam_n, sun_dir) + 0.55) / 1.55, 0.0, 1.0);
+        let sandy_edge = sb_sstep(0.65, 2.5, inland) * (1.0 - rim) * 0.14;
+        let cool_crevice = vec3<f32>(0.68, 0.76, 0.82);
+        let warm_top = mix(vec3<f32>(0.99, 0.97, 0.93), vec3<f32>(0.80, 0.67, 0.49), sandy_edge);
+        let foam_albedo = mix(cool_crevice, warm_top, 0.36 + 0.64 * f_wrap);
+        let foam_col = foam_albedo * (amb * 0.62 + sky_hemi * 0.44 + sun_col * (0.16 + 0.44 * f_wrap) * mix(0.45, 1.0, shadow));
+        lit = mix(lit, foam_col, f_mask * 0.96);
     }
 
     let final_col = sb_aerial_fog(lit, dist_m, -V, sun_dir, u.sky_horizon_tau.xyz, sun_col);
     return vec4<f32>(final_col, 1.0);
+}
+"#;
+
+const WET_SAND_SSR_WGSL: &str = r#"
+@group(0) @binding(0) var<uniform> u: ShorebreakUniforms;
+@group(0) @binding(1) var bathy_tex: texture_2d<f32>;
+@group(0) @binding(2) var swash_tex: texture_2d<f32>;
+@group(0) @binding(3) var refract_col_tex: texture_2d<f32>;
+@group(0) @binding(4) var refract_depth_tex: texture_depth_2d;
+@group(0) @binding(5) var lin_samp: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    let corners = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    var out: VsOut;
+    out.pos = vec4<f32>(corners[vid], 0.0, 1.0);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let vp_size = u.viewport_planes.xy;
+    let size_i = vec2<i32>(vp_size);
+    let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), size_i - vec2<i32>(1));
+    let z = textureLoad(refract_depth_tex, px, 0);
+    if (z >= 0.9999) {
+        discard;
+    }
+    let wp = sb_reconstruct_world(px, z, u.inv_view_proj, vp_size);
+    let sea_y = u.ambient_sea.w;
+    if (wp.y < sea_y - 0.02 || wp.y > sea_y + 1.45) {
+        discard;
+    }
+    let uv_dom = clamp(sb_domain_uv(wp.xz, u.domain_rect), vec2<f32>(0.0), vec2<f32>(1.0));
+    let bathy = textureSampleLevel(bathy_tex, lin_samp, uv_dom, 0.0);
+    // Skip palms/headland/non-beach geometry cleanly.
+    if (abs(wp.y - bathy.x) > 0.18 || bathy.w < -14.0 || bathy.w > 1.2) {
+        discard;
+    }
+    let swash = textureSampleLevel(swash_tex, lin_samp, uv_dom, 0.0);
+    let wet = clamp(max(swash.g, sb_sstep(0.35, -0.35, wp.y - sea_y)), 0.0, 1.0);
+    if (wet < 0.14 || swash.r > 0.72) {
+        discard;
+    }
+    let V = normalize(u.cam_time.xyz - wp);
+    let N = normalize(vec3<f32>(bathy.y * 0.14, 1.0, bathy.z * 0.14));
+    let fres = sb_fresnel_water(max(dot(N, V), 0.0));
+    let ray = reflect(-V, N);
+    let rough = mix(0.28, 0.04, clamp(wet + swash.b * 8.0, 0.0, 1.0));
+    let hit = sb_reflect_bank(wp, ray, size_i, rough, u.view_proj, u.inv_view_proj, refract_col_tex, refract_depth_tex, lin_samp);
+    let alpha = hit.weight * wet * (0.28 + 0.62 * fres) * (1.0 - smoothstep(0.30, 0.72, swash.r)) * 0.82;
+    if (alpha < 0.01) {
+        discard;
+    }
+    return vec4<f32>(hit.color, clamp(alpha, 0.0, 0.72));
 }
 "#;
 
@@ -6039,18 +8812,26 @@ const SHOALING_OCEAN_WGSL: &str = r#"
 @group(0) @binding(4) var refract_col_tex: texture_2d<f32>;
 @group(0) @binding(5) var refract_depth_tex: texture_depth_2d;
 
+@group(1) @binding(0) var waveline_lut: texture_2d<f32>;
+@group(1) @binding(1) var sky_lut: texture_2d<f32>;
+@group(1) @binding(2) var ifft_disp: texture_2d_array<f32>;
+@group(1) @binding(3) var ifft_nf: texture_2d_array<f32>;
+@group(1) @binding(4) var foam_lut: texture_2d<f32>;
+@group(1) @binding(5) var rep_samp: sampler;
+@group(1) @binding(6) var sky_samp: sampler;
+
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
-    @location(1) info: vec4<f32>, // x = foam, y = sea_calm, z = bed_y, w = wave_elev
+    @location(1) info: vec4<f32>,
 };
 
-fn oc_eval_surface(wx: f32, wz: f32, time_s: f32, sea_y: f32, line_period: f32, tau_base: f32) -> vec3<f32> {
+fn oc_eval_surface_lut(wx: f32, wz: f32, time_s: f32) -> vec3<f32> {
     var elev = 0.0;
     var foam = 0.0;
     var calm = 0.0;
     for (var li = 0u; li < SB_ACTIVE_LINES; li = li + 1u) {
-        let ws = sb_eval_wave_line(li, wz, time_s, line_period, tau_base, sea_y);
+        let ws = sb_load_waveline(waveline_lut, li, wz);
         let l = (wx - ws.x_crest) * ws.n_shore.x;
         if (l > -16.0 && l < 16.0) {
             var y = 0.0;
@@ -6065,38 +8846,34 @@ fn oc_eval_surface(wx: f32, wz: f32, time_s: f32, sea_y: f32, line_period: f32, 
             }
             let bore = 0.26 * ws.height_m * exp(-pow((l - 0.18 * ws.height_m) / max(0.95 * ws.height_m, 0.4), 2.0));
             let wave_y = mix(y, bore, ws.collapse_c * 0.85) * ws.bay_taper;
-            // Completely hand over to ShorebreakRibbonGpu directly under active curling crests!
             let under_ribbon = sb_sstep(ws.zt_face + 4.8, ws.zt_face * 0.65, abs(l)) * ws.active_ribbon;
             elev += wave_y * (1.0 - under_ribbon);
             calm = max(calm, under_ribbon);
 
-            // Broken whitewater bore & spilling foam ahead of the crest and in shallow swash.
-            let bore_foam = exp(-pow((l - 0.5) / 2.2, 2.0)) * clamp(ws.collapse_c + sb_sstep(9.0, 1.8, ws.u_crest), 0.0, 1.0);
-            foam = max(foam, bore_foam * ws.bay_taper * 0.92);
+            let bore_foam = exp(-pow((l - 0.5) / 2.4, 2.0)) * clamp(ws.collapse_c + sb_sstep(9.5, 1.8, ws.u_crest), 0.0, 1.0);
+            foam = max(foam, bore_foam * ws.bay_taper * 0.94);
         }
     }
-    // Gentle distant swell & multi-directional capillary wind chop.
-    let dist_swell = 0.22 * sin(wx * 0.11 + wz * 0.03 - time_s * 1.15)
-        + 0.12 * cos(wx * 0.19 - wz * 0.08 - time_s * 1.45);
-    elev += dist_swell * (1.0 - calm * 0.8);
+    let dist_swell = 0.18 * sin(wx * 0.11 + wz * 0.03 - time_s * 1.15)
+        + 0.10 * cos(wx * 0.19 - wz * 0.08 - time_s * 1.45);
+    elev += dist_swell * (1.0 - calm * 0.82);
     return vec3<f32>(elev, clamp(foam, 0.0, 1.0), clamp(calm, 0.0, 1.0));
 }
 
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
-    let nx = 192u;
+    let nx = 128u;
     let stride = nx + 1u;
     let ix = vid % stride;
     let iz = vid / stride;
     let fx = f32(ix) / f32(nx);
     let fz = f32(iz) / f32(nx);
-
-    // Non-linear offshore expansion reaches deep horizon while staying crisp through the surf zone.
     let wx = mix(42.0, -480.0, pow(fx, 1.85));
     let wz = mix(-240.0, 180.0, fz);
     let sea_y = u.ambient_sea.w;
     let time_s = u.cam_time.w;
-    let surf = oc_eval_surface(wx, wz, time_s, sea_y, u.sky_zenith_period.w, u.sky_horizon_tau.w);
+    let surf = oc_eval_surface_lut(wx, wz, time_s);
+    let ifft_d = sb_sample_ifft_disp(vec2<f32>(wx, wz), ifft_disp, rep_samp, 0.5);
     let uv_dom = sb_domain_uv(vec2<f32>(wx, wz), u.domain_rect);
     let in_dom = uv_dom.x >= 0.0 && uv_dom.x <= 1.0 && uv_dom.y >= 0.0 && uv_dom.y <= 1.0;
     var bed_y = -14.0;
@@ -6106,27 +8883,30 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
         bed_y = textureSampleLevel(bathy_tex, lin_samp, uv_dom, 0.0).x;
     }
 
-    // Dynamic swash bore run-up sheet tongue reaching gently over shallow wet sand.
     let scallop = 1.45 * sin(wz * 0.145 + 0.4) + 0.72 * cos(wz * 0.31 - 0.6);
     let runup = 2.6 + 1.8 * sin(time_s * (6.2831853 / max(u.sky_zenith_period.w, 2.0)) + wz * 0.03) + scallop;
     let x_sh = sb_cove_shore_x(wz);
-    let swash_y = select(sea_y + surf.x, max(bed_y + 0.015, sea_y + surf.x * 0.15), wx > x_sh - 0.5 && wx < x_sh + runup);
+    let shallow_fade = smoothstep(0.05, 1.15, max(sea_y - bed_y, 0.0));
+    let d_y = surf.x + ifft_d.y * shallow_fade * 0.65;
+    let d_xz = vec2<f32>(ifft_d.x, ifft_d.z) * shallow_fade * 0.55;
+    let swash_y = select(sea_y + d_y, max(bed_y + 0.015, sea_y + d_y * 0.12), wx > x_sh - 0.5 && wx < x_sh + runup);
 
     var out: VsOut;
-    out.world_pos = vec3<f32>(wx, swash_y, wz);
+    out.world_pos = vec3<f32>(wx + d_xz.x, swash_y, wz + d_xz.y);
     out.pos = u.view_proj * vec4<f32>(out.world_pos, 1.0);
-    out.info = vec4<f32>(surf.y, surf.z, bed_y, surf.x);
+    out.info = vec4<f32>(surf.y, surf.z, bed_y, d_y);
     return out;
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    // Evaluate pixel footprint BEFORE any discard for WebGPU/Metal-safe Toksvig mip selection.
+    let foot_m = max(length(dpdx(in.world_pos.xz)), length(dpdy(in.world_pos.xz)));
     let wp = in.world_pos;
     let sea_y = u.ambient_sea.w;
     let time_s = u.cam_time.w;
     let bed_y = in.info.z;
 
-    // Discard fragments strictly over dry beach behind the active swash edge.
     let x_sh = sb_cove_shore_x(wp.z);
     let scallop = 1.45 * sin(wp.z * 0.145 + 0.4) + 0.72 * cos(wp.z * 0.31 - 0.6);
     let swash_edge = x_sh + 2.2 + 1.2 * sin(time_s * (6.2831853 / max(u.sky_zenith_period.w, 2.0)) + wp.z * 0.03) + scallop;
@@ -6144,52 +8924,37 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dist_m = length(view_vec);
     let V = view_vec / max(dist_m, 1e-4);
 
-    // Analytic wave gradient + dual-phase advected micro-chop + dynamic wake impact ripples.
-    let eps = 0.45;
-    let sx_l = oc_eval_surface(wp.x - eps, wp.z, time_s, sea_y, u.sky_zenith_period.w, u.sky_horizon_tau.w).x;
-    let sx_r = oc_eval_surface(wp.x + eps, wp.z, time_s, sea_y, u.sky_zenith_period.w, u.sky_horizon_tau.w).x;
-    let sz_d = oc_eval_surface(wp.x, wp.z - eps, time_s, sea_y, u.sky_zenith_period.w, u.sky_horizon_tau.w).x;
-    let sz_u = oc_eval_surface(wp.x, wp.z + eps, time_s, sea_y, u.sky_zenith_period.w, u.sky_horizon_tau.w).x;
-
-    let rip_p1 = wp.xz * 0.68 + vec2<f32>(time_s * 0.42, -time_s * 0.16);
-    let rip_p2 = mat2x2<f32>(0.78, 0.62, -0.62, 0.78) * wp.xz * 2.15 + vec2<f32>(-time_s * 0.48, time_s * 0.29);
-    let rip_p3 = mat2x2<f32>(0.54, -0.84, 0.84, 0.54) * wp.xz * 5.2 + vec2<f32>(time_s * 0.72, time_s * 0.41);
-    let rip_gx = (sb_fbm2(rip_p1 + vec2<f32>(0.09, 0.0)) - sb_fbm2(rip_p1)) * 0.85
-        + (sb_noise2(rip_p2 + vec2<f32>(0.10, 0.0)) - sb_noise2(rip_p2)) * 0.52
-        + (sb_noise2(rip_p3 + vec2<f32>(0.08, 0.0)) - sb_noise2(rip_p3)) * 0.28;
-    let rip_gz = (sb_fbm2(rip_p1 + vec2<f32>(0.0, 0.09)) - sb_fbm2(rip_p1)) * 0.85
-        + (sb_noise2(rip_p2 + vec2<f32>(0.0, 0.10)) - sb_noise2(rip_p2)) * 0.52
-        + (sb_noise2(rip_p3 + vec2<f32>(0.0, 0.08)) - sb_noise2(rip_p3)) * 0.28;
+    // Cached WaveLine LUT slope + live 3-cascade IFFT Toksvig normals + wake carvings!
+    let eps = 0.55;
+    let sx_l = oc_eval_surface_lut(wp.x - eps, wp.z, time_s).x;
+    let sx_r = oc_eval_surface_lut(wp.x + eps, wp.z, time_s).x;
+    let sz_d = oc_eval_surface_lut(wp.x, wp.z - eps, time_s).x;
+    let sz_u = oc_eval_surface_lut(wp.x, wp.z + eps, time_s).x;
+    let ifft_s = sb_sample_ifft_nf_toksvig(wp.xz, foot_m, ifft_nf, rep_samp);
 
     var impact_foam = 0.0;
     var impact_dx = 0.0;
     var impact_dz = 0.0;
+    var impact_sheen = 0.0;
     for (var k = 0; k < 8; k = k + 1) {
-        let sl = u.impacts[k];
-        if (sl.pos_radius_strength.w > 0.001) {
-            let dvec = wp.xz - sl.pos_radius_strength.xy;
-            let d = length(dvec);
-            let rad = max(sl.pos_radius_strength.z, 0.3);
-            let ring = sin((d - sl.vel_foam_age.w * 2.8) * 3.8) * exp(-d / (rad * 2.5));
-            impact_foam += sl.vel_foam_age.z * exp(-pow(d / rad, 2.0)) * sl.pos_radius_strength.w;
-            if (d > 0.05) {
-                impact_dx += ring * (dvec.x / d) * sl.pos_radius_strength.w * 0.22;
-                impact_dz += ring * (dvec.y / d) * sl.pos_radius_strength.w * 0.22;
-            }
-        }
+        let imp = sb_eval_impact_slot(wp.xz, u.impacts[k]);
+        impact_dx += imp.x;
+        impact_dz += imp.y;
+        impact_foam = max(impact_foam, imp.z);
+        impact_sheen = max(impact_sheen, imp.w);
     }
 
-    let chop_damp = (1.0 - in.info.y * 0.55) * exp(-dist_m * 0.004);
+    let chop_damp = mix(1.0, 0.52, in.info.y) * smoothstep(0.03, 0.45, max(wp.y - bed_y, 0.0));
     var N = normalize(vec3<f32>(
-        (sx_l - sx_r) / (2.0 * eps) - (rip_gx + impact_dx) * chop_damp,
+        (sx_l - sx_r) / (2.0 * eps) + (ifft_s.slope.x * 1.15 - impact_dx) * chop_damp,
         1.0,
-        (sz_d - sz_u) / (2.0 * eps) - (rip_gz + impact_dz) * chop_damp,
+        (sz_d - sz_u) / (2.0 * eps) + (ifft_s.slope.y * 1.15 - impact_dz) * chop_damp,
     ));
     if (dot(N, V) < 0.0) {
         N = -N;
     }
 
-    // Beer-Lambert shallow turquoise refraction over sunlit sand ripples & RGB caustics.
+    // Beer-Lambert shallow sea-glass refraction over sunlit sand ripples & FluxCaustics.
     let vp_size = u.viewport_planes.xy;
     let screen_uv = in.pos.xy / vp_size;
     let scene_dist = sb_linear_view_depth(vec2<i32>(in.pos.xy), refract_depth_tex, u.inv_view_proj, vp_size, u.cam_time.xyz);
@@ -6199,52 +8964,64 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let mu = u.jerlov_churn.xyz;
     let trans = exp(-mu * max(water_path * 0.86, 0.015));
-    let deep_col = mix(vec3<f32>(0.008, 0.046, 0.072), vec3<f32>(0.016, 0.112, 0.118), sb_sstep(-0.2, 1.4, in.info.w));
-    let sss_crest = vec3<f32>(0.05, 0.35, 0.26) * sun_col * pow(max(dot(-V, sun_dir), 0.0), 3.0)
-        * sb_sstep(0.18, 1.40, in.info.w) * u.sun_color_sss.w * 0.44;
-    let refracted = mix(deep_col * (amb * 1.15 + sun_col * 0.22), bg_col, trans);
+    // Natural desaturated slate-teal -> muted sea-glass jade palette matching barrels identically!
+    let sea_trough = vec3<f32>(0.012, 0.036, 0.046);
+    let sea_body = vec3<f32>(0.022, 0.088, 0.088);
+    let sea_scatter = vec3<f32>(0.048, 0.185, 0.145);
+    let deep_col = mix(sea_trough, sea_body, sb_sstep(-0.15, 0.9, in.info.w));
+    let deep_lit = deep_col * (amb * 0.85 + sb_sample_sky_lut(vec3<f32>(0.0, 1.0, 0.0), sky_lut, sky_samp) * 0.55 + sun_col * 0.18);
+    let sss_crest = sea_scatter * sun_col * pow(max(dot(-V, sun_dir), 0.0), 2.8)
+        * sb_sstep(0.16, 1.25, in.info.w) * u.sun_color_sss.w * 0.34;
+    let refracted = mix(deep_lit, bg_col, trans);
 
+    // Physical dielectric Fresnel (`r0 = 0.0204`) + baked Sky LUT + `reflect_bank` headland/palm SSR!
     let NoV = clamp(dot(N, V), 0.0, 1.0);
-    let fres = clamp(sb_fresnel_water(NoV) * 0.74 + 0.03, 0.03, 0.78);
+    let fres = sb_fresnel_water(NoV);
     let R = reflect(-V, N);
-    let refl_col = sb_sky_color(vec3<f32>(R.x, max(R.y, 0.012), R.z), sun_dir, sun_col, u.sky_zenith_period.xyz, u.sky_horizon_tau.xyz);
+    var refl_col = sb_sample_sky_lut(vec3<f32>(R.x, max(R.y, 0.012), R.z), sky_lut, sky_samp);
+    if (fres > 0.045 && dist_m < 145.0) {
+        let bank_hit = sb_reflect_bank(wp, R, vec2<i32>(vp_size), ifft_s.rough, u.view_proj, u.inv_view_proj, refract_col_tex, refract_depth_tex, lin_samp);
+        refl_col = mix(refl_col, bank_hit.color, bank_hit.weight * 0.72);
+    }
 
-    let sun_r = max(dot(R, sun_dir), 0.0);
-    let glitter = sun_col * (pow(sun_r, 95.0) * 0.34 + pow(sun_r, 720.0) * 2.4) * (fres * 1.7 + 0.12);
+    // Toksvig-modulated GGX-like sun sparkle across calm swells & ripples.
+    let H = normalize(sun_dir + V);
+    let NoH = clamp(dot(N, H), 0.0, 1.0);
+    let a2 = max(ifft_s.spec_rough * ifft_s.spec_rough, 0.008);
+    let spec_pow = clamp(2.0 / (a2 * a2) - 2.0, 28.0, 520.0);
+    let glitter = sun_col * (pow(NoH, spec_pow) * (0.28 / max(a2 * 4.5, 0.16)) + pow(max(dot(R, sun_dir), 0.0), 52.0) * 0.20) * (fres * 1.45 + 0.08);
 
-    let meniscus = sb_sstep(0.14, 0.015, water_path) * 0.20;
-    var col = mix(refracted, refl_col, fres) + sss_crest + glitter + sun_col * meniscus * 0.22;
+    let carve_glint = sun_col * clamp(impact_sheen, 0.0, 1.0) * (0.18 + 0.45 * pow(max(dot(R, sun_dir), 0.0), 18.0));
+    var col = mix(refracted, refl_col, fres) + sss_crest + glitter + carve_glint;
 
-    // Creamy multi-scale bubbly whitewater bores & lacy surf foam + sand-churned shallow swash tint.
+    // Puffy normal-mapped lacy breaking bores & residual IFFT Jacobian foam!
     let local_depth = max(wp.y - bed_y, 0.0);
-    let sed_tint = sb_sstep(1.15, 0.16, local_depth) * u.jerlov_churn.w * 0.58;
-    let warp = sb_fbm2(wp.xz * 0.72);
-    let lace = sb_voronoi_lace(wp.xz * 1.85 + vec2<f32>(warp * 2.1, -time_s * 0.10));
-    let lace2 = sb_voronoi_lace(wp.xz * 3.6 + vec2<f32>(-warp * 1.4, time_s * 0.07));
-    let billow = sb_fbm2(wp.xz * 4.4 + vec2<f32>(warp * 1.8, time_s * 0.08));
-    let breakup = smoothstep(0.22, 0.76, sb_fbm2(wp.xz * 1.15 - vec2<f32>(0.0, time_s * 0.08)));
-    let edge_fade = sb_sstep(swash_edge + 0.15, swash_edge - 1.65, wp.x);
-    let foam_raw = clamp(in.info.x + impact_foam + sb_sstep(0.055, 0.004, local_depth) * 0.38, 0.0, 1.0) * edge_fade;
-    let foam_cov = clamp(foam_raw * (lace * 0.65 + lace2 * 0.45) * breakup * 1.35 + smoothstep(0.72, 0.96, foam_raw) * 0.65, 0.0, 1.0);
-    let foam_base = mix(vec3<f32>(0.94, 0.92, 0.88), vec3<f32>(0.68, 0.52, 0.34), sed_tint * (1.0 - smoothstep(0.65, 0.95, foam_raw) * 0.4));
-    let foam_lit = foam_base * (0.86 + 0.22 * billow) * (amb * 0.95 + sun_col * (0.28 + 0.32 * max(dot(N, sun_dir), 0.0)));
+    let sed_tint = sb_sstep(0.95, 0.14, local_depth) * u.jerlov_churn.w * 0.56;
+    let rot_f = mat2x2<f32>(0.76, -0.65, 0.65, 0.76);
+    let fs0 = textureSampleLevel(foam_lut, rep_samp, wp.xz * 0.12 + vec2<f32>(time_s * 0.015, 0.0), 0.0);
+    let fs1 = textureSampleLevel(foam_lut, rep_samp, (rot_f * wp.xz) * 0.29 - vec2<f32>(time_s * 0.012, 0.01), 0.0);
+    let edge_fade = sb_sstep(swash_edge + 0.15, swash_edge - 1.55, wp.x);
+    let foam_raw = clamp(in.info.x + impact_foam + ifft_s.foam * 0.26 + sb_sstep(0.055, 0.004, local_depth) * 0.36, 0.0, 1.0) * edge_fade;
+    let foam_tex = clamp(max(fs0.a, fs1.a * 0.75) * 0.85 + fs0.b * 0.45, 0.0, 1.0);
+    let foam_cov = clamp(foam_raw * foam_tex * 1.45 + smoothstep(0.68, 0.96, foam_raw) * 0.62, 0.0, 1.0);
+    let fn_xy = ((fs0.rg - 0.5) * 0.7 + (fs1.rg - 0.5) * 0.4) * 2.8;
+    let foam_n = normalize(vec3<f32>(fn_xy.x, 1.0, fn_xy.y));
+    let f_wrap = clamp((dot(foam_n, sun_dir) + 0.55) / 1.55, 0.0, 1.0);
+    let foam_base = mix(
+        mix(vec3<f32>(0.68, 0.76, 0.80), vec3<f32>(0.98, 0.96, 0.93), f_wrap),
+        vec3<f32>(0.72, 0.54, 0.33),
+        sed_tint * (1.0 - smoothstep(0.65, 0.95, foam_raw) * 0.42),
+    );
+    let foam_lit = foam_base * (amb * 0.68 + sun_col * (0.18 + 0.42 * f_wrap));
     col = mix(col, foam_lit, foam_cov * sb_sstep(0.002, 0.030, local_depth + in.info.x));
-    // Smoothly feather the very landward swash sheet edge into background sand so no hard cutoff seam shows!
     col = mix(bg_col, col, select(1.0, edge_fade, u.wind_grid.w > 0.5));
 
-    // Crisp blend at the very thin edge of the swash tongue.
     let final_col = sb_aerial_fog(col, dist_m, -V, sun_dir, u.sky_horizon_tau.xyz, sun_col);
     return vec4<f32>(final_col, 1.0);
 }
 "#;
 
-const BARREL_RIBBON_WGSL: &str = r#"
-@group(0) @binding(0) var<uniform> u: ShorebreakUniforms;
-@group(0) @binding(1) var bathy_tex: texture_2d<f32>;
-@group(0) @binding(2) var lin_samp: sampler;
-@group(0) @binding(3) var refract_col_tex: texture_2d<f32>;
-@group(0) @binding(4) var refract_depth_tex: texture_depth_2d;
-
+const BARREL_RIBBON_SHARED_FN: &str = r#"
 struct RibbonPt {
     l: f32,
     y: f32,
@@ -6255,25 +9032,27 @@ struct RibbonPt {
     a_disp: f32,
 };
 
-// 84-sample continuous single-surface parametric barrel cross-section combining
-// PerfectWave elliptical hollow tube sweep (260..320 deg) + BreakerWave area-conserving lip:
-// FRONT(8) + FACE(24) + UNDER(14) + TIP(4) + OUT(14) + BACK(14) + BF(6) = 84.
+// Continuous 84-sample single-surface barrel cross-section with smooth rounded `TIP -> OUT` (`i=42..58`).
 fn rb_section_point(i: u32, ws: WaveLine) -> RibbonPt {
     var pt: RibbonPt;
     let h = ws.height_m;
     let m = ws.stand;
     let c = ws.collapse_c;
     let fade = ws.active_ribbon;
-    let tube_open = ws.pitched * (1.0 - ws.spill * 0.85) * (1.0 - c);
+    // Moonshot #12: Irribarren-number morphing from local bathymetry slope (spilling -> plunging -> surging).
+    let ir = sb_irribarren_morph(ws.slope_tan, h, 11.4);
+    let ir_overhang = ir.x;
+    let ir_hollow = ir.y;
+    let ir_foam_apron = ir.z;
+    let tube_open = ws.pitched * clamp(0.32 + 0.76 * ir_hollow, 0.14, 1.04) * (1.0 - ws.spill * 0.55) * (1.0 - c);
     let b_rad = 0.56 * h;
-    let a_rad = b_rad * 1.24;
+    let a_rad = b_rad * mix(0.92, 1.32, clamp(ir_overhang * 0.85, 0.0, 1.0));
     let y_center = b_rad - 0.14;
-    // Sweep phi from 270 deg (submerged smooth floor) -> ~-45 deg (deep curling shoreward lip tip!).
-    let sweep = mix(155.0, 268.0, clamp(ws.tj / max(ws.t_land, 0.1), 0.0, 1.0) * tube_open);
+    let sweep = mix(150.0, 270.0, clamp(ws.tj / max(ws.t_land, 0.1), 0.0, 1.0) * clamp(tube_open * (0.68 + 0.36 * ir_hollow), 0.0, 1.0));
     let phi_end = (270.0 - sweep) * (SB_PI / 180.0);
     let pull = 1.0 - 0.35 * c;
     let t_root = max(ws.thick_root, 0.09 * h);
-    let t_tip = max(ws.thick_tip, 0.045);
+    let t_tip = max(ws.thick_tip, 0.055);
 
     var l = 0.0;
     var y = 0.0;
@@ -6288,84 +9067,90 @@ fn rb_section_point(i: u32, ws: WaveLine) -> RibbonPt {
         let e = 1.0 - pow(1.0 - f, 2.0);
         let start_edge = mix(ws.zt_face, 0.0, tube_open);
         l = mix(max(ws.zt_face, a_rad) + 5.8, start_edge, e);
-        // Smooth trough dish sinking gently below sea_y with zero tangent kink into UNDER phi=270 deg!
-        y = mix(-0.34, mix(0.0, -0.14, tube_open), smoothstep(0.0, 1.0, f));
+        y = mix(-0.18, mix(0.0, -0.14, tube_open), smoothstep(0.0, 1.0, f));
         let tip_l = a_rad * cos(phi_end);
         let impact_d = abs(l - max(tip_l, 0.5));
-        a_foam = clamp(exp(-pow(impact_d / max(0.32 * h + 0.45, 0.4), 2.0)) * tube_open * 0.55
-            + c * sb_sstep(ws.zt_face + 2.5, ws.zt_face - 1.2, l) * 0.72, 0.0, 1.0);
+        a_foam = clamp(exp(-pow(impact_d / max(0.32 * h + 0.45, 0.4), 2.0)) * tube_open * 0.18
+            + c * sb_sstep(ws.zt_face + 2.5, ws.zt_face - 1.2, l) * 0.68, 0.0, 1.0);
         a_thick = 4.2;
-        a_disp = mix(1.0, 0.22, e);
-    } else if (i < 46u) {
-        let t = f32(i - 8u) / 37.0;
+        // a_disp = 1.0 at skirt apron so ribbon matches SHOALING_OCEAN_WGSL displacement identically!
+        a_disp = mix(1.0, 0.18, e);
+    } else if (i < 42u) {
+        let t = f32(i - 8u) / 34.0;
         let l_sh = mix(ws.zt_face, 0.0, pow(t, 0.85));
         let y_sh = h * (1.0 - pow(1.0 - t, 1.65));
-        let phi = 270.0 * (SB_PI / 180.0) - (sweep * (SB_PI / 180.0)) * t;
+        let phi = 270.0 * (SB_PI / 180.0) - (sweep * (SB_PI / 180.0)) * t * 0.96;
         let l_tub = a_rad * cos(phi) * pull;
         let y_tub = y_center + b_rad * sin(phi);
         l = mix(l_sh, l_tub, tube_open);
         y = mix(y_sh, y_tub, tube_open);
         a_inner = smoothstep(0.08, 0.28, t) * tube_open;
         let lip_zone = smoothstep(0.58, 1.0, t);
-        a_thick = mix(mix(3.2, 0.62, t), t_tip + 0.07, lip_zone);
+        a_thick = mix(mix(3.2, 0.62, t), t_tip + 0.08, lip_zone);
         a_curl = smoothstep(0.40, 0.96, t) * m;
-        a_foam = clamp(0.76 * smoothstep(0.86, 1.0, t) * tube_open + c * 0.82, 0.0, 1.0);
-        a_disp = mix(0.22, 0.03, t);
-    } else if (i < 50u) {
-        let f = f32(i - 46u) / 3.0;
-        let cz = a_rad * cos(phi_end) * pull;
-        let cy = y_center + b_rad * sin(phi_end);
-        let nx = b_rad * cos(phi_end);
-        let ny = a_rad * sin(phi_end);
-        let nl = max(length(vec2<f32>(nx, ny)), 1e-4);
-        let nz_u = nx / nl;
-        let ny_u = ny / nl;
-        let r = t_tip * 0.55;
-        let ang = SB_PI * f;
-        l = cz + nz_u * r * (1.0 - cos(ang));
-        y = cy + ny_u * r * (1.0 - cos(ang)) - r * 0.2 * sin(ang);
-        a_inner = 0.25 * tube_open;
-        a_thick = t_tip;
-        a_curl = 1.0;
-        a_foam = clamp(0.72 * m + c * 0.9, 0.0, 1.0);
-        a_disp = 0.02;
-    } else if (i < 64u) {
-        let f = f32(i - 50u) / 13.0;
-        let phi_out_end = 148.0 * (SB_PI / 180.0);
-        let phi = phi_end + (phi_out_end - phi_end) * f;
-        let nx = b_rad * cos(phi);
-        let ny = a_rad * sin(phi);
-        let nl = max(length(vec2<f32>(nx, ny)), 1e-4);
-        let nz_u = nx / nl;
-        let ny_u = ny / nl;
-        let th = mix(t_tip, t_root * 2.2, smoothstep(0.0, 0.85, f));
-        let l_tub = (a_rad * cos(phi) + nz_u * th) * pull;
-        let y_tub = y_center + b_rad * sin(phi) + ny_u * th;
-        let l_sh = mix(0.0, -ws.back_len * 0.45, f);
-        let y_sh = h * 0.5 * (1.0 + cos(SB_PI * f * 0.5));
-        l = mix(l_sh, l_tub, tube_open);
-        y = mix(y_sh, y_tub, tube_open);
-        a_inner = 0.0;
-        a_thick = th + 0.14;
-        a_curl = smoothstep(0.85, 0.0, f);
-        a_foam = clamp(0.64 * smoothstep(0.18, 0.0, f) * m + c * 0.78, 0.0, 1.0);
-        a_disp = mix(0.04, 0.22, f);
+        let spill_apron = ir_foam_apron * smoothstep(0.76, 1.0, t) * (1.0 - ir_hollow * 0.75) * 0.24;
+        // Clean glassy sea-jade face — foam stays strictly right along the throwing crest lip!
+        a_foam = clamp(0.52 * smoothstep(0.92, 1.0, t) * tube_open + spill_apron + c * 0.72, 0.0, 1.0);
+        a_disp = mix(0.18, 0.06, t);
+    } else if (i < 58u) {
+        // Smooth 16-step rounded lip wrap preserving the full dramatic 268-deg overhanging barrel arch!
+        let f = f32(i - 42u) / 15.0;
+        let phi_start = 270.0 * (SB_PI / 180.0) - (sweep * (SB_PI / 180.0)) * 0.96;
+        let phi_end_wrap = 136.0 * (SB_PI / 180.0);
+        let p_in = vec2<f32>(a_rad * cos(phi_start) * pull, y_center + b_rad * sin(phi_start));
+        let nx_e = b_rad * cos(phi_end);
+        let ny_e = a_rad * sin(phi_end);
+        let nl_e = max(length(vec2<f32>(nx_e, ny_e)), 1e-4);
+        let p_tip = vec2<f32>(
+            (a_rad * cos(phi_end) + (nx_e / nl_e) * t_tip * 0.55) * pull,
+            y_center + b_rad * sin(phi_end) + (ny_e / nl_e) * t_tip * 0.55,
+        );
+        let th_out = mix(t_tip, t_root * 2.1, 0.78);
+        let nx_o = b_rad * cos(phi_end_wrap);
+        let ny_o = a_rad * sin(phi_end_wrap);
+        let nl_o = max(length(vec2<f32>(nx_o, ny_o)), 1e-4);
+        let p_out = vec2<f32>(
+            (a_rad * cos(phi_end_wrap) + (nx_o / nl_o) * th_out) * pull,
+            y_center + b_rad * sin(phi_end_wrap) + (ny_o / nl_o) * th_out,
+        );
+        let omt = 1.0 - f;
+        let ctrl = p_tip + vec2<f32>(t_tip * 0.35, t_tip * 0.55);
+        let bez = omt * omt * p_in + 2.0 * omt * f * ctrl + f * f * p_out;
+        let l_sh = mix(0.0, -ws.back_len * 0.25, f);
+        let y_sh = h * (0.98 - 0.16 * f * f);
+        l = mix(l_sh, bez.x, tube_open);
+        y = mix(y_sh, bez.y, tube_open);
+        a_inner = smoothstep(0.45, 0.0, f) * tube_open;
+        a_thick = mix(t_tip + 0.06, th_out + 0.14, f * f);
+        a_curl = mix(0.95, 0.30, f) * m;
+        a_foam = clamp(0.68 * smoothstep(0.0, 0.25, f) * smoothstep(0.68, 0.20, f) * m + c * 0.78, 0.0, 1.0);
+        a_disp = mix(0.06, 0.16, f);
     } else if (i < 78u) {
-        let s = f32(i - 63u) / 14.0;
-        let start_l = mix(-ws.back_len * 0.45, -(a_rad * 0.86 + t_root * 1.8) * pull, tube_open);
-        let start_y = mix(h * 0.5, y_center + b_rad * sin(148.0 * SB_PI / 180.0) + t_root * 1.1, tube_open);
-        l = start_l - ws.back_len * 0.72 * s;
-        y = start_y * pow(max(0.5 * (1.0 + cos(SB_PI * s)), 0.0), 0.92);
+        let s = f32(i - 57u) / 20.0;
+        let phi_end_wrap = 136.0 * (SB_PI / 180.0);
+        let th_out = mix(t_tip, t_root * 2.1, 0.78);
+        let nx_o = b_rad * cos(phi_end_wrap);
+        let ny_o = a_rad * sin(phi_end_wrap);
+        let nl_o = max(length(vec2<f32>(nx_o, ny_o)), 1e-4);
+        let start_l = mix(-ws.back_len * 0.25, (a_rad * cos(phi_end_wrap) + (nx_o / nl_o) * th_out) * pull, tube_open);
+        let start_y = mix(h * 0.82, y_center + b_rad * sin(phi_end_wrap) + (ny_o / nl_o) * th_out, tube_open);
+        l = start_l - ws.back_len * 0.82 * s;
+        y = start_y * pow(max(0.5 * (1.0 + cos(SB_PI * s)), 0.0), 0.90);
         a_inner = 0.0;
-        a_thick = mix(1.6, 5.2, s);
-        a_curl = 0.0;
-        a_foam = clamp(c * 0.35 * (1.0 - s), 0.0, 1.0);
-        a_disp = mix(0.22, 0.85, s);
+        a_thick = mix(th_out + 0.2, 5.2, s);
+        a_curl = smoothstep(0.35, 0.0, s) * 0.30 * m;
+        a_foam = clamp(c * 0.32 * (1.0 - s), 0.0, 1.0);
+        a_disp = mix(0.16, 0.92, s);
     } else {
         let f = f32(i - 77u) / 6.0;
-        let start_l = mix(-ws.back_len * 1.17, -(a_rad * 0.86 + t_root * 1.8) * pull - ws.back_len * 0.72, tube_open);
+        let phi_end_wrap = 136.0 * (SB_PI / 180.0);
+        let th_out = mix(t_tip, t_root * 2.1, 0.78);
+        let nx_o = b_rad * cos(phi_end_wrap);
+        let ny_o = a_rad * sin(phi_end_wrap);
+        let nl_o = max(length(vec2<f32>(nx_o, ny_o)), 1e-4);
+        let start_l = mix(-ws.back_len * 1.07, (a_rad * cos(phi_end_wrap) + (nx_o / nl_o) * th_out) * pull - ws.back_len * 0.82, tube_open);
         l = start_l - f * 5.8;
-        y = mix(0.0, -0.35, smoothstep(0.0, 1.0, f));
+        y = mix(0.0, -0.22, smoothstep(0.0, 1.0, f));
         a_inner = 0.0;
         a_thick = 5.0;
         a_curl = 0.0;
@@ -6380,30 +9165,147 @@ fn rb_section_point(i: u32, ws: WaveLine) -> RibbonPt {
     }
 
     pt.l = l;
-    // Sink ribbon ends smoothly below ocean plane as fade -> 0 (zero hard bottom-left cutoff!).
     pt.y = mix(-0.18, y, fade);
     pt.a_inner = a_inner;
     pt.a_foam = a_foam * fade;
-    pt.a_thick = max(a_thick, 0.05);
+    pt.a_thick = max(a_thick, 0.06);
     pt.a_curl = a_curl * (1.0 - c);
     pt.a_disp = a_disp;
     return pt;
 }
+"#;
 
-fn rb_world_pos(i: u32, z: f32, li: u32) -> vec3<f32> {
+// Backwards-compatible @group(0)-only barrel ribbon shader used by ShorebreakRibbonGpu (world.rs).
+const BARREL_RIBBON_WGSL: &str = r#"
+@group(0) @binding(0) var<uniform> u: ShorebreakUniforms;
+@group(0) @binding(1) var bathy_tex: texture_2d<f32>;
+@group(0) @binding(2) var lin_samp: sampler;
+@group(0) @binding(3) var refract_col_tex: texture_2d<f32>;
+@group(0) @binding(4) var refract_depth_tex: texture_depth_2d;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) info: vec4<f32>,
+    @location(3) wave_meta: vec4<f32>,
+    @location(4) uv_arc: vec4<f32>,
+};
+
+fn rb_world_pos_fb(i: u32, z: f32, li: u32) -> vec3<f32> {
     let sea_y = u.ambient_sea.w;
     let time_s = u.cam_time.w;
     var ws = sb_eval_wave_line(li, z, time_s, u.sky_zenith_period.w, u.sky_horizon_tau.w, sea_y);
     let peak_n = sb_fbm2(vec2<f32>(z * 0.042 + f32(li) * 3.7, time_s * 0.04 + f32(li) * 1.9));
-    let sub_n = sb_noise2(vec2<f32>(z * 0.16 - time_s * 0.12, f32(li) * 5.3));
-    let lobe = clamp(0.68 + 0.62 * smoothstep(0.18, 0.82, peak_n) + (sub_n - 0.5) * 0.18, 0.48, 1.38);
+    let lobe = clamp(0.68 + 0.62 * smoothstep(0.18, 0.82, peak_n), 0.48, 1.38);
     ws.height_m *= lobe;
     let pt = rb_section_point(i, ws);
     let warp = sb_lip_warp(z, f32(li), time_s);
-    let lip_wob = warp.x * 0.52 * pt.a_curl + (sb_noise2(vec2<f32>(z * 0.56 + f32(i) * 0.17, time_s * 0.6)) - 0.5) * 0.18 * pt.a_curl;
-    let face_und = (sb_fbm2(vec2<f32>(z * 0.19, f32(i) * 0.08 - time_s * 0.22)) - 0.5) * 0.22 * (1.0 - pt.a_disp);
+    let l_org = pt.l + warp.x * 0.48 * pt.a_curl;
+    let y_org = pt.y + warp.y * 0.52 * pt.a_curl;
+    return vec3<f32>(ws.x_crest + ws.n_shore.x * l_org, sea_y + y_org, z + ws.n_shore.y * l_org);
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst: u32) -> VsOut {
+    let i = vid % SB_RIBBON_NU;
+    let j = vid / SB_RIBBON_NU;
+    let fj = f32(j) / f32(SB_RIBBON_NALONG - 1u);
+    let z = mix(-112.0, 92.0, fj);
+    let ws = sb_eval_wave_line(inst, z, u.cam_time.w, u.sky_zenith_period.w, u.sky_horizon_tau.w, u.ambient_sea.w);
+    let pt = rb_section_point(i, ws);
+    let p = rb_world_pos_fb(i, z, inst);
+    let ip = min(i + 1u, SB_RIBBON_NU - 1u);
+    let im = select(i - 1u, 0u, i == 0u);
+    let p_sec = rb_world_pos_fb(ip, z, inst) - rb_world_pos_fb(im, z, inst);
+    let p_z = rb_world_pos_fb(i, z + 0.3, inst) - rb_world_pos_fb(i, z - 0.3, inst);
+    var n = cross(p_sec, p_z);
+    n = select(vec3<f32>(0.0, 1.0, 0.0), normalize(n), length(n) > 1e-4);
+    var out: VsOut;
+    out.world_pos = p;
+    out.pos = u.view_proj * vec4<f32>(p, 1.0);
+    out.normal = n;
+    out.info = vec4<f32>(pt.a_inner, pt.a_foam, pt.a_thick, pt.a_curl);
+    out.wave_meta = vec4<f32>(ws.height_m, ws.sediment * u.jerlov_churn.w, ws.active_ribbon, f32(inst));
+    out.uv_arc = vec4<f32>(z, f32(i) / f32(SB_RIBBON_NU - 1u), ws.collapse_c, fj);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    if (in.wave_meta.z < 0.08) {
+        discard;
+    }
+    let wp = in.world_pos;
+    let sun_dir = u.sun_dt.xyz;
+    let sun_col = u.sun_color_sss.xyz;
+    let amb = u.ambient_sea.xyz;
+    let V = normalize(u.cam_time.xyz - wp);
+    var N = normalize(in.normal);
+    if (dot(N, V) < 0.0) {
+        N = -N;
+    }
+    let NoV = clamp(dot(N, V), 0.0, 1.0);
+    let NoL = max(dot(N, sun_dir), 0.0);
+    let fres = sb_fresnel_water(NoV);
+    let sea_y = u.ambient_sea.w;
+    let height_frac = clamp((wp.y - sea_y) / max(in.wave_meta.x, 0.3), 0.0, 1.15);
+
+    let rideable_face = smoothstep(0.60, 0.44, in.uv_arc.y);
+    var carve_foam = 0.0;
+    var carve_sheen = 0.0;
+    for (var k = 0; k < 8; k = k + 1) {
+        let imp = sb_eval_impact_slot(wp.xz, u.impacts[k]);
+        carve_foam = max(carve_foam, imp.z);
+        carve_sheen = max(carve_sheen, imp.w);
+    }
+    carve_foam = clamp(carve_foam * rideable_face, 0.0, 1.0);
+    carve_sheen = clamp(carve_sheen * rideable_face, 0.0, 1.0);
+
+    let vp_size = u.viewport_planes.xy;
+    let screen_uv = clamp(in.pos.xy / max(vp_size, vec2<f32>(1.0)), vec2<f32>(0.002), vec2<f32>(0.998));
+    let bg_refr = textureSampleLevel(refract_col_tex, lin_samp, screen_uv, 0.0).rgb;
+    let lower_face = smoothstep(0.36, 0.02, height_frac);
+    let body = mix(vec3<f32>(0.012, 0.036, 0.046), vec3<f32>(0.048, 0.185, 0.145), height_frac)
+        * (amb * 1.15 + sun_col * (0.24 + 0.42 * NoL))
+        + vec3<f32>(0.14, 0.24, 0.18) * (amb * 0.9 + sun_col * 0.22) * lower_face;
+    let R = reflect(-V, N);
+    let refl = sb_sky_color(vec3<f32>(R.x, max(R.y, 0.01), R.z), sun_dir, sun_col, u.sky_zenith_period.xyz, u.sky_horizon_tau.xyz);
+    var col = mix(body, refl, fres) + sun_col * carve_sheen * 0.35;
+    let foam_lit = vec3<f32>(0.96, 0.94, 0.91) * (amb * 0.95 + sun_col * (0.28 + 0.34 * NoL));
+    let lip_teeth = smoothstep(0.78, 0.95, in.info.w) * pow(max(sin(in.uv_arc.x * 2.85) * 0.5 + 0.5, 0.0), 3.0) * 0.65;
+    col = mix(col, foam_lit, clamp(max(in.info.y * 0.85, max(carve_foam * 0.90, lip_teeth)), 0.0, 1.0));
+    let base_blend = smoothstep(sea_y - 0.02, sea_y + 0.16, wp.y);
+    col = mix(mix(bg_refr, refl, fres * 0.55), col, base_blend);
+    return vec4<f32>(col, 1.0);
+}
+"#;
+
+// Full photorealistic @group(0) + @group(1) Barrel Ribbon shader used by ShorebreakSceneRenderer!
+const BARREL_RIBBON_SCENE_WGSL: &str = r#"
+@group(0) @binding(0) var<uniform> u: ShorebreakUniforms;
+@group(0) @binding(1) var bathy_tex: texture_2d<f32>;
+@group(0) @binding(2) var lin_samp: sampler;
+@group(0) @binding(3) var refract_col_tex: texture_2d<f32>;
+@group(0) @binding(4) var refract_depth_tex: texture_depth_2d;
+
+@group(1) @binding(0) var waveline_lut: texture_2d<f32>;
+@group(1) @binding(1) var sky_lut: texture_2d<f32>;
+@group(1) @binding(2) var ifft_disp: texture_2d_array<f32>;
+@group(1) @binding(3) var ifft_nf: texture_2d_array<f32>;
+@group(1) @binding(4) var foam_lut: texture_2d<f32>;
+@group(1) @binding(5) var rep_samp: sampler;
+@group(1) @binding(6) var sky_samp: sampler;
+
+fn rb_world_pos_lut(i: u32, z: f32, li: u32) -> vec3<f32> {
+    let sea_y = u.ambient_sea.w;
+    let time_s = u.cam_time.w;
+    let ws = sb_load_waveline(waveline_lut, li, z);
+    let pt = rb_section_point(i, ws);
+    let lip_wob = ws.lip_warp_x * 0.50 * pt.a_curl;
+    let face_und = (sb_noise2(vec2<f32>(z * 0.22, f32(i) * 0.09 - time_s * 0.22)) - 0.5) * 0.16 * (1.0 - pt.a_disp);
     let l_org = pt.l + lip_wob + face_und * 0.65;
-    let y_org = pt.y + (warp.y * 0.58 + lip_wob * 0.35) * pt.a_curl + face_und * 0.35;
+    let y_org = pt.y + (ws.lip_warp_y * 0.54 + lip_wob * 0.30) * pt.a_curl + face_und * 0.35;
     let wx = ws.x_crest + ws.n_shore.x * l_org;
     let wz = z + ws.n_shore.y * l_org;
     return vec3<f32>(wx, sea_y + y_org, wz);
@@ -6413,9 +9315,11 @@ struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) info: vec4<f32>,    // inner, foam, thick, curl
-    @location(3) wave_meta: vec4<f32>,    // height_m, sediment, active_ribbon, line_idx
-    @location(4) uv_arc: vec4<f32>,  // z, i_norm, collapse_c, along_t
+    @location(2) info: vec4<f32>,
+    @location(3) wave_meta: vec4<f32>,
+    @location(4) uv_arc: vec4<f32>,
+    @location(5) t_along: vec3<f32>,
+    @location(6) t_arc: vec3<f32>,
 };
 
 @vertex
@@ -6424,42 +9328,42 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst: u32) 
     let j = vid / SB_RIBBON_NU;
     let fj = f32(j) / f32(SB_RIBBON_NALONG - 1u);
     let z = mix(-112.0, 92.0, fj);
-    let sea_y = u.ambient_sea.w;
-    let time_s = u.cam_time.w;
-    var ws = sb_eval_wave_line(inst, z, time_s, u.sky_zenith_period.w, u.sky_horizon_tau.w, sea_y);
-    let peak_n = sb_fbm2(vec2<f32>(z * 0.042 + f32(inst) * 3.7, time_s * 0.04 + f32(inst) * 1.9));
-    let sub_n = sb_noise2(vec2<f32>(z * 0.16 - time_s * 0.12, f32(inst) * 5.3));
-    let lobe = clamp(0.68 + 0.62 * smoothstep(0.18, 0.82, peak_n) + (sub_n - 0.5) * 0.18, 0.48, 1.38);
-    ws.height_m *= lobe;
+    let ws = sb_load_waveline(waveline_lut, inst, z);
     let pt = rb_section_point(i, ws);
 
-    let p = rb_world_pos(i, z, inst);
+    let p_base = rb_world_pos_lut(i, z, inst);
     let ip = min(i + 1u, SB_RIBBON_NU - 1u);
     let im = select(i - 1u, 0u, i == 0u);
-    let p_sec = rb_world_pos(ip, z, inst) - rb_world_pos(im, z, inst);
-    let dz = 0.28;
-    let p_z = rb_world_pos(i, z + dz, inst) - rb_world_pos(i, z - dz, inst);
+    let p_sec = rb_world_pos_lut(ip, z, inst) - rb_world_pos_lut(im, z, inst);
+    let p_z = rb_world_pos_lut(i, z + 0.35, inst) - rb_world_pos_lut(i, z - 0.35, inst);
+    let t_arc = select(vec3<f32>(1.0, 0.0, 0.0), normalize(p_sec), length(p_sec) > 1e-4);
+    let t_along = select(vec3<f32>(0.0, 0.0, 1.0), normalize(p_z), length(p_z) > 1e-4);
     var n = cross(p_sec, p_z);
-    if (length(n) < 1e-4) {
-        n = vec3<f32>(0.0, 1.0, 0.0);
-    } else {
-        n = normalize(n);
-    }
+    n = select(vec3<f32>(0.0, 1.0, 0.0), normalize(n), length(n) > 1e-4);
 
-    // Add natural spilling whitewater foam patches on peaking shoulders & breaking lobes (keep lower wall glassy!)
-    let peak_foam = smoothstep(0.60, 0.90, peak_n) * smoothstep(0.62, 0.98, pt.a_curl) * 0.58;
+    // Project live IFFT displacement along N_geom (with a_disp = 1.0 on skirts to match ocean mesh identically!).
+    let ifft_d = sb_sample_ifft_disp(p_base.xz, ifft_disp, rep_samp, 0.5);
+    let apron_w = smoothstep(0.65, 1.0, pt.a_disp);
+    let disp_world = mix(n * (ifft_d.y * 0.42 * pt.a_disp), vec3<f32>(ifft_d.x * 0.55, ifft_d.y * 0.65, ifft_d.z * 0.55), apron_w);
+    let p = p_base + disp_world * ws.active_ribbon;
+
+    let peak_foam = smoothstep(0.56, 0.88, ws.peak_n) * smoothstep(0.60, 0.96, pt.a_curl) * 0.52;
     var out: VsOut;
     out.world_pos = p;
     out.pos = u.view_proj * vec4<f32>(p, 1.0);
     out.normal = n;
     out.info = vec4<f32>(pt.a_inner, clamp(pt.a_foam + peak_foam, 0.0, 1.0), pt.a_thick, pt.a_curl);
     out.wave_meta = vec4<f32>(ws.height_m, ws.sediment * u.jerlov_churn.w, ws.active_ribbon, f32(inst));
-    out.uv_arc = vec4<f32>(z, f32(i) / f32(SB_RIBBON_NU - 1u), ws.collapse_c, fj);
+    out.uv_arc = vec4<f32>(z, f32(i) / f32(SB_RIBBON_NU - 1u), ws.collapse_c, pt.a_disp);
+    out.t_along = t_along;
+    out.t_arc = t_arc;
     return out;
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    // Evaluate pixel footprint BEFORE any discard for Metal/WebGPU-safe Toksvig mip selection.
+    let foot_m = max(length(dpdx(in.world_pos)), length(dpdy(in.world_pos)));
     let ribbon_act = in.wave_meta.z;
     if (ribbon_act < 0.08) {
         discard;
@@ -6470,10 +9374,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (u.wind_grid.w > 0.5 && wp.y < bed_y - 0.14) {
         discard;
     }
-    // Clip submerged apron cleanly against the ocean mesh depth buffer (no raw bg_refr rectangle!)
-    if (wp.y < sea_y - 0.04) {
-        discard;
-    }
+    // NO hard `if (wp.y < sea_y - 0.04) discard;`! Seamless ocean-skirt depth blending kills the black sausage outline!
 
     let time_s = u.cam_time.w;
     let sun_dir = u.sun_dt.xyz;
@@ -6491,121 +9392,180 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sed = clamp(in.wave_meta.y, 0.0, 1.2);
     let height_frac = clamp((wp.y - sea_y) / wave_h, 0.0, 1.15);
 
-    // Orient geometric normal cleanly toward camera so curved inner tube roofs shade accurately.
     var N = normalize(in.normal);
     if (dot(N, V) < 0.0) {
         N = -N;
     }
 
-    // Crisp multi-scale liquid-glass flow streaks & fine capillary ripples across BOTH barrel wall & outer wave face!
-    let sc = 3.6 / wave_h;
-    let flow_v = in.uv_arc.y * sc * 7.5 - time_s * 1.15;
-    let warp = sb_fbm2(wp.xz * 0.28 + vec2<f32>(0.0, -time_s * 0.12)) * 2.8;
-    let streak = sb_fbm2(vec2<f32>(in.uv_arc.x * sc * 1.45 + warp, flow_v));
-    let streak2 = sb_noise2(vec2<f32>(in.uv_arc.x * sc * 3.8 - warp, flow_v * 2.4 + 2.1));
-    let shim = sb_fbm2(wp.xy * 4.8 + wp.zz * 2.4 + vec2<f32>(time_s * 0.65, -time_s * 0.42));
-    let micro_cap = sb_noise2(wp.xz * 9.5 + wp.yy * 6.0 - vec2<f32>(time_s * 1.1, time_s * 0.8));
-    let flow_zone = clamp(a_curl + 0.65, 0.45, 1.0);
-    let rip_v = vec3<f32>(
-        (streak - 0.5) * 0.68 + (shim - 0.5) * 0.34 + (micro_cap - 0.5) * 0.18,
-        (streak2 - 0.5) * 0.46 + (micro_cap - 0.5) * 0.14,
-        (shim - 0.5) * 0.52 + (streak - 0.5) * 0.24,
-    ) * flow_zone;
-    N = normalize(N + rip_v - N * dot(rip_v, N));
+    // Project live 3-cascade IFFT slopes onto orthonormal tangent frame `(T_along, T_arc)` — crisp close-up liquid chop, ZERO zebra stripes!
+    let surf_uv = vec2<f32>(in.uv_arc.x * 1.15, in.uv_arc.y * wave_h * 6.0 - time_s * 0.95);
+    let uv_foot = max(length(dpdx(surf_uv)), length(dpdy(surf_uv)));
+    let ifft_s = sb_sample_ifft_nf_toksvig(surf_uv * 1.65, min(uv_foot * 0.85, foot_m * 0.55), ifft_nf, rep_samp);
+    let nf_cap = textureSampleLevel(ifft_nf, rep_samp, surf_uv / 5.2, 2, 0.0).xyz;
+    let t_along = normalize(in.t_along);
+    let t_arc = normalize(in.t_arc - t_along * dot(in.t_arc, t_along));
+    let cap_sx = (-nf_cap.x / max(nf_cap.y, 0.28)) * 1.75;
+    let cap_sz = (-nf_cap.z / max(nf_cap.y, 0.28)) * 1.75;
+    let micro_w = (sb_fbm2(surf_uv * 2.8 + vec2<f32>(time_s * 0.35, -time_s * 0.55)) - 0.5) * 0.42;
 
-    // Real scene seabed refraction strictly on the low submerged base (never bleed sky/hills through upper lip!)
+    // Sample rider carve wake & spray roostertail impacts right on the rideable emerald barrel wall!
+    let rideable_face = smoothstep(0.60, 0.44, in.uv_arc.y);
+    var carve_dx = 0.0;
+    var carve_dz = 0.0;
+    var carve_foam = 0.0;
+    var carve_sheen = 0.0;
+    for (var k = 0; k < 8; k = k + 1) {
+        let imp = sb_eval_impact_slot(wp.xz, u.impacts[k]);
+        carve_dx += imp.x;
+        carve_dz += imp.y;
+        carve_foam = max(carve_foam, imp.z);
+        carve_sheen = max(carve_sheen, imp.w);
+    }
+    carve_dx *= rideable_face;
+    carve_dz *= rideable_face;
+    carve_foam = clamp(carve_foam * rideable_face, 0.0, 1.0);
+    carve_sheen = clamp(carve_sheen * rideable_face, 0.0, 1.0);
+
+    let chop_scale = mix(1.55, 1.18, in.uv_arc.w);
+    N = normalize(
+        N + t_along * (ifft_s.slope.x * chop_scale + cap_sx + micro_w)
+          + t_arc * (ifft_s.slope.y * chop_scale + cap_sz)
+          + vec3<f32>(-carve_dx * 0.65, carve_sheen * 0.18, -carve_dz * 0.65)
+    );
+
+    // Real seabed refraction strictly on the low submerged/translucent base (never bleed sky through upper lip!).
     let vp_size = u.viewport_planes.xy;
     let screen_uv = in.pos.xy / vp_size;
     let refr_uv = clamp(screen_uv + N.xz * 0.022, vec2<f32>(0.002), vec2<f32>(0.998));
     let bg_refr = textureSampleLevel(refract_col_tex, lin_samp, refr_uv, 0.0).rgb;
     let scene_dist = sb_linear_view_depth(vec2<i32>(in.pos.xy), refract_depth_tex, u.inv_view_proj, vp_size, u.cam_time.xyz);
     let refr_path = clamp(scene_dist - dist_m, 0.0, 12.0);
-    let bed_valid = smoothstep(5.5, 1.2, refr_path) * smoothstep(0.58, 0.06, height_frac);
+    let bed_valid = smoothstep(5.8, 1.0, refr_path) * smoothstep(0.62, 0.05, height_frac);
 
     let NoV = clamp(dot(N, V), 0.0, 1.0);
     let NoL = max(dot(N, sun_dir), 0.0);
 
-    // Rich jewel-toned deep oceanic teal -> luminous emerald -> backlit sunlit jade (zero flat pastel mint!).
-    let sea_trough = vec3<f32>(0.004, 0.026, 0.042);
-    let sea_body = vec3<f32>(0.008, 0.072, 0.088);
-    let sea_scatter = vec3<f32>(0.016, 0.228, 0.175);
-    let sea_crest = vec3<f32>(0.052, 0.420, 0.285);
+    // Natural desaturated slate-teal -> muted sea-glass jade palette (matches SHOALING_OCEAN & concept art!).
+    let sea_trough = vec3<f32>(0.012, 0.036, 0.046);
+    let sea_body = vec3<f32>(0.022, 0.088, 0.088);
+    let sea_scatter = vec3<f32>(0.048, 0.185, 0.145);
+    let sea_crest = vec3<f32>(0.125, 0.310, 0.225);
 
     let mu = u.jerlov_churn.xyz;
-    let transmit = exp(-mu * a_thick * 1.40);
-    let thin = exp(-a_thick * 1.15);
+    let transmit = exp(-mu * a_thick * 1.15);
+    let thin = exp(-a_thick * 0.92);
     let to_frag = -V;
-    let hg = sb_hg_phase(dot(to_frag, sun_dir), 0.56);
-    let phase = clamp(hg * 0.95 + pow(max(dot(to_frag, sun_dir), 0.0), 3.2) * 0.45, 0.08, 1.15);
+    let hg = sb_hg_phase(dot(to_frag, sun_dir), 0.58);
+    let phase = clamp(hg * 0.95 + pow(max(dot(to_frag, sun_dir), 0.0), 3.0) * 0.45, 0.12, 1.18);
 
+    let sky_hemi = sb_sample_sky_lut(vec3<f32>(0.0, 1.0, 0.0), sky_lut, sky_samp);
+    let sand_bounce = vec3<f32>(0.22, 0.26, 0.18) * (sun_col * 0.28 + amb * 0.92) * smoothstep(0.72, 0.0, height_frac);
+    let lower_face = smoothstep(0.36, 0.02, height_frac);
+    let grazing_fill = (1.0 - NoL) * (0.45 + 0.55 * (1.0 - NoV));
+    let seabed_bounce_fill = (vec3<f32>(0.15, 0.26, 0.20) * (sun_col * 0.22 + sky_hemi * 0.55 + amb * 0.72)
+        + bg_refr * vec3<f32>(0.22, 0.34, 0.26)) * lower_face * (0.42 + 0.58 * grazing_fill);
     var body = mix(
-        mix(sea_trough, sea_body, NoL * 0.65 + 0.35),
-        mix(sea_body, sea_scatter, pow(max(height_frac, 0.0), 1.25) * (thin * 0.85 + 0.24)),
-        height_frac * (thin * 0.55 + 0.45),
+        mix(sea_trough, sea_body, NoL * 0.60 + 0.40),
+        mix(sea_body, sea_scatter, pow(max(height_frac, 0.0), 1.15) * (thin * 0.80 + 0.28)),
+        height_frac * (thin * 0.52 + 0.48),
     );
-    body *= sun_col * (NoL * 0.42 + 0.24) + amb * 0.95;
-    body *= mix(1.0, 0.52 + 0.92 * streak, flow_zone * 0.92);
-    // Blend refracted sunlit seabed & caustics strictly near the shallow base!
-    let glass_refr = bed_valid * 0.58;
-    body = mix(body, bg_refr * vec3<f32>(0.36, 0.82, 0.72), glass_refr);
+    body = body * (sun_col * (NoL * 0.40 + 0.26) + sky_hemi * 0.55 + amb * 0.72) + sand_bounce * 0.52 + seabed_bounce_fill;
+    let base_trans = exp(-mu * max(refr_path * 0.86, 0.015));
+    let glass_refr = bed_valid * 0.42;
+    body = mix(body, bg_refr * mix(vec3<f32>(0.54, 0.88, 0.78), base_trans, lower_face), glass_refr);
 
-    // Backlit Solonenko-Mobley Jerlov 1C emerald-jade SSS glowing strictly through the thin upper lip & crest!
-    let face_gate = smoothstep(0.14, 0.64, height_frac) * (0.40 + 0.60 * a_curl);
-    let rib_sss = 0.55 + 0.85 * streak;
-    let sss = vec3<f32>(0.10, 0.62, 0.46) * sun_col * transmit * phase * face_gate * rib_sss * u.sun_color_sss.w * 0.34
-        + sea_crest * sun_col * transmit * a_curl * 0.18;
+    // Translucent backlit sea-glass jade glow through thin face & throwing crest lip!
+    let face_gate = smoothstep(0.12, 0.62, height_frac) * (0.42 + 0.58 * a_curl);
+    let sss = mix(sea_scatter, sea_crest, thin) * sun_col * transmit * phase * face_gate * u.sun_color_sss.w * 0.48;
 
-    // Curved interior barrel optics — NO R.y >= 0.004 clamp on inner faces!
-    let fres_ext = min(sb_fresnel_water(NoV) * 0.48, 0.72);
-    let fres_in = min(sb_fresnel_water(NoV) * 0.62 + 0.08, 0.68);
+    // Physical dielectric Fresnel (`r0 = 0.0204`, NOT `* 0.48`!).
+    let fres_ext = sb_fresnel_water(NoV);
+    let fres_in = clamp(sb_fresnel_water(NoV) + 0.08, 0.08, 0.76);
     let fres = mix(fres_ext, fres_in, a_inner);
     let R = reflect(-V, N);
-    let R_ext = normalize(vec3<f32>(R.x, max(R.y, R.y * -0.35 + 0.007), R.z));
-    var refl = sb_sky_color(select(R_ext, R, a_inner > 0.2), sun_dir, sun_col, u.sky_zenith_period.xyz, u.sky_horizon_tau.xyz);
+    let R_ext = normalize(vec3<f32>(R.x, max(R.y, 0.01), R.z));
+    var refl = sb_sample_sky_lut(select(R_ext, R, a_inner > 0.2), sky_lut, sky_samp);
 
-    // Interior barrel-mouth bright luminous aquamarine tunnel + golden sand-bounce light (NO pitch-black cave!).
+    // Bright luminous aquamarine barrel-mouth interior + golden sand-bounce light.
     let mouth_dir = normalize(vec3<f32>(0.08, 0.08, 0.99));
     let to_mouth = max(dot(R, mouth_dir), 0.0);
     let out_front = max(R.x * 1.35, 0.0) * max(-R.y * 0.45 + 0.65, 0.0);
-    let open = clamp(pow(to_mouth, 2.6) + out_front * 0.62, 0.0, 1.0);
-    let sand_bounce = vec3<f32>(0.18, 0.28, 0.20) * (sun_col * 0.28 + amb * 0.85) * smoothstep(0.65, 0.05, height_frac);
-    let tube_seen = mix(vec3<f32>(0.015, 0.145, 0.165), vec3<f32>(0.12, 0.44, 0.40), clamp(R.y * 0.5 + 0.55, 0.0, 1.0) * 0.78 + 0.22)
+    let open = clamp(pow(to_mouth, 2.4) + out_front * 0.65, 0.0, 1.0);
+    let tube_seen = mix(vec3<f32>(0.026, 0.145, 0.155), vec3<f32>(0.16, 0.44, 0.39), clamp(R.y * 0.5 + 0.55, 0.0, 1.0) * 0.78 + 0.22)
         * (sun_col * 0.40 + amb * 1.15) * (transmit * 0.50 + 0.50) + sand_bounce;
     refl = mix(refl, mix(tube_seen, refl * 0.92, open), a_inner);
-    let mouth_spec = pow(to_mouth, 24.0) * 0.90 + pow(to_mouth, 180.0) * 2.2;
-    let sheen = refl * mouth_spec * a_inner;
+    let sheen = refl * (pow(to_mouth, 22.0) * 0.85 + pow(to_mouth, 160.0) * 2.0) * a_inner;
 
-    // Translucent emerald-aquamarine ribbed glow inside curling tunnel!
     let in_tube = clamp(a_curl * 1.25, 0.0, 1.0) * a_inner;
-    let through = vec3<f32>(0.06, 0.36, 0.30) * (sun_col * phase * 0.58 + amb * 0.90) * transmit;
-    body = mix(body, through, thin * a_inner * 0.46) + sand_bounce * a_inner * 0.55;
+    let through = vec3<f32>(0.075, 0.36, 0.29) * (sun_col * phase * 0.58 + amb * 0.95) * transmit;
+    body = mix(body, through, thin * a_inner * 0.48) + sand_bounce * a_inner * 0.60;
     let glow = mix(sea_scatter, sea_crest, clamp(1.0 - a_thick * 0.38, 0.0, 1.0))
-        * (sun_col * 0.36 + amb * 0.90) * (transmit * 0.65 + 0.35);
-    body = mix(body, glow, in_tube * 0.42);
+        * (sun_col * 0.36 + amb * 0.95) * (transmit * 0.65 + 0.35);
+    body = mix(body, glow, in_tube * 0.40);
 
-    // Golden sun glitter hugging the curved wet face & ribbed water streaks.
-    let sun_r = max(dot(R, sun_dir), 0.0);
-    let glitter = sun_col * (pow(sun_r, 64.0) * 0.45 + pow(sun_r, 620.0) * 3.0) * (fres * 2.1 + 0.14);
+    // Toksvig-modulated sun sparkle hugging curved wet barrel face & lip!
+    let H = normalize(sun_dir + V);
+    let NoH = clamp(dot(N, H), 0.0, 1.0);
+    let a2 = max(ifft_s.spec_rough * ifft_s.spec_rough, 0.008);
+    let spec_pow = clamp(2.0 / (a2 * a2) - 2.0, 32.0, 560.0);
+    let glitter = sun_col * (pow(NoH, spec_pow) * (0.34 / max(a2 * 4.5, 0.16)) + pow(max(dot(R, sun_dir), 0.0), 64.0) * 0.25) * (fres * 1.85 + 0.10);
 
-    // Swirling bright foamy-aqua core deep inside collapsing tunnel instead of pitch-black interior!
     let deep_core = smoothstep(0.32, 0.92, in.uv_arc.z) * a_inner;
-    var water_col = mix(body, refl * 0.78, fres) + sss + glitter + sheen * (fres * 1.2 + 0.24);
-    let core_tint = vec3<f32>(0.42, 0.56, 0.54) * (amb * 1.1 + sun_col * 0.34);
-    water_col = mix(water_col, core_tint, deep_core * 0.48);
+    let carve_rail_glint = (sun_col * (0.28 + 0.85 * pow(max(dot(R, sun_dir), 0.0), 14.0)) + vec3<f32>(0.18, 0.54, 0.46) * sky_hemi) * carve_sheen * 0.52;
+    var water_col = mix(body, refl * 0.92, fres) + sss + glitter + carve_rail_glint + sheen * (fres * 1.1 + 0.22);
+    let core_tint = vec3<f32>(0.48, 0.62, 0.58) * (amb * 1.1 + sun_col * 0.32);
+    water_col = mix(water_col, core_tint, deep_core * 0.46);
 
-    // Sample foam in isotropic along-wave (z, arc) coords so vertical wave walls NEVER stretch/smear!
-    let surf_uv = vec2<f32>(in.uv_arc.x * 0.85, in.uv_arc.y * 9.5);
-    let foam_warp = vec2<f32>(sb_fbm2(surf_uv * 0.65), sb_fbm2(surf_uv * 0.65 + vec2<f32>(3.9, 6.2))) - 0.5;
-    let foam_p = surf_uv * 1.45 + foam_warp * 1.95 + vec2<f32>(0.0, -time_s * 0.45);
-    let lace_a = sb_voronoi_lace(foam_p);
-    let billow = sb_fbm2(surf_uv * 2.45 + foam_warp * 2.2 - vec2<f32>(time_s * 0.25, time_s * 0.28));
-    let foam_tex = clamp(billow * 0.72 + lace_a * 0.54 * smoothstep(0.22, 0.78, billow), 0.0, 1.0);
-    let foam_cov = clamp(smoothstep(0.12, 0.86, a_foam * (0.48 + 0.96 * foam_tex)) + smoothstep(0.84, 0.98, a_foam) * 0.62, 0.0, 1.0);
-    let sand_churn_col = vec3<f32>(0.64, 0.47, 0.27) * (1.0 + 0.38 * hg);
-    let foam_albedo = mix(vec3<f32>(0.95, 0.94, 0.91), sand_churn_col, sed * smoothstep(0.45, 0.04, height_frac) * 0.82);
-    let foam_lit = foam_albedo * (0.88 + 0.20 * billow) * (amb * 0.95 + sun_col * (0.28 + 0.34 * NoL));
+    // Clean coherent crest whitewater (NO blurry polka-dot speckles across smooth sea-glass wave faces!).
+    let f_cluster = smoothstep(0.32, 0.72, sb_fbm2(vec2<f32>(in.uv_arc.x * 0.36, in.uv_arc.y * 1.8 - time_s * 0.08)));
+    let rot_f = mat2x2<f32>(0.76, -0.65, 0.65, 0.76);
+    let f_uv0 = vec2<f32>(in.uv_arc.x * 0.22, in.uv_arc.y * 2.4 - time_s * 0.06);
+    let f_uv1 = (rot_f * f_uv0) * 2.2 + vec2<f32>(0.12, -time_s * 0.08);
+    let fs0 = textureSampleLevel(foam_lut, rep_samp, f_uv0, 0.0);
+    let fs1 = textureSampleLevel(foam_lut, rep_samp, f_uv1, 0.0);
+    let foam_body = clamp(fs0.b * 0.65 + fs1.b * 0.35, 0.0, 1.0);
+    let crest_only = smoothstep(0.18, 0.55, a_foam);
+    let foam_cov = clamp(smoothstep(0.36, 0.80, (crest_only + ifft_s.foam * 0.16 * smoothstep(0.45, 0.92, height_frac)) * (0.48 + 0.85 * foam_body) * (0.45 + 0.55 * f_cluster)), 0.0, 1.0);
+    let fn_xy = ((fs0.rg - 0.5) * 0.7 + (fs1.rg - 0.5) * 0.4) * 2.6;
+    let foam_n = normalize(N + t_along * fn_xy.x + t_arc * fn_xy.y);
+    let f_wrap = clamp((dot(foam_n, sun_dir) + 0.55) / 1.55, 0.0, 1.0);
+    let sand_churn_col = vec3<f32>(0.68, 0.50, 0.29) * (1.0 + 0.32 * hg);
+    let foam_albedo = mix(
+        mix(vec3<f32>(0.58, 0.68, 0.74), vec3<f32>(0.99, 0.97, 0.94), f_wrap),
+        sand_churn_col,
+        sed * smoothstep(0.42, 0.04, height_frac) * 0.78,
+    );
+    let foam_lit = foam_albedo * (amb * 0.62 + sky_hemi * 0.36 + sun_col * (0.18 + 0.48 * f_wrap));
 
-    let col = mix(water_col, foam_lit, foam_cov);
+    var col = mix(water_col, foam_lit, foam_cov);
+
+    // Sparkling sunlit rider carve whitewater spray fan right on the barrel wall!
+    let carve_lace = clamp(0.38 + 0.62 * max(fs0.a, fs1.a) + 0.32 * sb_noise2(wp.xz * 7.8 + wp.yy * 5.2), 0.0, 1.25);
+    let carve_foam_cov = clamp(smoothstep(0.18, 0.88, carve_foam * carve_lace), 0.0, 0.94);
+    let carve_spray_col = vec3<f32>(0.99, 0.98, 0.96) * (amb * 0.76 + sky_hemi * 0.46 + sun_col * (0.34 + 0.48 * hg + 0.28 * f_wrap));
+    col = mix(col, carve_spray_col, carve_foam_cov);
+
+    // Crisp backlit whitewater "lip teeth" streaks along the throwing crest edge (a_curl > 0.78).
+    let lip_edge = smoothstep(0.78, 0.95, a_curl) * smoothstep(0.32, 0.78, height_frac);
+    let teeth_freq = in.uv_arc.x * 2.85 + sb_fbm2(vec2<f32>(in.uv_arc.x * 0.45, time_s * 0.14)) * 3.6;
+    let teeth_comb = pow(max(sin(teeth_freq) * 0.5 + 0.5, 0.0), 3.0)
+        * smoothstep(0.28, 0.74, sb_noise2(vec2<f32>(in.uv_arc.x * 4.2, in.uv_arc.y * 16.0 - time_s * 1.4)));
+    let teeth_streaks = sb_fbm2(vec2<f32>(in.uv_arc.x * 5.6, in.uv_arc.y * 22.0 - time_s * 2.1));
+    let lip_teeth = clamp((teeth_comb * 0.78 + smoothstep(0.52, 0.86, teeth_streaks) * 0.55) * lip_edge, 0.0, 1.0);
+    let teeth_lit = vec3<f32>(0.99, 0.98, 0.95) * (amb * 0.78 + sky_hemi * 0.45 + sun_col * (0.38 + 0.62 * hg + 0.24 * NoL));
+    col = mix(col, teeth_lit, lip_teeth * 0.80);
+
+    // Smoothly feather lower-ribbon pixels into the translucent golden-sand trough (zero dark base seam!).
+    let base_blend = smoothstep(sea_y - 0.02, sea_y + 0.16, wp.y);
+    let seam_deep = sea_trough * (amb * 0.85 + sky_hemi * 0.55 + sun_col * 0.18);
+    let seam_refr = mix(seam_deep, bg_refr, base_trans);
+    let flat_n = vec3<f32>(0.0, 1.0, 0.0);
+    let flat_fres = sb_fresnel_water(clamp(dot(flat_n, V), 0.0, 1.0));
+    let flat_r = reflect(-V, flat_n);
+    let flat_refl = sb_sample_sky_lut(vec3<f32>(flat_r.x, max(flat_r.y, 0.012), flat_r.z), sky_lut, sky_samp);
+    let seam_ocean_col = mix(seam_refr, flat_refl, flat_fres);
+    col = mix(seam_ocean_col, col, base_blend);
+
     let final_col = sb_aerial_fog(col, dist_m, -V, sun_dir, u.sky_horizon_tau.xyz, sun_col);
     return vec4<f32>(final_col, 1.0);
 }
@@ -6621,7 +9581,7 @@ const CURTAIN_WGSL: &str = r#"
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
-    @location(1) uv_c: vec4<f32>, // along_z, v_drop(0=lip,1=base), pitched, sediment
+    @location(1) uv_c: vec4<f32>,
     @location(2) thick_h: vec2<f32>,
 };
 
@@ -6636,27 +9596,87 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst: u32) 
     let time_s = u.cam_time.w;
     var ws = sb_eval_wave_line(inst, z, time_s, u.sky_zenith_period.w, u.sky_horizon_tau.w, sea_y);
     let peak_n = sb_fbm2(vec2<f32>(z * 0.042 + f32(inst) * 3.7, time_s * 0.04 + f32(inst) * 1.9));
-    let sub_n = sb_noise2(vec2<f32>(z * 0.16 - time_s * 0.12, f32(inst) * 5.3));
-    let lobe = clamp(0.68 + 0.62 * smoothstep(0.18, 0.82, peak_n) + (sub_n - 0.5) * 0.18, 0.48, 1.38);
-    ws.height_m *= lobe;
-
-    // Lock falling spray sheet seamlessly onto the exact organic curling lip tip!
-    let tube_open = ws.pitched * (1.0 - ws.spill * 0.85) * (1.0 - ws.collapse_c);
+    ws.height_m *= clamp(0.68 + 0.62 * smoothstep(0.18, 0.82, peak_n), 0.48, 1.38);
+    let ir = sb_irribarren_morph(ws.slope_tan, ws.height_m, 11.4);
+    let tube_open = ws.pitched * clamp(0.32 + 0.76 * ir.y, 0.14, 1.04) * (1.0 - ws.spill * 0.55) * (1.0 - ws.collapse_c);
     let b_rad = 0.56 * ws.height_m;
-    let a_rad = b_rad * 1.24;
+    let a_rad = b_rad * mix(0.92, 1.32, clamp(ir.x * 0.85, 0.0, 1.0));
     let y_center = b_rad - 0.14;
-    let sweep = mix(155.0, 268.0, clamp(ws.tj / max(ws.t_land, 0.1), 0.0, 1.0) * tube_open);
+    let sweep = mix(150.0, 270.0, clamp(ws.tj / max(ws.t_land, 0.1), 0.0, 1.0) * clamp(tube_open * (0.68 + 0.36 * ir.y), 0.0, 1.0));
     let phi_end = (270.0 - sweep) * (SB_PI / 180.0);
     let warp = sb_lip_warp(z, f32(inst), time_s);
-    let lip_wob = warp.x * 0.52;
+    let tip_l = a_rad * cos(phi_end) * (1.0 - 0.35 * ws.collapse_c) + warp.x * 0.48;
+    let tip_y = y_center + b_rad * sin(phi_end) + warp.y * 0.52;
+    let drop_l = tip_l + fv * 0.42 * ws.height_m;
+    let drop_y = max(tip_y * (1.0 - pow(fv, 1.45) * 0.72), 0.05);
+    let p = vec3<f32>(ws.x_crest + ws.n_shore.x * drop_l, sea_y + drop_y, z + ws.n_shore.y * drop_l);
+    var out: VsOut;
+    out.world_pos = p;
+    out.pos = u.view_proj * vec4<f32>(p, 1.0);
+    out.uv_c = vec4<f32>(z, fv, ws.pitched * ws.active_ribbon * (1.0 - ws.collapse_c * 0.65), ws.sediment * u.jerlov_churn.w);
+    out.thick_h = vec2<f32>(max(ws.thick_tip * (1.0 - fv * 0.55), 0.04), ws.height_m);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let v = in.uv_c.y;
+    if (in.uv_c.z < 0.10 || v > 0.48) {
+        discard;
+    }
+    let holes = smoothstep(0.38, 0.72, sb_fbm2(vec2<f32>(in.uv_c.x * 3.8, v * 5.2 - u.cam_time.w * 2.4)));
+    let alpha = clamp(holes * in.uv_c.z * smoothstep(0.46, 0.05, v) * smoothstep(0.0, 0.10, v) * 0.34, 0.0, 0.34);
+    let col = vec3<f32>(0.92, 0.96, 0.94) * (u.ambient_sea.xyz * 0.95 + u.sun_color_sss.xyz * 0.48);
+    return vec4<f32>(col, alpha);
+}
+"#;
+
+const CURTAIN_SCENE_WGSL: &str = r#"
+@group(0) @binding(0) var<uniform> u: ShorebreakUniforms;
+@group(0) @binding(1) var bathy_tex: texture_2d<f32>;
+@group(0) @binding(2) var lin_samp: sampler;
+@group(0) @binding(3) var refract_col_tex: texture_2d<f32>;
+@group(0) @binding(4) var refract_depth_tex: texture_depth_2d;
+
+@group(1) @binding(0) var waveline_lut: texture_2d<f32>;
+@group(1) @binding(1) var sky_lut: texture_2d<f32>;
+@group(1) @binding(2) var ifft_disp: texture_2d_array<f32>;
+@group(1) @binding(3) var ifft_nf: texture_2d_array<f32>;
+@group(1) @binding(4) var foam_lut: texture_2d<f32>;
+@group(1) @binding(5) var rep_samp: sampler;
+@group(1) @binding(6) var sky_samp: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) uv_c: vec4<f32>,
+    @location(2) thick_h: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst: u32) -> VsOut {
+    let i = vid % SB_CURTAIN_NV;
+    let j = vid / SB_CURTAIN_NV;
+    let fj = f32(j) / f32(SB_RIBBON_NALONG - 1u);
+    let fv = f32(i) / f32(SB_CURTAIN_NV - 1u);
+    let z = mix(-112.0, 92.0, fj);
+    let sea_y = u.ambient_sea.w;
+    let ws = sb_load_waveline(waveline_lut, inst, z);
+
+    let ir = sb_irribarren_morph(ws.slope_tan, ws.height_m, 11.4);
+    let tube_open = ws.pitched * clamp(0.32 + 0.76 * ir.y, 0.14, 1.04) * (1.0 - ws.spill * 0.55) * (1.0 - ws.collapse_c);
+    let b_rad = 0.56 * ws.height_m;
+    let a_rad = b_rad * mix(0.92, 1.32, clamp(ir.x * 0.85, 0.0, 1.0));
+    let y_center = b_rad - 0.14;
+    let sweep = mix(150.0, 270.0, clamp(ws.tj / max(ws.t_land, 0.1), 0.0, 1.0) * clamp(tube_open * (0.68 + 0.36 * ir.y), 0.0, 1.0));
+    let phi_end = (270.0 - sweep) * (SB_PI / 180.0);
+    let lip_wob = ws.lip_warp_x * 0.50;
     let tip_l = a_rad * cos(phi_end) * (1.0 - 0.35 * ws.collapse_c) + lip_wob;
-    let tip_y = y_center + b_rad * sin(phi_end) + warp.y * 0.58 + lip_wob * 0.35;
-    // Ballistic parabolic plunge curve outward into the shallow boiling impact roller!
-    let drop_l = tip_l + fv * 0.52 * ws.height_m + sin(fv * 1.6) * 0.16 * ws.height_m;
-    let drop_y = max(tip_y * (1.0 - pow(fv, 1.65) * 0.94), -0.02);
-    let wx = ws.x_crest + ws.n_shore.x * drop_l;
-    let wz = z + ws.n_shore.y * drop_l;
-    let p = vec3<f32>(wx, sea_y + drop_y, wz);
+    let tip_y = y_center + b_rad * sin(phi_end) + ws.lip_warp_y * 0.54 + lip_wob * 0.30;
+    // Thin ballistic tearing splash veil dropping strictly over v < 0.45 so the barrel mouth stays crisp and open!
+    let drop_l = tip_l + fv * 0.44 * ws.height_m + sin(fv * 1.5) * 0.12 * ws.height_m;
+    let drop_y = max(tip_y * (1.0 - pow(fv, 1.50) * 0.82), 0.04);
+    let p = vec3<f32>(ws.x_crest + ws.n_shore.x * drop_l, sea_y + drop_y, z + ws.n_shore.y * drop_l);
 
     var out: VsOut;
     out.world_pos = p;
@@ -6669,38 +9689,30 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst: u32) 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let curtain_act = in.uv_c.z;
-    if (curtain_act < 0.10) {
+    let v = in.uv_c.y;
+    if (curtain_act < 0.10 || v > 0.46) {
         discard;
     }
-    let v = in.uv_c.y;
     let z = in.uv_c.x;
     let time_s = u.cam_time.w;
-    // Bright backlit frothy shredding water sheet & mist plumes (no dark vertical icicle spikes!).
-    let warp_n = sb_fbm2(vec2<f32>(z * 0.85, v * 1.8 - time_s * 1.6)) - 0.5;
-    let billow = sb_fbm2(vec2<f32>(z * 1.9 + warp_n * 2.2, v * 3.2 - time_s * 2.6));
-    let fine = sb_noise2(vec2<f32>(z * 5.8 - warp_n * 1.6, v * 5.4 - time_s * 3.8));
-    let density = clamp(billow * 0.72 + fine * 0.38, 0.0, 1.0);
-    let soft_mask = smoothstep(mix(0.22, 0.42, v), mix(0.62, 0.84, v), density);
-    if (soft_mask < 0.02) {
+    let fs = textureSampleLevel(foam_lut, rep_samp, vec2<f32>(z * 0.55, v * 2.2 - time_s * 0.55), 0.0);
+    let spray_noise = sb_noise2(vec2<f32>(z * 8.5, v * 11.0 - time_s * 4.2));
+    let porous = smoothstep(mix(0.32, 0.56, v / 0.46), mix(0.70, 0.88, v / 0.46), fs.a * 0.68 + spray_noise * 0.55);
+    if (porous < 0.04) {
         discard;
     }
-
     let wp = in.world_pos;
     let sun_dir = u.sun_dt.xyz;
     let sun_col = u.sun_color_sss.xyz;
     let amb = u.ambient_sea.xyz;
     let V = normalize(u.cam_time.xyz - wp);
-    let hg = sb_hg_phase(dot(-V, sun_dir), 0.58);
-    let trans = exp(-u.jerlov_churn.xyz * in.thick_h.x * 1.1);
-
-    // Luminous sunlit emerald-aqua tearing lip -> creamy backlit mist & warm sand-churned foam below.
+    let hg = sb_hg_phase(dot(-V, sun_dir), 0.62);
     let dist_cam = length(u.cam_time.xyz - wp);
-    let near_fade = smoothstep(2.6, 6.2, dist_cam);
-    let emerald = vec3<f32>(0.10, 0.48, 0.38) * trans * (amb * 1.0 + sun_col * (0.42 + hg * 0.72));
-    let sed_col = mix(vec3<f32>(0.96, 0.95, 0.92), vec3<f32>(0.72, 0.55, 0.34), in.uv_c.w * smoothstep(0.35, 0.95, v) * 0.75);
-    let froth = sed_col * (amb * 0.98 + sun_col * (0.36 + hg * 0.52));
-    let col = mix(emerald, froth, smoothstep(0.06, 0.58, v + (density - 0.5) * 0.35));
-    let alpha = clamp(soft_mask * curtain_act * near_fade * smoothstep(1.0, 0.58, v) * smoothstep(0.0, 0.18, v) * 0.46, 0.0, 0.52);
+    let near_fade = smoothstep(2.2, 5.5, dist_cam);
+    let aqua = vec3<f32>(0.24, 0.58, 0.52) * (amb * 0.9 + sun_col * (0.40 + hg * 0.65));
+    let white = vec3<f32>(0.98, 0.97, 0.94) * (amb * 0.95 + sun_col * (0.36 + hg * 0.62));
+    let col = mix(aqua, white, smoothstep(0.04, 0.30, v));
+    let alpha = clamp(porous * curtain_act * near_fade * smoothstep(0.45, 0.14, v) * smoothstep(0.0, 0.08, v) * 0.34, 0.0, 0.34);
     return vec4<f32>(col, alpha);
 }
 "#;
@@ -6723,44 +9735,35 @@ struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) quad_uv: vec2<f32>,
     @location(1) world_pos: vec3<f32>,
-    @location(2) roller_meta: vec4<f32>, // curl_phase, sediment_load, seed, size_m
+    @location(2) roller_meta: vec4<f32>,
 };
 
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst: u32) -> VsOut {
     let seg = breaker_segs[inst];
-    let sub = vid / 6u;     // 6 billowing sub-puffs per GPU-emitted breaker segment (36 verts total)
-    let corner = vid % 6u;
+    let sub = vid / 6u;
     let quad = array<vec2<f32>, 6>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(1.0, -1.0),
-        vec2<f32>(-1.0, 1.0),
-        vec2<f32>(-1.0, 1.0),
-        vec2<f32>(1.0, -1.0),
-        vec2<f32>(1.0, 1.0),
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0),
+        vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
     );
-    let q = quad[corner];
+    let q = quad[vid % 6u];
     let seed = seg.hydro_meta.w * 43.1 + f32(sub) * 1.91 + f32(inst) * 0.37;
     let r0 = sb_hash21(vec2<f32>(seed, 3.1));
     let r1 = sb_hash21(vec2<f32>(seed, 9.7));
     let wave_h = max(seg.crest_h.w, 0.35);
-    let size = clamp(wave_h * mix(0.24, 0.50, r0), 0.24, 0.98);
-
-    // Offset strictly forward into the low boiling impact roller so the open barrel mouth stays crystal clear!
+    let size = clamp(wave_h * mix(0.24, 0.52, r0), 0.24, 0.98);
     let fwd = seg.dir_meta.xy;
     let side = vec2<f32>(-fwd.y, fwd.x);
     let base = seg.crest_h.xz + fwd * (wave_h * mix(0.84, 1.72, f32(sub) / 5.0)) + side * (r1 - 0.5) * seg.dir_meta.z * 0.95;
-    let center = vec3<f32>(base.x, u.ambient_sea.w + size * mix(0.14, 0.42, r0), base.y);
-
+    let center = vec3<f32>(base.x, u.ambient_sea.w + size * mix(0.16, 0.44, r0), base.y);
     let right = vec3<f32>(u.view[0][0], u.view[1][0], u.view[2][0]);
     let up = vec3<f32>(u.view[0][1], u.view[1][1], u.view[2][1]);
-    let wp = center + right * (q.x * size * 1.25) + up * (q.y * size * 0.85);
-
+    let wp = center + right * (q.x * size * 1.25) + up * (q.y * size * 0.88);
     var out: VsOut;
     out.world_pos = wp;
     out.pos = u.view_proj * vec4<f32>(wp, 1.0);
     out.quad_uv = q;
-    out.roller_meta = vec4<f32>(seg.dir_meta.w, seg.hydro_meta.z * u.jerlov_churn.w, seed, size);
+    out.roller_meta = vec4<f32>(seg.dir_meta.w, seg.hydro_meta.x, seed, size);
     return out;
 }
 
@@ -6768,17 +9771,100 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst: u32) 
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let q = in.quad_uv;
     let r2 = dot(q, q);
-    if (r2 > 1.0) {
+    if (r2 > 0.98) {
         discard;
     }
-    let bp = q * 2.5 + vec2<f32>(in.roller_meta.z, u.cam_time.w * 0.85);
-    let billow = sb_fbm2(bp);
-    let bx = sb_fbm2(bp + vec2<f32>(0.12, 0.0)) - billow;
-    let by = sb_fbm2(bp + vec2<f32>(0.0, 0.12)) - billow;
-    // Soft radial feather hitting EXACT 0.0 well inside the circular billboard (zero flat bottom quad line!)
-    let radial_soft = smoothstep(0.96, 0.28, r2);
-    let dens = exp(-r2 * 1.95) * radial_soft * smoothstep(0.16, 0.68, billow);
-    if (dens < 0.025) {
+    let bp = q * 2.8 + vec2<f32>(in.roller_meta.z, u.cam_time.w * 0.72);
+    let cauli = sb_fbm2(bp) * 0.72 + sb_noise2(bp * 2.3) * 0.34;
+    let alpha_mask = smoothstep(0.32, 0.62, cauli * (1.0 - r2 * 0.65));
+    if (alpha_mask < 0.04) {
+        discard;
+    }
+    let puff_n = normalize(vec3<f32>(q.x * 0.75, q.y * 0.75 + 0.45, sqrt(max(1.0 - r2, 0.05))));
+    let wrap = clamp((dot(puff_n, u.sun_dt.xyz) + 0.55) / 1.55, 0.0, 1.0);
+    let base = mix(vec3<f32>(0.50, 0.60, 0.67), vec3<f32>(0.98, 0.96, 0.93), wrap);
+    let lit = base * (u.ambient_sea.xyz * 0.88 + u.sun_color_sss.xyz * (0.18 + 0.48 * wrap));
+    return vec4<f32>(lit, clamp(alpha_mask * 0.92, 0.0, 0.94));
+}
+"#;
+
+// Height-mapped puffy 3D cauliflower whitewater clusters using 512x512 Foam LUT + golden sand churn strictly at depth < 0.95 m!
+const IMPACT_ROLLER_SCENE_WGSL: &str = r#"
+struct GpuBreakerSegment {
+    crest_h: vec4<f32>,
+    dir_meta: vec4<f32>,
+    hydro_meta: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: ShorebreakUniforms;
+@group(0) @binding(1) var bathy_tex: texture_2d<f32>;
+@group(0) @binding(2) var lin_samp: sampler;
+@group(0) @binding(3) var refract_col_tex: texture_2d<f32>;
+@group(0) @binding(4) var refract_depth_tex: texture_depth_2d;
+@group(0) @binding(5) var<storage, read> breaker_segs: array<GpuBreakerSegment>;
+
+@group(1) @binding(0) var waveline_lut: texture_2d<f32>;
+@group(1) @binding(1) var sky_lut: texture_2d<f32>;
+@group(1) @binding(2) var ifft_disp: texture_2d_array<f32>;
+@group(1) @binding(3) var ifft_nf: texture_2d_array<f32>;
+@group(1) @binding(4) var foam_lut: texture_2d<f32>;
+@group(1) @binding(5) var rep_samp: sampler;
+@group(1) @binding(6) var sky_samp: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) quad_uv: vec2<f32>,
+    @location(1) world_pos: vec3<f32>,
+    @location(2) roller_meta: vec4<f32>, // curl_phase, depth_m, seed, size_m
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst: u32) -> VsOut {
+    let seg = breaker_segs[inst];
+    let sub = vid / 6u;
+    let quad = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0),
+        vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+    );
+    let q = quad[vid % 6u];
+    let seed = seg.hydro_meta.w * 43.1 + f32(sub) * 1.91 + f32(inst) * 0.37;
+    let r0 = sb_hash21(vec2<f32>(seed, 3.1));
+    let r1 = sb_hash21(vec2<f32>(seed, 9.7));
+    let wave_h = max(seg.crest_h.w, 0.35);
+    let size = clamp(wave_h * mix(0.22, 0.46, r0), 0.22, 0.92);
+    let fwd = seg.dir_meta.xy;
+    let side = vec2<f32>(-fwd.y, fwd.x);
+    let base = seg.crest_h.xz + fwd * (wave_h * mix(1.08, 1.88, f32(sub) / 5.0)) + side * (r1 - 0.5) * seg.dir_meta.z * 0.92;
+    let center = vec3<f32>(base.x, u.ambient_sea.w + size * mix(0.10, 0.34, r0), base.y);
+    let right = vec3<f32>(u.view[0][0], u.view[1][0], u.view[2][0]);
+    let up = vec3<f32>(u.view[0][1], u.view[1][1], u.view[2][1]);
+    let wp = center + right * (q.x * size * 1.18) + up * (q.y * size * 0.82);
+
+    var out: VsOut;
+    out.world_pos = wp;
+    out.pos = u.view_proj * vec4<f32>(wp, 1.0);
+    out.quad_uv = q;
+    out.roller_meta = vec4<f32>(seg.dir_meta.w, seg.hydro_meta.x, seed, size);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let q = in.quad_uv;
+    let r2 = dot(q, q);
+    if (r2 > 0.98) {
+        discard;
+    }
+    // Dense billowing cumulus cauliflower whitewater puffs (NO Voronoi spiderweb strings across the barrel mouth!).
+    let bp = q * 2.25 + vec2<f32>(in.roller_meta.z, u.cam_time.w * 0.48);
+    let puff_lo = sb_fbm2(bp);
+    let puff_hi = sb_fbm2(bp * 2.35 + vec2<f32>(3.7, -1.9));
+    let dx_p = sb_fbm2(bp + vec2<f32>(0.14, 0.0)) - puff_lo;
+    let dy_p = sb_fbm2(bp + vec2<f32>(0.0, 0.14)) - puff_lo;
+    let dome = (1.0 - r2 * 0.92);
+    let cauli = dome * (0.58 + 0.62 * puff_lo + 0.28 * puff_hi);
+    let alpha_mask = smoothstep(0.32, 0.54, cauli);
+    if (alpha_mask < 0.03) {
         discard;
     }
 
@@ -6787,24 +9873,33 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sun_col = u.sun_color_sss.xyz;
     let amb = u.ambient_sea.xyz;
     let V = normalize(u.cam_time.xyz - wp);
-    let hg = sb_hg_phase(dot(-V, sun_dir), 0.55);
+    let back_sss = pow(max(dot(-V, sun_dir), 0.0), 2.8);
 
-    // Sculpted 3D foam-curl lighting (bright sunlit cauliflower tops + cool blue-teal crevices + sandy churn base!)
-    let puff_n = normalize(vec3<f32>(q.x * 0.65 - bx * 2.4, q.y * 0.72 + 0.45 - by * 2.4, sqrt(max(1.0 - r2, 0.05))));
-    let foam_ndl = clamp(dot(puff_n, normalize(vec3<f32>(sun_dir.x, max(sun_dir.y, 0.25), 0.45))), 0.0, 1.0);
-    let sed = clamp(in.roller_meta.y, 0.0, 1.0);
-    let pure_foam = mix(vec3<f32>(0.68, 0.78, 0.82), vec3<f32>(0.97, 0.96, 0.94), 0.35 + 0.65 * foam_ndl);
-    let sandy_foam = vec3<f32>(0.62, 0.45, 0.26);
-    let base_col = mix(pure_foam, sandy_foam, sed * smoothstep(0.45, -0.55, q.y) * 0.88);
-    let lit = base_col * (amb * 0.92 + sun_col * (0.20 + foam_ndl * 0.36 + hg * 0.38));
+    // Sculpted puffy 3D cauliflower normals + wrap diffuse + cool slate cavities + sunlit ivory tops!
+    let puff_n = normalize(vec3<f32>(
+        q.x * 0.80 - dx_p * 3.8,
+        q.y * 0.84 + 0.52 - dy_p * 3.8,
+        sqrt(max(1.0 - r2, 0.05)),
+    ));
+    let wrap = clamp((dot(puff_n, normalize(vec3<f32>(sun_dir.x, max(sun_dir.y, 0.35), sun_dir.z * 0.6 + 0.4))) + 0.48) / 1.48, 0.0, 1.0);
+    let depth_m = in.roller_meta.y;
+    let shallow_sand = sb_sstep(0.95, 0.25, depth_m) * u.jerlov_churn.w * smoothstep(0.30, -0.58, q.y);
+    let cool_cavity = vec3<f32>(0.42, 0.53, 0.62);
+    let warm_ivory = vec3<f32>(1.0, 0.98, 0.94);
+    let sand_churn = vec3<f32>(0.68, 0.50, 0.28);
+    let pure_col = mix(cool_cavity, warm_ivory, clamp(0.18 + 0.82 * wrap * (0.65 + 0.35 * puff_hi), 0.0, 1.0));
+    let base_col = mix(pure_col, sand_churn, shallow_sand * 0.82);
+    let sky_hemi = sb_sample_sky_lut(puff_n, sky_lut, sky_samp);
+    let lit = base_col * (amb * 0.50 + sky_hemi * 0.34 + sun_col * (0.14 + 0.52 * wrap + back_sss * 0.32));
 
     let dist_cam = length(u.cam_time.xyz - wp);
     let vp_size = u.viewport_planes.xy;
     let scene_dist = sb_linear_view_depth(vec2<i32>(in.pos.xy), refract_depth_tex, u.inv_view_proj, vp_size, u.cam_time.xyz);
-    let water_plane_fade = smoothstep(u.ambient_sea.w - 0.04, u.ambient_sea.w + 0.22, wp.y);
-    let soft_water = smoothstep(0.0, max(in.roller_meta.w * 0.72, 0.28), scene_dist - dist_cam + 0.12) * water_plane_fade;
-    let near_fade = smoothstep(1.2, 2.8, dist_cam);
-    let alpha = clamp(dens * 0.72 * soft_water * near_fade * smoothstep(0.10, 0.36, in.roller_meta.x), 0.0, 0.80);
+    let water_fade = smoothstep(u.ambient_sea.w - 0.04, u.ambient_sea.w + 0.16, wp.y);
+    let soft_water = smoothstep(0.0, max(in.roller_meta.w * 0.55, 0.22), scene_dist - dist_cam + 0.10) * water_fade;
+    // Keep the close-up barrel mouth crystal clear and unobstructed!
+    let near_fade = smoothstep(2.6, 6.2, dist_cam);
+    let alpha = clamp(alpha_mask * soft_water * near_fade * smoothstep(0.10, 0.34, in.roller_meta.x) * 0.94, 0.0, 0.94);
     return vec4<f32>(lit, alpha);
 }
 "#;
@@ -6827,19 +9922,15 @@ struct SplatOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) quad_uv: vec2<f32>,
     @location(1) world_pos: vec3<f32>,
-    @location(2) splat_meta: vec4<f32>, // alpha, kind, sed, size
+    @location(2) splat_meta: vec4<f32>,
 };
 
 @vertex
 fn vs_splat(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst: u32) -> SplatOut {
     let sp = splats[inst];
     let quad = array<vec2<f32>, 6>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(1.0, -1.0),
-        vec2<f32>(-1.0, 1.0),
-        vec2<f32>(-1.0, 1.0),
-        vec2<f32>(1.0, -1.0),
-        vec2<f32>(1.0, 1.0),
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0),
+        vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
     );
     let q = quad[vid];
     let time_s = u.cam_time.w;
@@ -6859,21 +9950,20 @@ fn vs_splat(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst: u32)
     let center = sp.origin_birth.xyz + sp.vel_life.xyz * age + vec3<f32>(0.0, -0.5 * g * age * age, 0.0);
     let vel = sp.vel_life.xyz + vec3<f32>(0.0, -g * age, 0.0);
 
-    // Project velocity into view space to stretch splats along screen-space flight streaks!
     let v_view = (u.view * vec4<f32>(vel, 0.0)).xy;
     let spd = length(v_view);
     let dir2 = select(vec2<f32>(1.0, 0.0), v_view / spd, spd > 0.05);
     let perp2 = vec2<f32>(-dir2.y, dir2.x);
 
-    let size = sp.shape_kind.x * 0.54 * (1.0 + age * sp.shape_kind.z * 0.65);
-    let stretch = 1.0 + spd * 0.09 * sp.shape_kind.y;
+    let size = sp.shape_kind.x * 0.56 * (1.0 + age * sp.shape_kind.z * 0.65);
+    let stretch = 1.0 + spd * 0.08 * sp.shape_kind.y;
     let right = vec3<f32>(u.view[0][0], u.view[1][0], u.view[2][0]);
     let up = vec3<f32>(u.view[0][1], u.view[1][1], u.view[2][1]);
     let off2 = dir2 * (q.x * size * stretch) + perp2 * (q.y * size);
     let wp = center + right * off2.x + up * off2.y;
 
-    let fade_in = smoothstep(0.0, 0.08, age);
-    let near_cam = smoothstep(size * 0.8, size * 4.0 + 2.2, length(u.cam_time.xyz - center));
+    let fade_in = smoothstep(0.0, 0.06, age);
+    let near_cam = smoothstep(size * 0.8, size * 4.0 + 1.8, length(u.cam_time.xyz - center));
     out.pos = u.view_proj * vec4<f32>(wp, 1.0);
     out.quad_uv = q;
     out.world_pos = wp;
@@ -6887,7 +9977,9 @@ fn fs_splat(in: SplatOut) -> @location(0) vec4<f32> {
     if (base_a <= 0.005) {
         discard;
     }
-    let gauss = exp(-dot(in.quad_uv, in.quad_uv) * 4.2);
+    let kind_drop = smoothstep(0.5, 1.5, in.splat_meta.y) - smoothstep(1.5, 2.5, in.splat_meta.y);
+    let kind_foam = smoothstep(1.5, 2.5, in.splat_meta.y);
+    let gauss = exp(-dot(in.quad_uv, in.quad_uv) * mix(4.2, 9.5, kind_drop));
     if (gauss < 0.02) {
         discard;
     }
@@ -6903,22 +9995,18 @@ fn fs_splat(in: SplatOut) -> @location(0) vec4<f32> {
     let amb = u.ambient_sea.xyz;
     let to_cam = normalize(u.cam_time.xyz - wp);
     let fwd = max(dot(-to_cam, sun_dir), 0.0);
-    // Dramatic Mie forward-scattering glow when looking across backlit offshore spindrift toward the low sun!
-    let phase = clamp(pow(fwd, 5.2) * 1.35 + pow(fwd, 1.5) * 0.35 + 0.28, 0.2, 1.55);
-    let kind_drop = smoothstep(0.5, 1.5, in.splat_meta.y) - smoothstep(1.5, 2.5, in.splat_meta.y);
-    let kind_foam = smoothstep(1.5, 2.5, in.splat_meta.y);
+    let phase = clamp(pow(fwd, 4.8) * 1.45 + pow(fwd, 1.5) * 0.38 + 0.32, 0.24, 1.65);
     let q = in.quad_uv;
-    let puff = sb_fbm2(q * 2.4 + vec2<f32>(in.world_pos.z * 0.7, in.world_pos.x * 0.5));
-    let shape_a = mix(gauss, gauss * smoothstep(0.18, 0.72, puff), kind_foam);
-    let mist_tint = vec3<f32>(0.90, 0.93, 0.91);
-    let sed_tint = vec3<f32>(0.66, 0.50, 0.30);
-    let base = mix(mix(mist_tint, vec3<f32>(0.97, 0.96, 0.94), max(kind_foam, kind_drop)), sed_tint, in.splat_meta.z * mix(0.25, 0.85, kind_foam));
-    let lit = base * (amb * 0.92 + sun_col * phase * mix(0.32, 0.85, kind_drop));
-    let alpha_mul = mix(mix(0.10, 0.92, kind_drop), 0.56, kind_foam);
-    let alpha_cap = mix(mix(0.16, 0.96, kind_drop), 0.68, kind_foam);
+    let puff = sb_fbm2(q * 2.5 + vec2<f32>(wp.z * 0.7, wp.x * 0.5));
+    let shape_a = mix(gauss, gauss * smoothstep(0.24, 0.62, puff), kind_foam);
+    let mist_tint = vec3<f32>(0.94, 0.96, 0.93);
+    let sed_tint = vec3<f32>(0.68, 0.50, 0.29);
+    let base = mix(mix(mist_tint, vec3<f32>(0.99, 0.98, 0.96), max(kind_foam, kind_drop)), sed_tint, in.splat_meta.z * mix(0.2, 0.8, kind_foam));
+    let lit = base * (amb * 0.92 + sun_col * phase * mix(0.42, 0.92, kind_drop));
+    let alpha_mul = mix(mix(0.18, 0.96, kind_drop), 0.72, kind_foam);
+    let alpha_cap = mix(mix(0.28, 0.98, kind_drop), 0.82, kind_foam);
     let water_fade = smoothstep(u.ambient_sea.w - 0.04, u.ambient_sea.w + 0.14, wp.y);
-    let r_soft = smoothstep(1.0, 0.35, dot(q, q));
-
+    let r_soft = smoothstep(1.0, 0.32, dot(q, q));
     return vec4<f32>(lit, clamp(shape_a * r_soft * base_a * soft * water_fade * alpha_mul, 0.0, alpha_cap));
 }
 
@@ -6932,12 +10020,8 @@ struct SheetOut {
 @vertex
 fn vs_sheet(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst: u32) -> SheetOut {
     let quad = array<vec2<f32>, 6>(
-        vec2<f32>(0.0, 0.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(0.0, 1.0),
-        vec2<f32>(0.0, 1.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
+        vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
     );
     let uv = quad[vid];
     let fi = f32(inst);
@@ -6946,18 +10030,15 @@ fn vs_sheet(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst: u32)
     let sea_y = u.ambient_sea.w;
     let ws = sb_eval_wave_line(line_idx, z, u.cam_time.w, u.sky_zenith_period.w, u.sky_horizon_tau.w, sea_y);
 
-    // Coherent tearing fans shearing seaward off the breaking crest lip into the wind.
     let wind_dir = normalize(select(vec2<f32>(-1.0, 0.15), u.wind_grid.xy, length(u.wind_grid.xy) > 0.1));
     let side = vec2<f32>(-wind_dir.y, wind_dir.x);
-    // Localize offshore spindrift plumes ONLY to peaking wave lobes so deep ocean troughs stay crystal-clear!
     let peak_n = sb_fbm2(vec2<f32>(z * 0.042 + f32(line_idx) * 3.7, u.cam_time.w * 0.04 + f32(line_idx) * 1.9));
-    let peak_gate = smoothstep(0.46, 0.84, peak_n);
-    let fan_w = (0.28 + uv.y * 0.95) * ws.height_m;
-    let reach = uv.y * (1.1 + 0.9 * ws.stand) * ws.height_m;
-    let base = vec3<f32>(ws.x_crest - ws.n_shore.x * (0.36 * ws.height_m + 0.35), sea_y + ws.height_m * 1.04, z - ws.n_shore.y * (0.36 * ws.height_m + 0.35));
-    let arc_y = sin(uv.y * 2.4) * 0.48 * ws.height_m;
-    let wp = base
-        + vec3<f32>(wind_dir.x * reach + side.x * (uv.x - 0.5) * fan_w, arc_y, wind_dir.y * reach + side.y * (uv.x - 0.5) * fan_w);
+    let peak_gate = smoothstep(0.42, 0.80, peak_n);
+    let fan_w = (0.30 + uv.y * 1.05) * ws.height_m;
+    let reach = uv.y * (1.25 + 1.05 * ws.stand) * ws.height_m;
+    let base = vec3<f32>(ws.x_crest - ws.n_shore.x * (0.34 * ws.height_m + 0.30), sea_y + ws.height_m * 1.02, z - ws.n_shore.y * (0.34 * ws.height_m + 0.30));
+    let arc_y = sin(uv.y * 2.4) * 0.56 * ws.height_m;
+    let wp = base + vec3<f32>(wind_dir.x * reach + side.x * (uv.x - 0.5) * fan_w, arc_y, wind_dir.y * reach + side.y * (uv.x - 0.5) * fan_w);
 
     var out: SheetOut;
     out.uv_s = uv;
@@ -6970,15 +10051,15 @@ fn vs_sheet(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst: u32)
 @fragment
 fn fs_sheet(in: SheetOut) -> @location(0) vec4<f32> {
     let act = in.seed_act.y;
-    if (act < 0.25) {
+    if (act < 0.20) {
         discard;
     }
     let uv = in.uv_s;
     let tear = sb_fbm2(vec2<f32>(uv.x * 7.5 + in.seed_act.x, uv.y * 4.5 - u.cam_time.w * 2.2));
     let sil = smoothstep(0.05, 0.28, (1.0 - abs(uv.x * 2.0 - 1.0)) - (tear - 0.4) * 0.28);
     let emerge = smoothstep(0.0, 0.14, uv.y) * (1.0 - smoothstep(0.55 + tear * 0.25, 1.0, uv.y));
-    let holes = smoothstep(0.28 + uv.y * 0.35, 0.52 + uv.y * 0.35, tear);
-    let alpha = clamp(sil * emerge * holes * act * 0.42, 0.0, 0.52);
+    let holes = smoothstep(0.24 + uv.y * 0.34, 0.48 + uv.y * 0.34, tear);
+    let alpha = clamp(sil * emerge * holes * act * 0.48, 0.0, 0.56);
     if (alpha < 0.02) {
         discard;
     }
@@ -6987,14 +10068,25 @@ fn fs_sheet(in: SheetOut) -> @location(0) vec4<f32> {
     let amb = u.ambient_sea.xyz;
     let V = normalize(u.cam_time.xyz - in.world_pos);
     let fwd = max(dot(-V, sun_dir), 0.0);
-    let col = vec3<f32>(0.88, 0.91, 0.90) * (amb * 0.78 + sun_col * (0.22 + pow(fwd, 4.0) * 0.85));
-    return vec4<f32>(col, alpha * 0.24);
+    let col = vec3<f32>(0.94, 0.96, 0.93) * (amb * 0.78 + sun_col * (0.28 + pow(fwd, 3.8) * 1.15));
+    return vec4<f32>(col, alpha * 0.36);
 }
 "#;
 
-const TONEMAP_WGSL: &str = r#"
-@group(0) @binding(0) var hdr_tex: texture_2d<f32>;
-@group(0) @binding(1) var lin_samp: sampler;
+const BLOOM_WGSL: &str = r#"
+struct BloomParams {
+    inv_hdr_size: vec2<f32>,
+    threshold: f32,
+    knee: f32,
+    dir_x: f32,
+    dir_y: f32,
+    bloom_gain: f32,
+    exposure: f32,
+};
+
+@group(0) @binding(0) var<uniform> bp: BloomParams;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var lin_samp: sampler;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -7015,35 +10107,141 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
-fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
-    let a = 2.51;
-    let b = 0.03;
-    let c = 2.43;
-    let d = 0.59;
-    let e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+fn bloom_prefilter(c: vec3<f32>) -> vec3<f32> {
+    if (bp.threshold <= 0.0) {
+        return max(c, vec3<f32>(0.0));
+    }
+    let cc = max(c, vec3<f32>(0.0));
+    let luma = dot(cc, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let soft = clamp(luma - bp.threshold + bp.knee, 0.0, 2.0 * bp.knee);
+    let contrib = max(luma - bp.threshold, (soft * soft) / max(4.0 * bp.knee, 1e-5)) / max(luma, 1e-4);
+    let out_c = cc * max(contrib, 0.0);
+    // Karis weight suppresses single-pixel sun glitter fireflies!
+    return out_c / (1.0 + dot(out_c, vec3<f32>(0.2126, 0.7152, 0.0722)));
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    var hdr = textureSampleLevel(hdr_tex, lin_samp, in.uv, 0.0).rgb * 0.48;
-    // Wide 8-tap golden highlight bloom proxy strictly above bright sun/glitter/crest peaks.
-    let o1 = vec2<f32>(0.0032, 0.0052);
-    let o2 = vec2<f32>(0.0085, 0.0140);
-    let thr = vec3<f32>(1.65);
-    var bloom = vec3<f32>(0.0);
-    bloom += max(textureSampleLevel(hdr_tex, lin_samp, in.uv + vec2<f32>(o1.x, 0.0), 0.0).rgb - thr, vec3<f32>(0.0));
-    bloom += max(textureSampleLevel(hdr_tex, lin_samp, in.uv - vec2<f32>(o1.x, 0.0), 0.0).rgb - thr, vec3<f32>(0.0));
-    bloom += max(textureSampleLevel(hdr_tex, lin_samp, in.uv + vec2<f32>(0.0, o1.y), 0.0).rgb - thr, vec3<f32>(0.0));
-    bloom += max(textureSampleLevel(hdr_tex, lin_samp, in.uv - vec2<f32>(0.0, o1.y), 0.0).rgb - thr, vec3<f32>(0.0));
-    bloom += max(textureSampleLevel(hdr_tex, lin_samp, in.uv + vec2<f32>(o2.x, o2.y), 0.0).rgb - thr, vec3<f32>(0.0)) * 0.65;
-    bloom += max(textureSampleLevel(hdr_tex, lin_samp, in.uv - vec2<f32>(o2.x, o2.y), 0.0).rgb - thr, vec3<f32>(0.0)) * 0.65;
-    bloom += max(textureSampleLevel(hdr_tex, lin_samp, in.uv + vec2<f32>(o2.x, -o2.y), 0.0).rgb - thr, vec3<f32>(0.0)) * 0.65;
-    bloom += max(textureSampleLevel(hdr_tex, lin_samp, in.uv + vec2<f32>(-o2.x, o2.y), 0.0).rgb - thr, vec3<f32>(0.0)) * 0.65;
-    hdr += bloom * 0.018;
-    let mapped = aces_filmic(max(hdr, vec3<f32>(0.0)));
-    let srgb = pow(mapped, vec3<f32>(1.0 / 2.2));
-    return vec4<f32>(srgb, 1.0);
+    let step_uv = vec2<f32>(bp.dir_x, bp.dir_y) * bp.inv_hdr_size * select(1.6, 2.2, bp.threshold > 0.0);
+    var weights = array<f32, 5>(0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216);
+    var acc = bloom_prefilter(textureSampleLevel(src_tex, lin_samp, in.uv, 0.0).rgb) * weights[0];
+    for (var i = 1; i < 5; i = i + 1) {
+        let off = step_uv * f32(i);
+        acc += bloom_prefilter(textureSampleLevel(src_tex, lin_samp, clamp(in.uv + off, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb) * weights[i];
+        acc += bloom_prefilter(textureSampleLevel(src_tex, lin_samp, clamp(in.uv - off, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb) * weights[i];
+    }
+    return vec4<f32>(acc, 1.0);
+}
+"#;
+
+// AgX Filmic + Karis-RCAS 5-Tap + Quarter-Res Bloom (exact port from fluid_flux_v2.rs!).
+const TONEMAP_WGSL: &str = r#"
+struct TonemapParams {
+    bloom_gain: f32,
+    exposure: f32,
+    vibrance: f32,
+    bloom_enabled: f32,
+};
+
+@group(0) @binding(0) var hdr_tex: texture_2d<f32>;
+@group(0) @binding(1) var bloom_tex: texture_2d<f32>;
+@group(0) @binding(2) var lin_samp: sampler;
+@group(0) @binding(3) var<uniform> tp: TonemapParams;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    let corners = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    let p = corners[vid];
+    var out: VsOut;
+    out.pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+fn agx_default_contrast(x: vec3<f32>) -> vec3<f32> {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+}
+
+fn agx_tonemap(val: vec3<f32>) -> vec3<f32> {
+    let agx_mat = mat3x3<f32>(
+        vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
+        vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336),
+        vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104),
+    );
+    let agx_mat_inv = mat3x3<f32>(
+        vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
+        vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
+        vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116),
+    );
+    let c = max(val, vec3<f32>(1e-6));
+    var v = agx_mat * c;
+    v = clamp((log2(max(v, vec3<f32>(1e-6))) + 12.47393) / (4.026069 + 12.47393), vec3<f32>(0.0), vec3<f32>(1.0));
+    v = agx_default_contrast(v);
+    v = max(agx_mat_inv * v, vec3<f32>(0.0));
+    // AgX Punchy Look (no extra pow(1/2.2)!): mild toe for rich ocean/sand blacks + crisp vibrance!
+    v = pow(clamp(v, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.24));
+    let luma = dot(v, vec3<f32>(0.2126, 0.7152, 0.0722));
+    v = mix(vec3<f32>(luma), v, tp.vibrance);
+    return clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn rcas_luma(c: vec3<f32>) -> f32 {
+    return max(dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0);
+}
+
+fn rcas_compress(c: vec3<f32>) -> vec3<f32> {
+    return max(c, vec3<f32>(0.0)) / (1.0 + rcas_luma(c));
+}
+
+fn rcas_decompress(ck: vec3<f32>) -> vec3<f32> {
+    let l = min(rcas_luma(ck), 0.995);
+    return max(ck, vec3<f32>(0.0)) / max(1.0 - l, 0.005);
+}
+
+fn ffx_rcas_hdr(p: vec2<i32>, max_p: vec2<i32>) -> vec3<f32> {
+    let e = rcas_compress(textureLoad(hdr_tex, p, 0).rgb);
+    let b = rcas_compress(textureLoad(hdr_tex, clamp(p + vec2<i32>(0, 1), vec2<i32>(0), max_p), 0).rgb);
+    let h = rcas_compress(textureLoad(hdr_tex, clamp(p + vec2<i32>(0, -1), vec2<i32>(0), max_p), 0).rgb);
+    let f = rcas_compress(textureLoad(hdr_tex, clamp(p + vec2<i32>(1, 0), vec2<i32>(0), max_p), 0).rgb);
+    let d = rcas_compress(textureLoad(hdr_tex, clamp(p + vec2<i32>(-1, 0), vec2<i32>(0), max_p), 0).rgb);
+
+    let bL = rcas_luma(b);
+    let dL = rcas_luma(d);
+    let eL = rcas_luma(e);
+    let fL = rcas_luma(f);
+    let hL = rcas_luma(h);
+
+    let mn4L = min(min(bL, dL), min(fL, hL));
+    let mx4L = max(max(bL, dL), max(fL, hL));
+    let hit_min = min(mn4L, eL) / max(4.0 * mx4L, 1e-5);
+    let hit_max = (1.0 - max(mx4L, eL)) / min(4.0 * mn4L - 4.0, -1e-5);
+    let lobe = max(-hit_min, hit_max);
+    let w = max(-0.25, min(lobe, 0.0)) * 0.62;
+    let out_k = (w * (b + d + f + h) + e) / (4.0 * w + 1.0);
+    return rcas_decompress(out_k);
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let dim_i = vec2<i32>(textureDimensions(hdr_tex, 0));
+    let max_p = max(dim_i - vec2<i32>(1), vec2<i32>(0));
+    let p_hdr = clamp(vec2<i32>(in.uv * vec2<f32>(dim_i)), vec2<i32>(0), max_p);
+    var c = ffx_rcas_hdr(p_hdr, max_p);
+    let bloom = textureSampleLevel(bloom_tex, lin_samp, in.uv, 0.0).rgb;
+    c += bloom * (tp.bloom_gain * tp.bloom_enabled);
+    let mapped = agx_tonemap(c * tp.exposure);
+    return vec4<f32>(mapped, 1.0);
 }
 "#;
 
@@ -7194,6 +10392,132 @@ mod tests {
         let (a_mean, a_std) = luma_stats(&anatomy_px);
         assert!(h_mean > 15.0 && h_std > 12.0, "hero frame looks flat/blank: mean={h_mean}, std={h_std}");
         assert!(a_mean > 15.0 && a_std > 12.0, "anatomy frame looks flat/blank: mean={a_mean}, std={a_std}");
+    }
+
+    #[test]
+    fn irribarren_classifier_separates_spilling_plunging_and_surging_breakers() {
+        // Gentle beach slope: xi = 0.03 / sqrt(2.0 / 200.0) = 0.30 -> Spilling
+        let spilling = classify_irribarren_breaker(0.03, 2.0, 200.0);
+        assert_eq!(spilling.kind, BreakerTypeKind::Spilling);
+        assert!(spilling.xi < 0.5, "expected xi < 0.5, got {}", spilling.xi);
+        assert!(
+            (0.35..=0.55).contains(&spilling.lip_overhang_scale),
+            "spilling lip_overhang_scale out of range: {}",
+            spilling.lip_overhang_scale
+        );
+        assert!(
+            (0.75..=1.0).contains(&spilling.foam_apron_ratio),
+            "spilling foam_apron_ratio out of range: {}",
+            spilling.foam_apron_ratio
+        );
+        assert!(spilling.tube_hollowness < 0.25);
+
+        // Reef / steep sandbar: xi = 0.17 / sqrt(2.0 / 200.0) = 1.70 -> peak hollow Plunging
+        let plunging = classify_irribarren_breaker(0.17, 2.0, 200.0);
+        assert_eq!(plunging.kind, BreakerTypeKind::Plunging);
+        assert!((0.5..3.3).contains(&plunging.xi));
+        assert!(
+            (0.85..=1.25).contains(&plunging.lip_overhang_scale),
+            "plunging peak lip_overhang_scale out of range: {}",
+            plunging.lip_overhang_scale
+        );
+        assert!(
+            plunging.tube_hollowness > 0.80,
+            "plunging peak should have high tube hollowness, got {}",
+            plunging.tube_hollowness
+        );
+        assert!(plunging.foam_apron_ratio < spilling.foam_apron_ratio);
+
+        // Steep shoreface: xi = 0.42 / sqrt(2.0 / 200.0) = 4.20 -> Surging
+        let surging = classify_irribarren_breaker(0.42, 2.0, 200.0);
+        assert_eq!(surging.kind, BreakerTypeKind::Surging);
+        assert!(surging.xi >= 3.3, "expected xi >= 3.3, got {}", surging.xi);
+        assert!(
+            (0.15..=0.35).contains(&surging.lip_overhang_scale),
+            "surging lip_overhang_scale out of range: {}",
+            surging.lip_overhang_scale
+        );
+        assert!(surging.tube_hollowness < 0.15);
+    }
+
+    #[test]
+    fn ocean_swell_coupling_maps_calm_and_storm_jonswap_into_shorebreak() {
+        let calm_ocean = IfftOceanConfig {
+            wind_speed_mps: 5.0,
+            wind_dir_rad: 0.12,
+            fetch_km: 40.0,
+            swell_factor: 0.10,
+            jonswap_gamma: 2.0,
+            ..IfftOceanConfig::default()
+        };
+        let storm_ocean = IfftOceanConfig {
+            wind_speed_mps: 24.0,
+            wind_dir_rad: 0.35,
+            fetch_km: 280.0,
+            swell_factor: 0.75,
+            jonswap_gamma: 4.2,
+            ..IfftOceanConfig::default()
+        };
+
+        let calm = ShorebreakSwellCoupling::from_ocean_config(&calm_ocean);
+        let storm = ShorebreakSwellCoupling::from_ocean_config(&storm_ocean);
+
+        // Verify linear deep-water dispersion L_0 = g * T_p^2 / (2*pi) and unit direction.
+        let expected_calm_l0 = SHOREBREAK_GRAVITY * calm.peak_period_s * calm.peak_period_s / (2.0 * PI);
+        let expected_storm_l0 = SHOREBREAK_GRAVITY * storm.peak_period_s * storm.peak_period_s / (2.0 * PI);
+        assert!((calm.deep_wavelength_m - expected_calm_l0).abs() < 1e-2);
+        assert!((storm.deep_wavelength_m - expected_storm_l0).abs() < 1e-2);
+        assert!((calm.swell_dir_xz[0].hypot(calm.swell_dir_xz[1]) - 1.0).abs() < 1e-4);
+        assert!((storm.swell_dir_xz[0].hypot(storm.swell_dir_xz[1]) - 1.0).abs() < 1e-4);
+        assert!(storm.significant_height_m > calm.significant_height_m * 2.5);
+        assert!(storm.peak_period_s > calm.peak_period_s * 1.5);
+        assert!(calm.steepness_h0_l0 > 0.0 && storm.steepness_h0_l0 > 0.0);
+
+        let mut field = ShorebreakField::new_cpu(ShorebreakConfig::curved_emerald_cove());
+        let applied_calm = field.apply_ocean_swell(&calm_ocean);
+        assert_eq!(field.last_swell_coupling(), applied_calm);
+        let calm_period = field.config().wave_line_period_s;
+        let calm_h = field.config().wave_trains[0].height_m;
+        let calm_wind = field.config().offshore_wind_xz[0].hypot(field.config().offshore_wind_xz[1]);
+
+        let applied_storm = field.apply_ocean_swell(&storm_ocean);
+        assert_eq!(field.last_swell_coupling(), applied_storm);
+        let storm_period = field.config().wave_line_period_s;
+        let storm_h = field.config().wave_trains[0].height_m;
+        let storm_wind = field.config().offshore_wind_xz[0].hypot(field.config().offshore_wind_xz[1]);
+
+        assert!(storm_period > calm_period, "storm period ({storm_period}) must exceed calm ({calm_period})");
+        assert!(storm_h > calm_h, "storm wave height ({storm_h}) must exceed calm ({calm_h})");
+        assert!(storm_wind > calm_wind, "storm offshore wind ({storm_wind}) must exceed calm ({calm_wind})");
+    }
+
+    #[test]
+    fn rider_carve_injection_populates_rotating_impact_slots() {
+        let mut field = ShorebreakField::new_cpu(ShorebreakConfig::curved_emerald_cove());
+        let mut written_slots = Vec::new();
+        for i in 0..10 {
+            let slot = field.inject_rider_carve(
+                [3.0 + (i as f32) * 0.4, 8.0 - (i as f32) * 1.6],
+                [-1.5, -7.5],
+                0.35 + (i as f32) * 0.06,
+                0.8 + (i as f32) * 0.1,
+            );
+            written_slots.push(slot);
+        }
+        assert_eq!(written_slots, vec![0, 1, 2, 3, 4, 5, 6, 7, 0, 1]);
+
+        let impacts = field.water_impacts();
+        for (idx, sl) in impacts.iter().enumerate() {
+            assert!(sl.pos_radius_strength[2] >= 0.45, "slot {idx} radius should be positive");
+            assert!(sl.pos_radius_strength[3] > 0.25, "slot {idx} strength should be active");
+            assert!(sl.vel_foam_age[2] > 0.5, "slot {idx} foam_boost should be active");
+            assert!((sl.vel_foam_age[1] - (-7.5)).abs() < 1e-4);
+        }
+        // Slot 0 and 1 were overwritten on iterations 8 and 9 with higher spray_intensity & rail angle.
+        assert!(
+            impacts[1].vel_foam_age[2] > impacts[2].vel_foam_age[2],
+            "newer higher-rail carve in slot 1 should produce stronger foam boost than older slot 2"
+        );
     }
 }
 

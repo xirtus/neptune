@@ -115,6 +115,34 @@ impl Default for FluidSprayVolumeParams {
     }
 }
 
+impl FluidSprayVolumeParams {
+    /// Preset tuned for sunlit golden-hour breaking waves, coastal spindrift, and crest droplets:
+    /// crisp droplet chord extinction, strong forward-scattering Mie silver-lining (`phase_g = 0.68`),
+    /// golden-hour `sun_radiance`, higher beach-scale `min_drop_radius_m` visibility, and balanced
+    /// `k_ext` so spray plumes glow luminous white/gold instead of flat grey smoke.
+    #[must_use]
+    pub const fn coastal_surf() -> Self {
+        Self {
+            shutter_s: 1.0 / 45.0,
+            max_stretch_radii: 4.2,
+            k_ext: 0.78,
+            k_sun: 0.62,
+            phase_g: 0.68,
+            powder_k: 1.65,
+            kind_ext_per_m: [0.72, 0.24, 0.28, 0.12, 0.08, 0.22],
+            mist_radius_scale: 0.80,
+            drop_radius_scale: 1.22,
+            min_drop_radius_m: 0.14,
+            depth_pull_radii: 0.0,
+            sun_radiance: [2.35, 1.92, 1.38],
+            sky_ambient: [0.44, 0.56, 0.68],
+            rainbow_intensity: 0.95,
+            glory_intensity: 0.50,
+            sun_shaft_intensity: 0.65,
+        }
+    }
+}
+
 /// Per-frame camera and sun description for [`FluidSprayVolume::encode`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FluidSprayVolumeFrame {
@@ -893,12 +921,25 @@ fn eval_spray_composite(in: CompOut) -> SprayEval {
     let sun_lit = u.sun_radiance_kext.rgb * sun_vis * phase * mix(0.72, 1.06, powder) * (1.0 + shaft_boost);
     let sky_lit = u.sky_ambient_ksun.rgb * mix(0.72, 1.0, exp(-0.35 * tau_soft)) * mix(0.80, 1.0, sun_trans);
     let pool_bounce = vec3<f32>(0.10, 0.32, 0.38) * (1.0 - sun_trans) * 0.45;
+
+    // Preserve crisp high-frequency contrast & subtle golden-hour forward-scatter rim luminance
+    // so CrestSpray / SurfFoam plumes glow luminous white/gold against backlit emerald waves.
+    let detail_contrast = smoothstep(0.20, 0.84, n_detail);
+    let wisp_contrast = mix(0.86, 1.18, detail_contrast);
+    let rim_thin = exp(-1.35 * tau_soft) * smoothstep(0.015, 0.22, tau_soft);
+    let sun_max_c = max(max(u.sun_radiance_kext.r, max(u.sun_radiance_kext.g, u.sun_radiance_kext.b)), 1e-4);
+    let sun_chroma = u.sun_radiance_kext.rgb / sun_max_c;
+    let golden_tint = mix(sun_chroma, vec3<f32>(1.08, 0.88, 0.62), clamp(1.0 - sun.y * 1.4, 0.0, 0.65));
+    let fwd_rim_luma = pow(clamp(cos_t, 0.0, 1.0), 3.5) * 0.55 + pow(clamp(cos_t, 0.0, 1.0), 10.0) * 0.75;
+    let rim_glow = golden_tint * u.sun_radiance_kext.rgb * shadow_vis * (0.35 + 0.65 * sun_trans)
+        * rim_thin * fwd_rim_luma * (0.55 + 0.65 * detail_contrast);
+
     let albedo = mix(
-        vec3<f32>(0.84, 0.95, 0.98),
-        vec3<f32>(0.98, 0.99, 1.0),
-        clamp(sun_trans * 0.65 + n_detail * 0.35, 0.0, 1.0),
+        vec3<f32>(0.86, 0.96, 0.99),
+        vec3<f32>(0.99, 0.995, 1.0),
+        clamp(sun_trans * 0.60 + detail_contrast * 0.40, 0.0, 1.0),
     );
-    let col = albedo * (sun_lit + sky_lit + pool_bounce) + rainbow_rgb + mie_glory;
+    let col = albedo * (sun_lit * wisp_contrast + sky_lit + pool_bounce) + rim_glow + rainbow_rgb + mie_glory;
 
     var res: SprayEval;
     res.hdr = vec4<f32>(col * opacity, opacity);
@@ -3146,6 +3187,166 @@ mod tests {
         assert!(
             ms_per_frame < 4.0,
             "FluidSprayVolume 1280x720 exceeded 4.0 ms ceiling: {ms_per_frame:.3} ms/frame"
+        );
+    }
+
+    #[test]
+    fn vapor_coastal_surf_preset_and_golden_hour_rim_scatter() {
+        let coastal = FluidSprayVolumeParams::coastal_surf();
+        let def = FluidSprayVolumeParams::default();
+        assert!((coastal.phase_g - 0.68).abs() < 1e-6);
+        assert!(coastal.min_drop_radius_m > def.min_drop_radius_m);
+        assert!(coastal.k_ext < def.k_ext);
+        assert!(coastal.sun_radiance[0] > coastal.sun_radiance[2]);
+        assert!(coastal.kind_ext_per_m[5] > def.kind_ext_per_m[5]);
+
+        let (device, queue) = create_test_device();
+        let (w, h) = (320u32, 180u32);
+        let plume_center = bevy_math::Vec3::new(0.0, 1.5, -10.0);
+
+        let (p_buf, a_buf, ind_buf) = {
+            use crate::particles::{FluidParticle, FluidParticleKind, GpuFluidIndirectArgs};
+            let count = 192usize;
+            let mut particles = Vec::with_capacity(count);
+            let mut alive = Vec::with_capacity(count);
+            for i in 0..count {
+                let fx = ((i % 24) as f32 / 23.0 - 0.5) * 5.0;
+                let fy = ((i / 24) as f32 / 7.0 - 0.5) * 2.2;
+                let kind = if i % 2 == 0 {
+                    FluidParticleKind::CrestSpray
+                } else {
+                    FluidParticleKind::SurfFoam
+                };
+                let mut p = FluidParticle::new(
+                    [plume_center.x + fx, plume_center.y + fy, plume_center.z],
+                    [-1.2, 1.4, 0.5],
+                    0.35,
+                    [0.92, 0.98, 1.0, 0.42],
+                    kind,
+                    0,
+                    i as u32 + 7,
+                    3.0,
+                );
+                p.pos_age[3] = 0.8;
+                particles.push(p);
+                alive.push(i as u32);
+            }
+            let p_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("coastal_vapor_particles"),
+                contents: bytemuck::cast_slice(&particles),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            let a_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("coastal_vapor_alive"),
+                contents: bytemuck::cast_slice(&alive),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            let args = GpuFluidIndirectArgs {
+                vertex_count: 6,
+                instance_count: count as u32,
+                first_vertex: 0,
+                first_instance: 0,
+            };
+            let ind_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("coastal_vapor_indirect"),
+                contents: bytemuck::bytes_of(&args),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
+            });
+            (p_buf, a_buf, ind_buf)
+        };
+
+        let (_depth_tex, depth_view) = make_tex_2d(
+            &device,
+            "coastal_vapor_depth",
+            w,
+            h,
+            wgpu::TextureFormat::Depth32Float,
+            wgpu::TextureUsages::empty(),
+        );
+        let (hdr_tex, hdr_view) = make_tex_2d(
+            &device,
+            "coastal_vapor_hdr",
+            w,
+            h,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureUsages::COPY_SRC,
+        );
+
+        let mut spray = FluidSprayVolume::new(
+            &device,
+            &p_buf,
+            &a_buf,
+            wgpu::TextureFormat::Rgba16Float,
+            w,
+            h,
+            &depth_view,
+        );
+        spray.params = coastal;
+        spray.set_time_s(0.6);
+
+        let render_sun = |sun_dir: [f32; 3]| -> Vec<[f32; 4]> {
+            let frame = build_mist_frame(
+                bevy_math::Vec3::new(0.0, 1.5, 0.0),
+                plume_center,
+                sun_dir,
+                plume_center,
+                w,
+                h,
+            );
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            {
+                let _c = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("coastal_vapor_clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &hdr_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+            }
+            spray.encode(&queue, &mut enc, &ind_buf, &frame, &hdr_view);
+            queue.submit([enc.finish()]);
+            readback_rgba16f(&device, &queue, &hdr_tex, w, h)
+        };
+
+        // Low golden-hour forward-scatter sun (-Z direction matching view_dir) vs side sun (+X)
+        let px_fwd = render_sun([0.12, 0.18, -0.976]);
+        let px_side = render_sun([0.98, 0.18, 0.0]);
+
+        let stats = |pixels: &[[f32; 4]]| -> (f32, f32) {
+            let mut lum_sum = 0.0_f32;
+            let mut gold_sum = 0.0_f32;
+            let mut n = 0_usize;
+            for p in pixels {
+                if p[3] > 0.02 {
+                    let s_r = p[0] / p[3];
+                    let s_g = p[1] / p[3];
+                    let s_b = p[2] / p[3];
+                    lum_sum += 0.2126 * s_r + 0.7152 * s_g + 0.0722 * s_b;
+                    gold_sum += s_r - s_b;
+                    n += 1;
+                }
+            }
+            (lum_sum / n.max(1) as f32, gold_sum / n.max(1) as f32)
+        };
+        let (fwd_lum, fwd_gold) = stats(&px_fwd);
+        let (side_lum, _) = stats(&px_side);
+        assert!(
+            fwd_lum > side_lum * 1.35 && fwd_lum > 1.20 && fwd_gold > 0.15,
+            "Golden-hour forward-scatter coastal_surf plume must glow bright white/gold: fwd_lum={fwd_lum:.3}, side_lum={side_lum:.3}, R-B={fwd_gold:.3}"
         );
     }
 }
