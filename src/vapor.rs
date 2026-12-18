@@ -19,6 +19,9 @@
 //!
 //! No noise or flipbook texture is sampled anywhere, so nothing can stretch into a static line.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
@@ -27,6 +30,21 @@ pub const SPRAY_SUN_TARGET_SIZE: u32 = 512;
 
 /// Format of both thickness targets (filterable, blendable, 4 x f16).
 pub const SPRAY_THICKNESS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// Side length in texels of the tileable `32×32×32` 3D curl-noise LUT (`128 KB`).
+pub const SPRAY_CURL_LUT_DIM: u32 = 32;
+
+/// Format of the tileable `32×32×32` 3D curl-noise LUT (`128 KB`).
+pub const SPRAY_CURL_LUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// Format of the optional TAA/TSR motion-vector output (`Rg16Float`).
+pub const SPRAY_MOTION_VECTOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+
+/// Byte offset inside [`FluidSprayVolume::indirect_args_buffer`] for sun-view `DrawIndirectArgs`.
+pub const SPRAY_SUN_INDIRECT_OFFSET: u64 = 0;
+
+/// Byte offset inside [`FluidSprayVolume::indirect_args_buffer`] for camera-view `DrawIndirectArgs`.
+pub const SPRAY_CAM_INDIRECT_OFFSET: u64 = 16;
 
 /// Tunables of the spray volume. Every value here is a guess tuned by eye against the UE 5.9
 /// oracle stills on CPU Vulkan; none is measured from the original project.
@@ -63,6 +81,12 @@ pub struct FluidSprayVolumeParams {
     pub sun_radiance: [f32; 3],
     /// Sky ambient radiance in the scene's HDR units.
     pub sky_ambient: [f32; 3],
+    /// Strength of the physical 42° primary & 52° secondary spectral mist rainbow (`0.85` default).
+    pub rainbow_intensity: f32,
+    /// Strength of the anti-solar Mie backscatter glory aureole (`theta < 6°`, `0.45` default).
+    pub glory_intensity: f32,
+    /// Strength of the 4-tap crepuscular sun shafts slicing through plunge-pool mist (`0.55` default).
+    pub sun_shaft_intensity: f32,
 }
 
 impl Default for FluidSprayVolumeParams {
@@ -84,6 +108,9 @@ impl Default for FluidSprayVolumeParams {
             // so GUESS x1.5 to sit at the sheet's white after AgX.
             sun_radiance: [1.89, 1.74, 1.48],
             sky_ambient: [0.40, 0.48, 0.60],
+            rainbow_intensity: 0.85,
+            glory_intensity: 0.45,
+            sun_shaft_intensity: 0.55,
         }
     }
 }
@@ -116,7 +143,7 @@ pub struct FluidSprayVolumeFrame {
     pub far: f32,
 }
 
-/// 448-byte uniform block shared by all three spray-volume passes.
+/// 528-byte uniform block shared by all spray-volume compute and render passes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct GpuSprayVolumeUniforms {
@@ -124,6 +151,7 @@ pub struct GpuSprayVolumeUniforms {
     inv_view_proj: [[f32; 4]; 4],
     sun_view_proj: [[f32; 4]; 4],
     light_view_proj: [[f32; 4]; 4],
+    prev_view_proj: [[f32; 4]; 4],
     cam_right_shutter: [f32; 4],
     cam_up_stretch: [f32; 4],
     cam_pos_near: [f32; 4],
@@ -136,19 +164,21 @@ pub struct GpuSprayVolumeUniforms {
     kind_ext_a: [f32; 4],
     kind_ext_b: [f32; 4],
     tune2: [f32; 4],
+    optics: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<GpuSprayVolumeUniforms>() == 448);
+const _: () = assert!(std::mem::size_of::<GpuSprayVolumeUniforms>() == 528);
 
-/// Sun-view and camera-view thickness splat shader.
+/// 1-thread/particle compute prep shader: prepares & frustum-culls sun & camera billboard descriptors.
 ///
-/// Entry points: `vs_spray_sun` / `fs_spray_sun` and `vs_spray_cam` / `fs_spray_cam`.
-pub const FLUID_SPRAY_SPLAT_WGSL: &str = r#"
+/// Entry points: `cs_vapor_prep_args`, `cs_vapor_prepare_sun_billboards`, `cs_vapor_prepare_billboards`.
+pub const FLUID_SPRAY_PREP_WGSL: &str = r#"
 struct SprayU {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
     sun_view_proj: mat4x4<f32>,
     light_view_proj: mat4x4<f32>,
+    prev_view_proj: mat4x4<f32>,
     cam_right_shutter: vec4<f32>, // xyz = camera right, w = shutter (s)
     cam_up_stretch: vec4<f32>,    // xyz = camera up, w = max tail length (radii)
     cam_pos_near: vec4<f32>,      // xyz = eye, w = near (m)
@@ -161,6 +191,7 @@ struct SprayU {
     kind_ext_a: vec4<f32>,        // extinction per metre, kinds 0..3
     kind_ext_b: vec4<f32>,        // xy = kinds 4..5, z = mist radius scale, w = drop radius scale
     tune2: vec4<f32>,             // x = occlusion depth pull (radii), y = time_s, zw = unused
+    optics: vec4<f32>,            // x = rainbow, y = glory, z = sun_shaft, w = dt_s
 };
 
 struct FluidParticle {
@@ -170,9 +201,53 @@ struct FluidParticle {
     kind_seed: vec4<u32>,
 };
 
+struct PreparedBillboard {
+    center_depth: vec4<f32>, // xyz = world center, w = view_depth (cam) or ext (sun)
+    axis_a_tau: vec4<f32>,   // xyz = axis_a (cam) or s_right * ext (sun), w = tau_peak
+    axis_b_tail: vec4<f32>,  // xyz = axis_b (cam) or s_up * ext (sun), w = tail (cam) or center_clip_z (sun)
+    shape_light: vec4<f32>,  // x = sigma, y = sun_trans, z = shadow_vis, w = radius
+};
+
+// PrepArgs pass bindings
+@group(0) @binding(0) var<storage, read> in_indirect_args: array<u32>;
+@group(0) @binding(1) var<storage, read> args_alive_indices: array<u32>;
+@group(0) @binding(2) var<storage, read> args_billboards: array<PreparedBillboard>;
+@group(0) @binding(3) var<storage, read_write> args_indirect_out: array<atomic<u32>>;
+@group(0) @binding(4) var<storage, read_write> dispatch_out: array<u32>;
+
+@compute @workgroup_size(1, 1, 1)
+fn cs_vapor_prep_args() {
+    let raw_alive = select(0u, in_indirect_args[1u], arrayLength(&in_indirect_args) > 1u);
+    let cap = min(arrayLength(&args_alive_indices), arrayLength(&args_billboards));
+    let alive = min(raw_alive, cap);
+
+    // Sun DrawIndirectArgs (offset 0 bytes, indices 0..3)
+    atomicStore(&args_indirect_out[0u], 6u);
+    atomicStore(&args_indirect_out[1u], 0u);
+    atomicStore(&args_indirect_out[2u], 0u);
+    atomicStore(&args_indirect_out[3u], 0u);
+    // Cam DrawIndirectArgs (offset 16 bytes, indices 4..7)
+    atomicStore(&args_indirect_out[4u], 6u);
+    atomicStore(&args_indirect_out[5u], 0u);
+    atomicStore(&args_indirect_out[6u], 0u);
+    atomicStore(&args_indirect_out[7u], 0u);
+    // Clamped alive count metadata (index 8)
+    atomicStore(&args_indirect_out[8u], alive);
+
+    if (arrayLength(&dispatch_out) >= 3u) {
+        dispatch_out[0u] = (alive + 63u) / 64u;
+        dispatch_out[1u] = 1u;
+        dispatch_out[2u] = 1u;
+    }
+}
+
+// Prepare billboards bindings
 @group(0) @binding(0) var<uniform> u: SprayU;
 @group(0) @binding(1) var<storage, read> particles: array<FluidParticle>;
 @group(0) @binding(2) var<storage, read> alive_indices: array<u32>;
+@group(0) @binding(3) var<storage, read_write> billboards: array<PreparedBillboard>;
+@group(0) @binding(4) var<storage, read_write> indirect_out: array<atomic<u32>>;
+
 @group(1) @binding(0) var scene_depth_tex: texture_depth_2d;
 @group(1) @binding(1) var sun_tau_tex: texture_2d<f32>;
 @group(1) @binding(2) var lin_samp: sampler;
@@ -182,32 +257,19 @@ struct FluidParticle {
 const KIND_MIST: u32 = 0u;
 const FLAG_ALIVE: u32 = 131072u;
 const LIFE_MS_MASK: u32 = 65535u;
-// Quad half-extent in Gaussian sigmas; the footprint is cut (and offset to zero) there.
 const SUPPORT_SIGMAS: f32 = 2.5;
-const GAUSS_CUT: f32 = 0.0439369; // exp(-0.5 * 2.5^2)
-// Stored view depth is scaled so tau * depth stays well inside f16 range.
-const DEPTH_STORE_SCALE: f32 = 0.01;
 
 struct Packet {
     center: vec3<f32>,
     vel: vec3<f32>,
-    sigma: f32,    // Gaussian sigma of the packet (m)
-    radius: f32,   // nominal packet radius (m)
-    tau0: f32,     // peak optical thickness through the packet centre
+    sigma: f32,
+    radius: f32,
+    tau0: f32,
     ok: bool,
 };
 
-fn quad_corner(vert_idx: u32) -> vec2<f32> {
-    var quad_offsets = array<vec2<f32>, 6>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>( 1.0, -1.0),
-        vec2<f32>( 1.0,  1.0),
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>( 1.0,  1.0),
-        vec2<f32>(-1.0,  1.0),
-    );
-    return quad_offsets[vert_idx % 6u];
-}
+var<workgroup> wg_count: atomic<u32>;
+var<workgroup> wg_base: u32;
 
 fn kind_ext(kind: u32) -> f32 {
     if (kind < 4u) {
@@ -219,7 +281,6 @@ fn kind_ext(kind: u32) -> f32 {
     return u.kind_ext_a.y;
 }
 
-// Shared packet model for both views: radius, opacity envelope and peak thickness per kind.
 fn load_packet(inst_idx: u32) -> Packet {
     var pk: Packet;
     pk.ok = false;
@@ -247,8 +308,6 @@ fn load_packet(inst_idx: u32) -> Packet {
     var radius = size_m;
     var envelope = 1.0;
     if (kind == KIND_MIST) {
-        // Mist packets grow as they age (same growth law the sprite path uses) and thin out
-        // with the inverse of their cross-section so a puff keeps its water mass.
         let grow = 0.62 + 0.48 * age_norm;
         radius = size_m * grow * u.kind_ext_b.z;
         envelope = clamp(p.color_alpha.a, 0.0, 1.0)
@@ -265,10 +324,264 @@ fn load_packet(inst_idx: u32) -> Packet {
     pk.vel = p.vel_size.xyz;
     pk.radius = radius;
     pk.sigma = radius * 0.5;
-    // Chord through the packet ~ its radius; extinction per metre is per kind.
     pk.tau0 = kind_ext(kind) * radius * envelope;
     pk.ok = pk.tau0 > 1e-5;
     return pk;
+}
+
+fn norm_plane(p: vec4<f32>) -> vec4<f32> {
+    let l2 = dot(p.xyz, p.xyz);
+    if (l2 > 1e-12) {
+        return p * inverseSqrt(l2);
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+
+fn extract_planes(m: mat4x4<f32>) -> array<vec4<f32>, 6> {
+    let row0 = vec4<f32>(m[0].x, m[1].x, m[2].x, m[3].x);
+    let row1 = vec4<f32>(m[0].y, m[1].y, m[2].y, m[3].y);
+    let row2 = vec4<f32>(m[0].z, m[1].z, m[2].z, m[3].z);
+    let row3 = vec4<f32>(m[0].w, m[1].w, m[2].w, m[3].w);
+    return array<vec4<f32>, 6>(
+        norm_plane(row3 + row0),
+        norm_plane(row3 - row0),
+        norm_plane(row3 + row1),
+        norm_plane(row3 - row1),
+        norm_plane(row2),
+        norm_plane(row3 - row2),
+    );
+}
+
+fn sphere_in_frustum(center: vec3<f32>, radius: f32, planes: array<vec4<f32>, 6>) -> bool {
+    for (var i = 0u; i < 6u; i = i + 1u) {
+        let pl = planes[i];
+        if (dot(pl.xyz, center) + pl.w < -radius) {
+            return false;
+        }
+    }
+    return true;
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_vapor_prepare_sun_billboards(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    if (lid == 0u) {
+        atomicStore(&wg_count, 0u);
+        wg_base = 0u;
+    }
+    workgroupBarrier();
+
+    let alive = atomicLoad(&indirect_out[8u]);
+    var ok = false;
+    var bb: PreparedBillboard;
+    bb.center_depth = vec4<f32>(0.0);
+    bb.axis_a_tau = vec4<f32>(0.0);
+    bb.axis_b_tail = vec4<f32>(0.0);
+    bb.shape_light = vec4<f32>(0.0);
+
+    if (gid.x < alive) {
+        let pk = load_packet(gid.x);
+        if (pk.ok) {
+            let ext = pk.sigma * SUPPORT_SIGMAS;
+            let planes = extract_planes(u.sun_view_proj);
+            if (sphere_in_frustum(pk.center, ext, planes)) {
+                let sun = normalize(u.sun_dir_shadow.xyz);
+                let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(sun.y) > 0.96);
+                let s_right = normalize(cross(up_ref, sun));
+                let s_up = cross(sun, s_right);
+                let center_clip = u.sun_view_proj * vec4<f32>(pk.center, 1.0);
+                let cz = clamp(center_clip.z, 0.0, 1.0);
+                bb.center_depth = vec4<f32>(pk.center, ext);
+                bb.axis_a_tau = vec4<f32>(s_right * ext, pk.tau0);
+                bb.axis_b_tail = vec4<f32>(s_up * ext, cz);
+                bb.shape_light = vec4<f32>(pk.sigma, 1.0, 1.0, pk.radius);
+                ok = true;
+            }
+        }
+    }
+
+    var local_slot = 0u;
+    if (ok) {
+        local_slot = atomicAdd(&wg_count, 1u);
+    }
+    workgroupBarrier();
+
+    if (lid == 0u) {
+        let n = atomicLoad(&wg_count);
+        if (n > 0u) {
+            wg_base = atomicAdd(&indirect_out[1u], n);
+        }
+    }
+    workgroupBarrier();
+
+    if (ok) {
+        let slot = wg_base + local_slot;
+        if (slot < arrayLength(&billboards)) {
+            billboards[slot] = bb;
+        }
+    }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_vapor_prepare_billboards(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    if (lid == 0u) {
+        atomicStore(&wg_count, 0u);
+        wg_base = 0u;
+    }
+    workgroupBarrier();
+
+    let alive = atomicLoad(&indirect_out[8u]);
+    var ok = false;
+    var bb: PreparedBillboard;
+    bb.center_depth = vec4<f32>(0.0);
+    bb.axis_a_tau = vec4<f32>(0.0);
+    bb.axis_b_tail = vec4<f32>(0.0);
+    bb.shape_light = vec4<f32>(0.0);
+
+    if (gid.x < alive) {
+        let pk = load_packet(gid.x);
+        if (pk.ok) {
+            let cam_right = u.cam_right_shutter.xyz;
+            let cam_up = u.cam_up_stretch.xyz;
+            let view_depth = dot(pk.center - u.cam_pos_near.xyz, u.cam_fwd_far.xyz);
+            let ext = pk.sigma * SUPPORT_SIGMAS;
+            if (view_depth >= u.cam_pos_near.w + ext * 1.05) {
+                let vel2 = vec2<f32>(dot(pk.vel, cam_right), dot(pk.vel, cam_up));
+                let speed2 = length(vel2);
+                let dir2 = select(vec2<f32>(0.0, -1.0), vel2 / max(speed2, 1e-4), speed2 > 0.05);
+                let tail = min(speed2 * u.cam_right_shutter.w, u.cam_up_stretch.w * pk.radius);
+                let bound_r = ext + tail;
+                let planes = extract_planes(u.view_proj);
+                if (sphere_in_frustum(pk.center, bound_r, planes)) {
+                    let near_fade = smoothstep(ext * 1.05 + 0.5, ext * 1.65 + 4.5, view_depth);
+                    let axis_a = cam_right * dir2.x + cam_up * dir2.y;
+                    let axis_b = cam_up * dir2.x - cam_right * dir2.y;
+                    let area_round = 6.2831853 * pk.sigma * pk.sigma;
+                    let area_tail = tail * pk.sigma * 2.5066283 * 0.65;
+                    let conserve = area_round / (area_round + area_tail);
+
+                    // 1-tap self-shadow moment lookup per particle (-83% vs 6 vertex fetches)
+                    let sc = u.sun_view_proj * vec4<f32>(pk.center, 1.0);
+                    let suv = vec2<f32>(sc.x * 0.5 + 0.5, 0.5 - sc.y * 0.5);
+                    var sun_trans = 1.0;
+                    if (suv.x > 0.0 && suv.x < 1.0 && suv.y > 0.0 && suv.y < 1.0) {
+                        let m = textureSampleLevel(sun_tau_tex, lin_samp, suv, 0.0);
+                        let tau_col = max(m.r, 0.0);
+                        if (tau_col > 1e-4) {
+                            let mean = m.g / tau_col;
+                            let variance = max(m.b / tau_col - mean * mean, 0.0);
+                            let dev = sqrt(variance) + pk.radius * u.tune.w;
+                            let front = smoothstep(mean - 1.5 * dev, mean + 1.5 * dev, clamp(sc.z, 0.0, 1.0));
+                            let tau_front = tau_col * front * u.sky_ambient_ksun.w;
+                            sun_trans = 0.7 * exp(-tau_front) + 0.3 * exp(-0.25 * tau_front);
+                        }
+                    }
+
+                    // 1-tap terrain shadow PCF per particle (-83% vs 6 vertex fetches)
+                    var shadow_vis = 1.0;
+                    if (u.sun_dir_shadow.w > 0.5) {
+                        let lc = u.light_view_proj * vec4<f32>(pk.center, 1.0);
+                        let ln = lc.xyz / max(lc.w, 1e-5);
+                        let luv = vec2<f32>(ln.x * 0.5 + 0.5, 0.5 - ln.y * 0.5);
+                        if (luv.x > 0.0 && luv.x < 1.0 && luv.y > 0.0 && luv.y < 1.0 && ln.z > 0.0 && ln.z < 1.0) {
+                            shadow_vis = textureSampleCompareLevel(shadow_map_tex, shadow_samp, luv, ln.z - 0.0025);
+                        }
+                    }
+
+                    bb.center_depth = vec4<f32>(pk.center, view_depth);
+                    bb.axis_a_tau = vec4<f32>(axis_a, pk.tau0 * conserve * near_fade);
+                    bb.axis_b_tail = vec4<f32>(axis_b, tail);
+                    bb.shape_light = vec4<f32>(pk.sigma, sun_trans, shadow_vis, pk.radius);
+                    ok = true;
+                }
+            }
+        }
+    }
+
+    var local_slot = 0u;
+    if (ok) {
+        local_slot = atomicAdd(&wg_count, 1u);
+    }
+    workgroupBarrier();
+
+    if (lid == 0u) {
+        let n = atomicLoad(&wg_count);
+        if (n > 0u) {
+            wg_base = atomicAdd(&indirect_out[5u], n);
+        }
+    }
+    workgroupBarrier();
+
+    if (ok) {
+        let slot = wg_base + local_slot;
+        if (slot < arrayLength(&billboards)) {
+            billboards[slot] = bb;
+        }
+    }
+}
+"#;
+
+/// Sun-view and camera-view thickness splat shader consuming pre-evaluated `PreparedBillboard` descriptors.
+///
+/// Entry points: `vs_spray_sun` / `fs_spray_sun` and `vs_spray_cam` / `fs_spray_cam`.
+pub const FLUID_SPRAY_SPLAT_WGSL: &str = r#"
+struct SprayU {
+    view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    sun_view_proj: mat4x4<f32>,
+    light_view_proj: mat4x4<f32>,
+    prev_view_proj: mat4x4<f32>,
+    cam_right_shutter: vec4<f32>, // xyz = camera right, w = shutter (s)
+    cam_up_stretch: vec4<f32>,    // xyz = camera up, w = max tail length (radii)
+    cam_pos_near: vec4<f32>,      // xyz = eye, w = near (m)
+    cam_fwd_far: vec4<f32>,       // xyz = forward, w = far (m)
+    sun_dir_shadow: vec4<f32>,    // xyz = toward sun, w = terrain shadow map enabled (0/1)
+    sun_radiance_kext: vec4<f32>, // rgb = sun radiance / pi, w = k_ext
+    sky_ambient_ksun: vec4<f32>,  // rgb = sky ambient, w = k_sun
+    target_dims: vec4<f32>,       // xy = half-res size, zw = full-res size
+    tune: vec4<f32>,              // x = phase g, y = powder k, z = min drop radius (m), w = 1 / sun depth range (1/m)
+    kind_ext_a: vec4<f32>,        // extinction per metre, kinds 0..3
+    kind_ext_b: vec4<f32>,        // xy = kinds 4..5, z = mist radius scale, w = drop radius scale
+    tune2: vec4<f32>,             // x = occlusion depth pull (radii), y = time_s, zw = unused
+    optics: vec4<f32>,            // x = rainbow, y = glory, z = sun_shaft, w = dt_s
+};
+
+struct PreparedBillboard {
+    center_depth: vec4<f32>,
+    axis_a_tau: vec4<f32>,
+    axis_b_tail: vec4<f32>,
+    shape_light: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: SprayU;
+@group(0) @binding(1) var<storage, read> billboards: array<PreparedBillboard>;
+@group(1) @binding(0) var scene_depth_tex: texture_depth_2d;
+@group(1) @binding(1) var sun_tau_tex: texture_2d<f32>;
+@group(1) @binding(2) var lin_samp: sampler;
+@group(1) @binding(3) var shadow_map_tex: texture_depth_2d;
+@group(1) @binding(4) var shadow_samp: sampler_comparison;
+
+// Quad half-extent in Gaussian sigmas; the footprint is cut (and offset to zero) there.
+const SUPPORT_SIGMAS: f32 = 2.5;
+const GAUSS_CUT: f32 = 0.0439369; // exp(-0.5 * 2.5^2)
+// Stored view depth is scaled so tau * depth stays well inside f16 range.
+const DEPTH_STORE_SCALE: f32 = 0.01;
+
+fn quad_corner(vert_idx: u32) -> vec2<f32> {
+    var quad_offsets = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 1.0, -1.0),
+        vec2<f32>( 1.0,  1.0),
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 1.0,  1.0),
+        vec2<f32>(-1.0,  1.0),
+    );
+    return quad_offsets[vert_idx % 6u];
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -288,24 +601,19 @@ fn vs_spray_sun(
 ) -> SunOut {
     var out: SunOut;
     let quad = quad_corner(vert_idx);
-    let pk = load_packet(inst_idx);
-    if (!pk.ok) {
+    if (inst_idx >= arrayLength(&billboards)) {
         out.clip_pos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
         out.local = quad;
         out.tau_z = vec2<f32>(0.0);
         return out;
     }
-    let sun = normalize(u.sun_dir_shadow.xyz);
-    let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(sun.y) > 0.96);
-    let s_right = normalize(cross(up_ref, sun));
-    let s_up = cross(sun, s_right);
-    let ext = pk.sigma * SUPPORT_SIGMAS;
-    let world = pk.center + (s_right * quad.x + s_up * quad.y) * ext;
+    let bb = billboards[inst_idx];
+    let world = bb.center_depth.xyz + bb.axis_a_tau.xyz * quad.x + bb.axis_b_tail.xyz * quad.y;
     let clip = u.sun_view_proj * vec4<f32>(world, 1.0);
-    let center_clip = u.sun_view_proj * vec4<f32>(pk.center, 1.0);
-    out.clip_pos = vec4<f32>(clip.xy, clamp(center_clip.z, 0.0, 1.0), 1.0);
+    let cz = bb.axis_b_tail.w;
+    out.clip_pos = vec4<f32>(clip.xy, cz, 1.0);
     out.local = quad * SUPPORT_SIGMAS;
-    out.tau_z = vec2<f32>(pk.tau0, clamp(center_clip.z, 0.0, 1.0));
+    out.tau_z = vec2<f32>(bb.axis_a_tau.w, cz);
     return out;
 }
 
@@ -335,74 +643,24 @@ fn vs_spray_cam(
 ) -> CamOut {
     var out: CamOut;
     let quad = quad_corner(vert_idx);
-    let pk = load_packet(inst_idx);
     out.local = vec2<f32>(0.0);
     out.shape = vec4<f32>(1.0, 0.0, 0.0, 1.0);
     out.light = vec3<f32>(1.0, 1.0, 1.0);
     out.clip_pos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
-    if (!pk.ok) {
+    if (inst_idx >= arrayLength(&billboards)) {
         return out;
     }
-    let cam_right = u.cam_right_shutter.xyz;
-    let cam_up = u.cam_up_stretch.xyz;
-    let view_depth = dot(pk.center - u.cam_pos_near.xyz, u.cam_fwd_far.xyz);
-    let ext = pk.sigma * SUPPORT_SIGMAS;
-    // Never let billboard corners cross behind the near plane (prevents sky wedge clipping)
-    // and dissolve mist packets cleanly as the lens enters the plunge bowl.
-    if (view_depth < u.cam_pos_near.w + ext * 1.05) {
-        return out;
-    }
-    let near_fade = smoothstep(ext * 1.05 + 0.5, ext * 1.65 + 4.5, view_depth);
-
-    let vel2 = vec2<f32>(dot(pk.vel, cam_right), dot(pk.vel, cam_up));
-    let speed2 = length(vel2);
-    let dir2 = select(vec2<f32>(0.0, -1.0), vel2 / max(speed2, 1e-4), speed2 > 0.05);
-    let tail = min(speed2 * u.cam_right_shutter.w, u.cam_up_stretch.w * pk.radius);
-    let axis_a = cam_right * dir2.x + cam_up * dir2.y;
-    let axis_b = cam_up * dir2.x - cam_right * dir2.y;
+    let bb = billboards[inst_idx];
+    let sigma = bb.shape_light.x;
+    let tail = bb.axis_b_tail.w;
+    let ext = sigma * SUPPORT_SIGMAS;
     let lx = mix(-(ext + tail), ext, quad.x * 0.5 + 0.5);
     let ly = quad.y * ext;
-    let world = pk.center + axis_a * lx + axis_b * ly;
+    let world = bb.center_depth.xyz + bb.axis_a_tau.xyz * lx + bb.axis_b_tail.xyz * ly;
     out.clip_pos = u.view_proj * vec4<f32>(world, 1.0);
     out.local = vec2<f32>(lx, ly);
-
-    // Smearing the same water over a longer footprint must not add thickness: scale the peak by
-    // the area ratio of the round Gaussian to the tapered capsule (mean taper = 0.65).
-    let area_round = 6.2831853 * pk.sigma * pk.sigma;
-    let area_tail = tail * pk.sigma * 2.5066283 * 0.65;
-    let conserve = area_round / (area_round + area_tail);
-    out.shape = vec4<f32>(pk.sigma, tail, pk.tau0 * conserve * near_fade, view_depth);
-
-    // Self-shadow from the sun-view moments: how much of the column lies between this packet
-    // and the sun. The column's depth distribution is modelled by its mean and deviation.
-    let sc = u.sun_view_proj * vec4<f32>(pk.center, 1.0);
-    let suv = vec2<f32>(sc.x * 0.5 + 0.5, 0.5 - sc.y * 0.5);
-    var sun_trans = 1.0;
-    if (suv.x > 0.0 && suv.x < 1.0 && suv.y > 0.0 && suv.y < 1.0) {
-        let m = textureSampleLevel(sun_tau_tex, lin_samp, suv, 0.0);
-        let tau_col = max(m.r, 0.0);
-        if (tau_col > 1e-4) {
-            let mean = m.g / tau_col;
-            let variance = max(m.b / tau_col - mean * mean, 0.0);
-            let dev = sqrt(variance) + pk.radius * u.tune.w;
-            let front = smoothstep(mean - 1.5 * dev, mean + 1.5 * dev, clamp(sc.z, 0.0, 1.0));
-            let tau_front = tau_col * front * u.sky_ambient_ksun.w;
-            // Two-octave multiple-scattering transmittance: light keeps leaking deep into spray.
-            sun_trans = 0.7 * exp(-tau_front) + 0.3 * exp(-0.25 * tau_front);
-        }
-    }
-
-    // Terrain / prop shadow from the scene's directional shadow map, one tap per packet.
-    var shadow_vis = 1.0;
-    if (u.sun_dir_shadow.w > 0.5) {
-        let lc = u.light_view_proj * vec4<f32>(pk.center, 1.0);
-        let ln = lc.xyz / max(lc.w, 1e-5);
-        let luv = vec2<f32>(ln.x * 0.5 + 0.5, 0.5 - ln.y * 0.5);
-        if (luv.x > 0.0 && luv.x < 1.0 && luv.y > 0.0 && luv.y < 1.0 && ln.z > 0.0 && ln.z < 1.0) {
-            shadow_vis = textureSampleCompareLevel(shadow_map_tex, shadow_samp, luv, ln.z - 0.0025);
-        }
-    }
-    out.light = vec3<f32>(sun_trans, shadow_vis, pk.radius);
+    out.shape = vec4<f32>(sigma, tail, bb.axis_a_tau.w, bb.center_depth.w);
+    out.light = bb.shape_light.yzw;
     return out;
 }
 
@@ -439,13 +697,17 @@ fn fs_spray_cam(in: CamOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Full-screen composite shader. Entry points: `vs_spray_composite` / `fs_spray_composite`.
+/// Full-screen composite shader with `32³` 3D Curl LUT, 42°/52° Spectral Mist Rainbow,
+/// Mie Backscatter Glory, Forward Silver Lining, 4-Tap Crepuscular Sun Shafts, and TAA Motion Vectors.
+///
+/// Entry points: `vs_spray_composite` / `fs_spray_composite` / `fs_spray_composite_mv`.
 pub const FLUID_SPRAY_COMPOSITE_WGSL: &str = r#"
 struct SprayU {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
     sun_view_proj: mat4x4<f32>,
     light_view_proj: mat4x4<f32>,
+    prev_view_proj: mat4x4<f32>,
     cam_right_shutter: vec4<f32>,
     cam_up_stretch: vec4<f32>,
     cam_pos_near: vec4<f32>,
@@ -458,17 +720,37 @@ struct SprayU {
     kind_ext_a: vec4<f32>,
     kind_ext_b: vec4<f32>,
     tune2: vec4<f32>,
+    optics: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: SprayU;
 @group(1) @binding(0) var scene_depth_tex: texture_depth_2d;
 @group(1) @binding(1) var thickness_tex: texture_2d<f32>;
+@group(1) @binding(2) var curl_lut_tex: texture_3d<f32>;
+@group(1) @binding(3) var curl_repeat_samp: sampler;
+@group(1) @binding(4) var sun_tau_tex: texture_2d<f32>;
+@group(1) @binding(5) var lin_samp: sampler;
+@group(1) @binding(6) var shadow_map_tex: texture_depth_2d;
+@group(1) @binding(7) var shadow_samp: sampler_comparison;
 
 const DEPTH_STORE_SCALE: f32 = 0.01;
+const RAD_TO_DEG: f32 = 57.2957795;
 
 struct CompOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) ndc: vec2<f32>,
+};
+
+struct CompMvOut {
+    @location(0) hdr: vec4<f32>,
+    @location(1) mv: vec4<f32>,
+};
+
+struct SprayEval {
+    hdr: vec4<f32>,
+    world_pos: vec3<f32>,
+    plume_vel: vec3<f32>,
+    opacity: f32,
 };
 
 @vertex
@@ -486,35 +768,9 @@ fn linear_depth(z: f32) -> f32 {
     return n * f / max(f - z * (f - n), 1e-6);
 }
 
-fn hash31(p: vec3<f32>) -> f32 {
-    var q = fract(p * 0.1031);
-    q = q + dot(q, q.yzx + vec3<f32>(33.33));
-    return fract((q.x + q.y) * q.z);
-}
-
-fn vnoise3(p: vec3<f32>) -> f32 {
-    let i = floor(p);
-    let f = fract(p);
-    let s = f * f * (vec3<f32>(3.0) - 2.0 * f);
-    let n000 = hash31(i + vec3<f32>(0.0, 0.0, 0.0));
-    let n100 = hash31(i + vec3<f32>(1.0, 0.0, 0.0));
-    let n010 = hash31(i + vec3<f32>(0.0, 1.0, 0.0));
-    let n110 = hash31(i + vec3<f32>(1.0, 1.0, 0.0));
-    let n001 = hash31(i + vec3<f32>(0.0, 0.0, 1.0));
-    let n101 = hash31(i + vec3<f32>(1.0, 0.0, 1.0));
-    let n011 = hash31(i + vec3<f32>(0.0, 1.0, 1.0));
-    let n111 = hash31(i + vec3<f32>(1.0, 1.0, 1.0));
-    let nx00 = mix(n000, n100, s.x);
-    let nx10 = mix(n010, n110, s.x);
-    let nx01 = mix(n001, n101, s.x);
-    let nx11 = mix(n011, n111, s.x);
-    return mix(mix(nx00, nx10, s.y), mix(nx01, nx11, s.y), s.z);
-}
-
-@fragment
-fn fs_spray_composite(in: CompOut) -> @location(0) vec4<f32> {
+fn eval_spray_composite(in: CompOut) -> SprayEval {
     let full = vec2<i32>(u.target_dims.zw);
-    let half = vec2<i32>(u.target_dims.xy);
+    let half_dims = vec2<i32>(u.target_dims.xy);
     let pix = clamp(vec2<i32>(in.clip_pos.xy), vec2<i32>(0), full - vec2<i32>(1));
     let lin = linear_depth(textureLoad(scene_depth_tex, pix, 0));
 
@@ -528,7 +784,7 @@ fn fs_spray_composite(in: CompOut) -> @location(0) vec4<f32> {
     var wsum = 0.0;
     for (var i = 0; i < 4; i = i + 1) {
         let off = vec2<i32>(i & 1, i >> 1);
-        let c = clamp(base + off, vec2<i32>(0), half - vec2<i32>(1));
+        let c = clamp(base + off, vec2<i32>(0), half_dims - vec2<i32>(1));
         let wb = mix(1.0 - f.x, f.x, f32(off.x)) * mix(1.0 - f.y, f.y, f32(off.y));
         let anchor = clamp(c * 2, vec2<i32>(0), full - vec2<i32>(1));
         let dn = linear_depth(textureLoad(scene_depth_tex, anchor, 0));
@@ -547,50 +803,136 @@ fn fs_spray_composite(in: CompOut) -> @location(0) vec4<f32> {
     let sun_trans = clamp(s.b * inv_tau, 0.0, 1.0);
     let shadow_vis = clamp(s.a * inv_tau, 0.0, 1.0);
 
-    // View ray & reconstructed 3D world-space plume centroid for animated curl-noise wisps.
+    // View ray & reconstructed 3D world-space plume centroid.
     let far_h = u.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
     let view_dir = normalize(far_h.xyz / far_h.w - u.cam_pos_near.xyz);
     let ray_t = mean_depth / max(dot(view_dir, u.cam_fwd_far.xyz), 0.1);
     let world_pos = u.cam_pos_near.xyz + view_dir * ray_t;
 
-    // Suprasurfer elemental 3D curl-swirled vapor: billows upward & radially outward from the plunge line.
-    // Smooth single-fold curl at 0.24/m avoids amplifying Rgba16Float mean_depth steps into contour rings up close!
+    // Hardware trilinear 3D Curl LUT lookups (replaces 40+ hash31 ALU ops with 2 texture taps!).
     let time_s = u.tune2.y;
     let q_base = world_pos * 0.24 + vec3<f32>(0.0, -time_s * 0.52, -time_s * 0.36);
-    let wx = vnoise3(q_base * 0.65 + vec3<f32>(3.1, 7.4, 1.9)) - 0.5;
-    let wy = vnoise3(q_base * 0.65 + vec3<f32>(11.7, 2.3, 8.6)) - 0.5;
-    let wz = vnoise3(q_base * 0.65 + vec3<f32>(5.9, 14.2, 4.1)) - 0.5;
-    let curl_macro = vec3<f32>(wy - wz, wz - wx, wx - wy) * 0.92;
+    let lut0 = textureSampleLevel(curl_lut_tex, curl_repeat_samp, q_base * 0.14, 0.0);
+    let curl_macro = (lut0.xyz * 2.0 - vec3<f32>(1.0)) * 0.92;
     let q_swirl = q_base + curl_macro;
-    let n_coarse = vnoise3(q_swirl);
-    let n_detail = vnoise3(q_swirl * 1.85 + vec3<f32>(7.3, -time_s * 0.72, -time_s * 0.42));
-    let wisp_fbm = 0.65 * n_coarse + 0.35 * n_detail;
-    // Silky rolling wisps: dense sunlit elemental vapor cores alternating with translucent swirling eddies.
+    let lut1 = textureSampleLevel(
+        curl_lut_tex,
+        curl_repeat_samp,
+        q_swirl * 0.24 + vec3<f32>(0.23, -time_s * 0.045, -time_s * 0.028),
+        0.0,
+    );
+    let n_coarse = lut0.w;
+    let n_detail = lut1.w;
+    let wisp_fbm = 0.42 * n_coarse + 0.58 * n_detail;
     let wisp_mod = mix(0.38, 1.42, smoothstep(0.18, 0.84, wisp_fbm));
 
-    // Soft-knee optical depth cap (<= 0.78) so plunge-base vapor reads as rich rolling elemental steam/spray
-    // mixing with the water (peak opacity <= 0.66) without turning into a solid opaque milk wall.
+    // Soft-knee optical depth cap (<= 0.78) so plunge-base vapor reads as rich rolling steam/spray.
     let tau_knee = 0.78 * (1.0 - exp(-tau_cam / 0.78));
     let tau_soft = min(tau_knee * wisp_mod, 0.82);
     let occl = clamp((lin - mean_depth) / max(0.35, 0.01 * mean_depth) + 1.0, 0.0, 1.0);
     let opacity = min((1.0 - exp(-tau_soft)) * occl, 0.66);
 
-    // View ray for the phase function.
+    // Physical Atmospheric Mist Optics:
     let sun = normalize(u.sun_dir_shadow.xyz);
     let cos_t = dot(view_dir, sun);
     let g = u.tune.x;
     let hg = clamp((1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * cos_t, 1e-3), 1.5), 0.0, 3.0);
-    // Multiple scattering washes the lobe out: only thin spray keeps the forward peak.
-    let phase = mix(1.0, hg, 0.42 * exp(-0.5 * tau_soft));
-    // Powder term: thin spray scatters little toward the eye, thick spray saturates to white.
+    let silver_lining = pow(clamp(cos_t, 0.0, 1.0), 10.0) * 0.85 * exp(-0.6 * tau_soft);
+    let phase = mix(1.0, hg + silver_lining, 0.45 * exp(-0.45 * tau_soft));
     let powder = 1.0 - exp(-u.tune.y * tau_soft);
-    let sun_lit = u.sun_radiance_kext.rgb * sun_trans * shadow_vis * phase * mix(0.72, 1.06, powder);
-    // Sky light + subtle turquoise plunge-pool bounce tint on shaded vapor undersides for real water-vapor mixing!
+    let sun_vis = sun_trans * shadow_vis;
+
+    // 4-Tap Crepuscular Sun Shafts: march toward sun_dir sampling upstream mist & shadow occlusion.
+    var shaft_acc = 0.0;
+    if (u.optics.z > 0.001) {
+        let shaft_step_m = 1.15;
+        for (var s_idx = 0; s_idx < 4; s_idx = s_idx + 1) {
+            let p_tap = world_pos + sun * ((f32(s_idx) + 0.5) * shaft_step_m);
+            let tap_sun = u.sun_view_proj * vec4<f32>(p_tap, 1.0);
+            let tap_suv = vec2<f32>(tap_sun.x * 0.5 + 0.5, 0.5 - tap_sun.y * 0.5);
+            var tap_vis = 1.0;
+            if (tap_suv.x > 0.0 && tap_suv.x < 1.0 && tap_suv.y > 0.0 && tap_suv.y < 1.0) {
+                let m_tap = textureSampleLevel(sun_tau_tex, lin_samp, tap_suv, 0.0);
+                tap_vis = exp(-max(m_tap.r, 0.0) * u.sky_ambient_ksun.w * 0.35);
+            }
+            if (u.sun_dir_shadow.w > 0.5) {
+                let lc = u.light_view_proj * vec4<f32>(p_tap, 1.0);
+                let ln = lc.xyz / max(lc.w, 1e-5);
+                let luv = vec2<f32>(ln.x * 0.5 + 0.5, 0.5 - ln.y * 0.5);
+                if (luv.x > 0.0 && luv.x < 1.0 && luv.y > 0.0 && luv.y < 1.0 && ln.z > 0.0 && ln.z < 1.0) {
+                    tap_vis = tap_vis * textureSampleCompareLevel(shadow_map_tex, shadow_samp, luv, ln.z - 0.0025);
+                }
+            } else {
+                let curl_tap = textureSampleLevel(
+                    curl_lut_tex,
+                    curl_repeat_samp,
+                    p_tap * 0.14 + vec3<f32>(0.0, -time_s * 0.07, -time_s * 0.05),
+                    0.0,
+                );
+                tap_vis = tap_vis * smoothstep(0.22, 0.80, 1.0 - curl_tap.w * 0.65);
+            }
+            shaft_acc = shaft_acc + tap_vis;
+        }
+    }
+    let shaft_boost = (shaft_acc * 0.25) * u.optics.z * (0.35 + 0.65 * pow(clamp(cos_t, 0.0, 1.0), 2.5));
+
+    // Anti-solar scattering angle theta in degrees: 42° Primary & 52° Secondary Rainbow + Mie Glory (<6°).
+    let theta_deg = acos(clamp(dot(-view_dir, sun), -1.0, 1.0)) * RAD_TO_DEG;
+    let d1 = (vec3<f32>(theta_deg) - vec3<f32>(42.4, 41.5, 40.6)) / vec3<f32>(1.15, 1.10, 1.05);
+    let primary_bow = exp(-0.5 * d1 * d1);
+    let d2 = (vec3<f32>(theta_deg) - vec3<f32>(50.5, 51.6, 52.8)) / vec3<f32>(1.55, 1.50, 1.45);
+    let secondary_bow = exp(-0.5 * d2 * d2) * 0.34;
+    let sun_vis_bow = shadow_vis * (0.25 + 0.75 * sun_trans);
+    let mist_optics_mask = smoothstep(0.01, 0.18, tau_soft) * (0.65 + 0.35 * exp(-0.35 * max(tau_soft - 0.4, 0.0)));
+    let rainbow_rgb = (primary_bow + secondary_bow) * u.sun_radiance_kext.rgb * sun_vis_bow * mist_optics_mask * u.optics.x * 1.45;
+
+    let glory_core = exp(-0.5 * (theta_deg / 2.6) * (theta_deg / 2.6));
+    let glory_ring = exp(-0.5 * ((theta_deg - 4.4) / 1.35) * ((theta_deg - 4.4) / 1.35)) * 0.42;
+    let mie_glory = (glory_core + glory_ring) * u.optics.y * sun_vis_bow * mist_optics_mask * u.sun_radiance_kext.rgb * 1.35;
+
+    let sun_lit = u.sun_radiance_kext.rgb * sun_vis * phase * mix(0.72, 1.06, powder) * (1.0 + shaft_boost);
     let sky_lit = u.sky_ambient_ksun.rgb * mix(0.72, 1.0, exp(-0.35 * tau_soft)) * mix(0.80, 1.0, sun_trans);
     let pool_bounce = vec3<f32>(0.10, 0.32, 0.38) * (1.0 - sun_trans) * 0.45;
-    let albedo = mix(vec3<f32>(0.84, 0.95, 0.98), vec3<f32>(0.98, 0.99, 1.0), clamp(sun_trans * 0.65 + n_detail * 0.35, 0.0, 1.0));
-    let col = albedo * (sun_lit + sky_lit + pool_bounce);
-    return vec4<f32>(col * opacity, opacity);
+    let albedo = mix(
+        vec3<f32>(0.84, 0.95, 0.98),
+        vec3<f32>(0.98, 0.99, 1.0),
+        clamp(sun_trans * 0.65 + n_detail * 0.35, 0.0, 1.0),
+    );
+    let col = albedo * (sun_lit + sky_lit + pool_bounce) + rainbow_rgb + mie_glory;
+
+    var res: SprayEval;
+    res.hdr = vec4<f32>(col * opacity, opacity);
+    res.world_pos = world_pos;
+    // Coherent world-space mist advection velocity matching q_base scroll + 3D curl swirl.
+    res.plume_vel = vec3<f32>(0.0, 2.167, 1.50) + curl_macro * 1.45;
+    res.opacity = opacity;
+    return res;
+}
+
+@fragment
+fn fs_spray_composite(in: CompOut) -> @location(0) vec4<f32> {
+    return eval_spray_composite(in).hdr;
+}
+
+@fragment
+fn fs_spray_composite_mv(in: CompOut) -> CompMvOut {
+    let res = eval_spray_composite(in);
+    let dt_s = max(u.optics.w, 0.0);
+    let prev_world = res.world_pos - res.plume_vel * dt_s;
+    let curr_clip = u.view_proj * vec4<f32>(res.world_pos, 1.0);
+    let prev_clip = u.prev_view_proj * vec4<f32>(prev_world, 1.0);
+    var mv = vec2<f32>(0.0);
+    if (curr_clip.w > 1e-4 && prev_clip.w > 1e-4) {
+        let c_ndc = curr_clip.xy / curr_clip.w;
+        let p_ndc = prev_clip.xy / prev_clip.w;
+        let c_uv = vec2<f32>(c_ndc.x * 0.5 + 0.5, 0.5 - c_ndc.y * 0.5);
+        let p_uv = vec2<f32>(p_ndc.x * 0.5 + 0.5, 0.5 - p_ndc.y * 0.5);
+        mv = clamp(c_uv - p_uv, vec2<f32>(-2.0), vec2<f32>(2.0));
+    }
+    var mout: CompMvOut;
+    mout.hdr = res.hdr;
+    mout.mv = vec4<f32>(mv, 0.0, smoothstep(0.02, 0.30, res.opacity));
+    return mout;
 }
 "#;
 
@@ -605,6 +947,19 @@ fn tex_entry(binding: u32, vis: wgpu::ShaderStages, depth: bool) -> wgpu::BindGr
                 wgpu::TextureSampleType::Float { filterable: true }
             },
             view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn tex3d_entry(binding: u32, vis: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: vis,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D3,
             multisampled: false,
         },
         count: None,
@@ -630,24 +985,158 @@ fn make_target(device: &wgpu::Device, label: &str, w: u32, h: u32) -> (wgpu::Tex
     (tex, view)
 }
 
+fn periodic_hash3(ix: i32, iy: i32, iz: i32, period: i32, seed: u32) -> f32 {
+    let wx = ix.rem_euclid(period) as u32;
+    let wy = iy.rem_euclid(period) as u32;
+    let wz = iz.rem_euclid(period) as u32;
+    let mut h = wx
+        .wrapping_mul(73856093)
+        ^ wy.wrapping_mul(19349663)
+        ^ wz.wrapping_mul(83492791)
+        ^ seed.wrapping_mul(2654435761);
+    h = (h ^ (h >> 16)).wrapping_mul(0x7feb352d);
+    h = (h ^ (h >> 15)).wrapping_mul(0x846ca68b);
+    h ^= h >> 16;
+    (h & 0x00FF_FFFF) as f32 / 16_777_215.0
+}
+
+fn periodic_vnoise3(x: f32, y: f32, z: f32, period: i32, seed: u32) -> f32 {
+    let fx = x.floor();
+    let fy = y.floor();
+    let fz = z.floor();
+    let ix = fx as i32;
+    let iy = fy as i32;
+    let iz = fz as i32;
+    let tx = x - fx;
+    let ty = y - fy;
+    let tz = z - fz;
+    let fade = |t: f32| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    let sx = fade(tx);
+    let sy = fade(ty);
+    let sz = fade(tz);
+    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let c000 = periodic_hash3(ix, iy, iz, period, seed);
+    let c100 = periodic_hash3(ix + 1, iy, iz, period, seed);
+    let c010 = periodic_hash3(ix, iy + 1, iz, period, seed);
+    let c110 = periodic_hash3(ix + 1, iy + 1, iz, period, seed);
+    let c001 = periodic_hash3(ix, iy, iz + 1, period, seed);
+    let c101 = periodic_hash3(ix + 1, iy, iz + 1, period, seed);
+    let c011 = periodic_hash3(ix, iy + 1, iz + 1, period, seed);
+    let c111 = periodic_hash3(ix + 1, iy + 1, iz + 1, period, seed);
+    let nx00 = mix(c000, c100, sx);
+    let nx10 = mix(c010, c110, sx);
+    let nx01 = mix(c001, c101, sx);
+    let nx11 = mix(c011, c111, sx);
+    mix(mix(nx00, nx10, sy), mix(nx01, nx11, sy), sz)
+}
+
+fn eval_periodic_fbm(u: f32, v: f32, w: f32, seed: u32) -> f32 {
+    0.58 * periodic_vnoise3(u * 4.0, v * 4.0, w * 4.0, 4, seed)
+        + 0.29 * periodic_vnoise3(u * 8.0, v * 8.0, w * 8.0, 8, seed + 31)
+        + 0.13 * periodic_vnoise3(u * 16.0, v * 16.0, w * 16.0, 16, seed + 97)
+}
+
+/// Generate a deterministic tileable `32×32×32` `Rgba8Unorm` 3D curl-noise + wisp LUT (`128 KB`).
+fn generate_tileable_curl_lut_32() -> Vec<u8> {
+    let dim = SPRAY_CURL_LUT_DIM as usize;
+    let total = dim * dim * dim;
+    let mut raw_curl = vec![[0.0f32; 3]; total];
+    let mut raw_fbm = vec![0.0f32; total];
+    let inv_dim = 1.0 / dim as f32;
+    let eps = inv_dim;
+    let mut sum_sq = 0.0f64;
+
+    for z in 0..dim {
+        let w = (z as f32 + 0.5) * inv_dim;
+        for y in 0..dim {
+            let v = (y as f32 + 0.5) * inv_dim;
+            for x in 0..dim {
+                let u = (x as f32 + 0.5) * inv_dim;
+                let idx = (z * dim + y) * dim + x;
+
+                let dpsi_z_dy =
+                    eval_periodic_fbm(u, v + eps, w, 303) - eval_periodic_fbm(u, v - eps, w, 303);
+                let dpsi_y_dz =
+                    eval_periodic_fbm(u, v, w + eps, 202) - eval_periodic_fbm(u, v, w - eps, 202);
+                let dpsi_x_dz =
+                    eval_periodic_fbm(u, v, w + eps, 101) - eval_periodic_fbm(u, v, w - eps, 101);
+                let dpsi_z_dx =
+                    eval_periodic_fbm(u + eps, v, w, 303) - eval_periodic_fbm(u - eps, v, w, 303);
+                let dpsi_y_dx =
+                    eval_periodic_fbm(u + eps, v, w, 202) - eval_periodic_fbm(u - eps, v, w, 202);
+                let dpsi_x_dy =
+                    eval_periodic_fbm(u, v + eps, w, 101) - eval_periodic_fbm(u, v - eps, w, 101);
+
+                let cx = (dpsi_z_dy - dpsi_y_dz) / (2.0 * eps);
+                let cy = (dpsi_x_dz - dpsi_z_dx) / (2.0 * eps);
+                let cz = (dpsi_y_dx - dpsi_x_dy) / (2.0 * eps);
+                raw_curl[idx] = [cx, cy, cz];
+                sum_sq += f64::from(cx * cx + cy * cy + cz * cz);
+                raw_fbm[idx] = eval_periodic_fbm(u, v, w, 404);
+            }
+        }
+    }
+
+    let rms = (sum_sq / (total as f64 * 3.0)).sqrt().max(1e-5) as f32;
+    let inv_norm = 1.0 / (2.6 * rms);
+    let mut bytes = Vec::with_capacity(total * 4);
+    for i in 0..total {
+        let c = raw_curl[i];
+        let to_u8 = |val: f32| -> u8 {
+            ((val.clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        let fbm_u8 = (((raw_fbm[i] - 0.5) * 1.45 + 0.5).clamp(0.0, 1.0) * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        bytes.push(to_u8(c[0] * inv_norm));
+        bytes.push(to_u8(c[1] * inv_norm));
+        bytes.push(to_u8(c[2] * inv_norm));
+        bytes.push(fbm_u8);
+    }
+    bytes
+}
+
+#[derive(Debug, Default)]
+struct VaporBindGroupCache {
+    prep_args: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
+}
+
 /// Sun-view thickness + half-res camera thickness + composite for waterfall spray particles.
 #[derive(Debug)]
 pub struct FluidSprayVolume {
     /// Tunables; edit freely between frames.
     pub params: FluidSprayVolumeParams,
+    device: wgpu::Device,
     full_size: [u32; 2],
     half_size: [u32; 2],
     uniform_buf: wgpu::Buffer,
-    particle_bg: wgpu::BindGroup,
+    alive_indices_buffer: wgpu::Buffer,
+    billboards_buf: wgpu::Buffer,
+    indirect_buf: wgpu::Buffer,
+    prep_dispatch_buf: wgpu::Buffer,
+    in_indirect_mirror_buf: wgpu::Buffer,
+    prep_args_bgl: wgpu::BindGroupLayout,
+    prep_billboard_bg: wgpu::BindGroup,
+    render_bg: wgpu::BindGroup,
     splat_tex_bgl: wgpu::BindGroupLayout,
     comp_tex_bgl: wgpu::BindGroupLayout,
+    prep_args_pipeline: wgpu::ComputePipeline,
+    prep_sun_pipeline: wgpu::ComputePipeline,
+    prep_cam_pipeline: wgpu::ComputePipeline,
     sun_pipeline: wgpu::RenderPipeline,
     cam_pipeline: wgpu::RenderPipeline,
     comp_pipeline: wgpu::RenderPipeline,
+    comp_mv_pipeline: wgpu::RenderPipeline,
     _sun_tex: wgpu::Texture,
     sun_view: wgpu::TextureView,
     _thick_tex: wgpu::Texture,
     thick_view: wgpu::TextureView,
+    _curl_lut_tex: wgpu::Texture,
+    curl_lut_view: wgpu::TextureView,
+    curl_repeat_sampler: wgpu::Sampler,
+    curl_lut_uploaded: AtomicBool,
     lin_sampler: wgpu::Sampler,
     _fallback_shadow_tex: wgpu::Texture,
     fallback_shadow_view: wgpu::TextureView,
@@ -658,10 +1147,12 @@ pub struct FluidSprayVolume {
     time_s: f32,
     splat_tex_bg: wgpu::BindGroup,
     comp_tex_bg: wgpu::BindGroup,
+    bg_cache: Mutex<VaporBindGroupCache>,
+    prev_view_proj: Mutex<Option<[[f32; 4]; 4]>>,
 }
 
 impl FluidSprayVolume {
-    /// Build the three pipelines and both thickness targets.
+    /// Build the compute-prep, thickness, 3D curl LUT, and composite/MV pipelines.
     ///
     /// `particle_buffer` / `alive_indices_buffer` are the unchanged buffers of
     /// [`crate::particles::FluidParticlesGpu`]; `scene_depth_view` is a sampleable
@@ -681,6 +1172,36 @@ impl FluidSprayVolume {
             contents: bytemuck::bytes_of(&GpuSprayVolumeUniforms::default()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let max_particles = (alive_indices_buffer.size() / 4).max(1);
+        let billboards_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fluid_spray_prepared_billboards"),
+            size: max_particles * 64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        // 48 bytes = [sun DrawIndirectArgs (16B), cam DrawIndirectArgs (16B), alive_meta (16B)]
+        let indirect_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fluid_spray_indirect_args"),
+            contents: &[0u8; 48],
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_SRC,
+        });
+        let prep_dispatch_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fluid_spray_prep_dispatch_args"),
+            contents: &[0u8; 16],
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
+        });
+        let in_indirect_mirror_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fluid_spray_in_indirect_mirror"),
+            contents: &[0u8; 16],
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let prep_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fluid_spray_prep_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(FLUID_SPRAY_PREP_WGSL.into()),
+        });
         let splat_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("fluid_spray_splat_wgsl"),
             source: wgpu::ShaderSource::Wgsl(FLUID_SPRAY_SPLAT_WGSL.into()),
@@ -690,49 +1211,107 @@ impl FluidSprayVolume {
             source: wgpu::ShaderSource::Wgsl(FLUID_SPRAY_COMPOSITE_WGSL.into()),
         });
 
-        let storage_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::VERTEX,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: true },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let particle_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("fluid_spray_particle_bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
+        let buf_entry = |binding: u32, vis: wgpu::ShaderStages, ty: wgpu::BufferBindingType| {
+            wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: vis,
+                ty: wgpu::BindingType::Buffer {
+                    ty,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
                 },
-                storage_entry(1),
-                storage_entry(2),
+                count: None,
+            }
+        };
+
+        let prep_args_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fluid_spray_prep_args_bgl"),
+            entries: &[
+                buf_entry(
+                    0,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                ),
+                buf_entry(
+                    1,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                ),
+                buf_entry(
+                    2,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                ),
+                buf_entry(
+                    3,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: false },
+                ),
+                buf_entry(
+                    4,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: false },
+                ),
             ],
         });
-        let vf = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
+        let prep_billboard_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fluid_spray_prep_billboard_bgl"),
+            entries: &[
+                buf_entry(0, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Uniform),
+                buf_entry(
+                    1,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                ),
+                buf_entry(
+                    2,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                ),
+                buf_entry(
+                    3,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: false },
+                ),
+                buf_entry(
+                    4,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: false },
+                ),
+            ],
+        });
+        let render_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fluid_spray_render_bgl"),
+            entries: &[
+                buf_entry(
+                    0,
+                    wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    wgpu::BufferBindingType::Uniform,
+                ),
+                buf_entry(
+                    1,
+                    wgpu::ShaderStages::VERTEX,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                ),
+            ],
+        });
+
+        let cvf = wgpu::ShaderStages::COMPUTE | wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
         let splat_tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("fluid_spray_splat_tex_bgl"),
             entries: &[
                 tex_entry(0, wgpu::ShaderStages::FRAGMENT, true),
-                tex_entry(1, vf, false),
+                tex_entry(1, cvf, false),
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: vf,
+                    visibility: cvf,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
-                tex_entry(3, vf, true),
+                tex_entry(3, cvf, true),
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
-                    visibility: vf,
+                    visibility: cvf,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
@@ -743,22 +1322,88 @@ impl FluidSprayVolume {
             entries: &[
                 tex_entry(0, wgpu::ShaderStages::FRAGMENT, true),
                 tex_entry(1, wgpu::ShaderStages::FRAGMENT, false),
+                tex3d_entry(2, wgpu::ShaderStages::FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                tex_entry(4, wgpu::ShaderStages::FRAGMENT, false),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                tex_entry(6, wgpu::ShaderStages::FRAGMENT, true),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
             ],
+        });
+
+        let prep_args_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("fluid_spray_prep_args_pl"),
+            bind_group_layouts: &[Some(&prep_args_bgl)],
+            immediate_size: 0,
+        });
+        let prep_sun_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("fluid_spray_prep_sun_pl"),
+            bind_group_layouts: &[Some(&prep_billboard_bgl)],
+            immediate_size: 0,
+        });
+        let prep_cam_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("fluid_spray_prep_cam_pl"),
+            bind_group_layouts: &[Some(&prep_billboard_bgl), Some(&splat_tex_bgl)],
+            immediate_size: 0,
+        });
+
+        let cs_opts = wgpu::PipelineCompilationOptions {
+            zero_initialize_workgroup_memory: false,
+            ..Default::default()
+        };
+        let prep_args_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("fluid_spray_prep_args_pipeline"),
+            layout: Some(&prep_args_pl),
+            module: &prep_shader,
+            entry_point: Some("cs_vapor_prep_args"),
+            compilation_options: cs_opts.clone(),
+            cache: None,
+        });
+        let prep_sun_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("fluid_spray_prep_sun_pipeline"),
+            layout: Some(&prep_sun_pl),
+            module: &prep_shader,
+            entry_point: Some("cs_vapor_prepare_sun_billboards"),
+            compilation_options: cs_opts.clone(),
+            cache: None,
+        });
+        let prep_cam_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("fluid_spray_prep_cam_pipeline"),
+            layout: Some(&prep_cam_pl),
+            module: &prep_shader,
+            entry_point: Some("cs_vapor_prepare_billboards"),
+            compilation_options: cs_opts,
+            cache: None,
         });
 
         let sun_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("fluid_spray_sun_pl"),
-            bind_group_layouts: &[Some(&particle_bgl)],
+            bind_group_layouts: &[Some(&render_bgl)],
             immediate_size: 0,
         });
         let cam_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("fluid_spray_cam_pl"),
-            bind_group_layouts: &[Some(&particle_bgl), Some(&splat_tex_bgl)],
+            bind_group_layouts: &[Some(&render_bgl), Some(&splat_tex_bgl)],
             immediate_size: 0,
         });
         let comp_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("fluid_spray_composite_pl"),
-            bind_group_layouts: &[Some(&particle_bgl), Some(&comp_tex_bgl)],
+            bind_group_layouts: &[Some(&render_bgl), Some(&comp_tex_bgl)],
             immediate_size: 0,
         });
 
@@ -774,13 +1419,24 @@ impl FluidSprayVolume {
                 operation: wgpu::BlendOperation::Add,
             },
         };
+        let mv_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
         let make_pipeline = |label: &str,
                              layout: &wgpu::PipelineLayout,
                              module: &wgpu::ShaderModule,
                              vs: &str,
                              fs: &str,
-                             format: wgpu::TextureFormat,
-                             blend: wgpu::BlendState| {
+                             targets: &[Option<wgpu::ColorTargetState>]| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(layout),
@@ -793,11 +1449,7 @@ impl FluidSprayVolume {
                 fragment: Some(wgpu::FragmentState {
                     module,
                     entry_point: Some(fs),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(blend),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
+                    targets,
                     compilation_options: Default::default(),
                 }),
                 primitive: wgpu::PrimitiveState {
@@ -817,8 +1469,11 @@ impl FluidSprayVolume {
             &splat_shader,
             "vs_spray_sun",
             "fs_spray_sun",
-            SPRAY_THICKNESS_FORMAT,
-            additive,
+            &[Some(wgpu::ColorTargetState {
+                format: SPRAY_THICKNESS_FORMAT,
+                blend: Some(additive),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
         );
         let cam_pipeline = make_pipeline(
             "fluid_spray_cam_thickness_pipeline",
@@ -826,22 +1481,44 @@ impl FluidSprayVolume {
             &splat_shader,
             "vs_spray_cam",
             "fs_spray_cam",
-            SPRAY_THICKNESS_FORMAT,
-            additive,
+            &[Some(wgpu::ColorTargetState {
+                format: SPRAY_THICKNESS_FORMAT,
+                blend: Some(additive),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
         );
+        let comp_hdr_target = wgpu::ColorTargetState {
+            format: color_format,
+            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        };
         let comp_pipeline = make_pipeline(
             "fluid_spray_composite_pipeline",
             &comp_pl,
             &comp_shader,
             "vs_spray_composite",
             "fs_spray_composite",
-            color_format,
-            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+            &[Some(comp_hdr_target.clone())],
+        );
+        let comp_mv_pipeline = make_pipeline(
+            "fluid_spray_composite_mv_pipeline",
+            &comp_pl,
+            &comp_shader,
+            "vs_spray_composite",
+            "fs_spray_composite_mv",
+            &[
+                Some(comp_hdr_target),
+                Some(wgpu::ColorTargetState {
+                    format: SPRAY_MOTION_VECTOR_FORMAT,
+                    blend: Some(mv_blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+            ],
         );
 
-        let particle_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("fluid_spray_particle_bg"),
-            layout: &particle_bgl,
+        let prep_billboard_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fluid_spray_prep_billboard_bg"),
+            layout: &prep_billboard_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -855,7 +1532,59 @@ impl FluidSprayVolume {
                     binding: 2,
                     resource: alive_indices_buffer.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: billboards_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: indirect_buf.as_entire_binding(),
+                },
             ],
+        });
+        let render_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fluid_spray_render_bg"),
+            layout: &render_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: billboards_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        // Precompute and upload deterministic 32x32x32 tileable 3D curl LUT (128 KB).
+        let curl_lut_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fluid_spray_curl_lut_32x32x32"),
+            size: wgpu::Extent3d {
+                width: SPRAY_CURL_LUT_DIM,
+                height: SPRAY_CURL_LUT_DIM,
+                depth_or_array_layers: SPRAY_CURL_LUT_DIM,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: SPRAY_CURL_LUT_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let curl_lut_view = curl_lut_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D3),
+            ..Default::default()
+        });
+        let curl_repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("fluid_spray_curl_repeat_sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
         });
 
         let lin_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -910,23 +1639,50 @@ impl FluidSprayVolume {
             &fallback_shadow_view,
             &fallback_shadow_sampler,
         );
-        let comp_tex_bg = Self::build_comp_bg(device, &comp_tex_bgl, scene_depth_view, &thick_view);
+        let comp_tex_bg = Self::build_comp_bg(
+            device,
+            &comp_tex_bgl,
+            scene_depth_view,
+            &thick_view,
+            &curl_lut_view,
+            &curl_repeat_sampler,
+            &sun_view,
+            &lin_sampler,
+            &fallback_shadow_view,
+            &fallback_shadow_sampler,
+        );
 
         Self {
             params: FluidSprayVolumeParams::default(),
+            device: device.clone(),
             full_size: [full_width.max(1), full_height.max(1)],
             half_size,
             uniform_buf,
-            particle_bg,
+            alive_indices_buffer: alive_indices_buffer.clone(),
+            billboards_buf,
+            indirect_buf,
+            prep_dispatch_buf,
+            in_indirect_mirror_buf,
+            prep_args_bgl,
+            prep_billboard_bg,
+            render_bg,
             splat_tex_bgl,
             comp_tex_bgl,
+            prep_args_pipeline,
+            prep_sun_pipeline,
+            prep_cam_pipeline,
             sun_pipeline,
             cam_pipeline,
             comp_pipeline,
+            comp_mv_pipeline,
             _sun_tex: sun_tex,
             sun_view,
             _thick_tex: thick_tex,
             thick_view,
+            _curl_lut_tex: curl_lut_tex,
+            curl_lut_view,
+            curl_repeat_sampler,
+            curl_lut_uploaded: AtomicBool::new(false),
             lin_sampler,
             _fallback_shadow_tex: fallback_shadow_tex,
             fallback_shadow_view,
@@ -937,6 +1693,8 @@ impl FluidSprayVolume {
             time_s: 0.0,
             splat_tex_bg,
             comp_tex_bg,
+            bg_cache: Mutex::new(VaporBindGroupCache::default()),
+            prev_view_proj: Mutex::new(None),
         }
     }
 
@@ -978,11 +1736,18 @@ impl FluidSprayVolume {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_comp_bg(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         scene_depth_view: &wgpu::TextureView,
         thick_view: &wgpu::TextureView,
+        curl_lut_view: &wgpu::TextureView,
+        curl_repeat_sampler: &wgpu::Sampler,
+        sun_view: &wgpu::TextureView,
+        lin_sampler: &wgpu::Sampler,
+        shadow_view: &wgpu::TextureView,
+        shadow_sampler: &wgpu::Sampler,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("fluid_spray_composite_tex_bg"),
@@ -995,6 +1760,30 @@ impl FluidSprayVolume {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::TextureView(thick_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(curl_lut_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(curl_repeat_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(sun_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(lin_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::Sampler(shadow_sampler),
                 },
             ],
         })
@@ -1046,18 +1835,40 @@ impl FluidSprayVolume {
         self.time_s = time_s;
     }
 
+    /// Explicitly override the previous frame's `view_proj` used for TAA/TSR motion vectors.
+    pub fn set_prev_view_proj(&self, prev_view_proj: Option<[[f32; 4]; 4]>) {
+        if let Ok(mut guard) = self.prev_view_proj.lock() {
+            *guard = prev_view_proj;
+        }
+    }
+
     fn rebuild_bind_groups(&mut self, device: &wgpu::Device, scene_depth_view: &wgpu::TextureView) {
+        let shadow_v = self.shadow_view.as_ref().unwrap_or(&self.fallback_shadow_view);
+        let shadow_s = self
+            .shadow_sampler
+            .as_ref()
+            .unwrap_or(&self.fallback_shadow_sampler);
         self.splat_tex_bg = Self::build_splat_bg(
             device,
             &self.splat_tex_bgl,
             scene_depth_view,
             &self.sun_view,
             &self.lin_sampler,
-            self.shadow_view.as_ref().unwrap_or(&self.fallback_shadow_view),
-            self.shadow_sampler.as_ref().unwrap_or(&self.fallback_shadow_sampler),
+            shadow_v,
+            shadow_s,
         );
-        self.comp_tex_bg =
-            Self::build_comp_bg(device, &self.comp_tex_bgl, scene_depth_view, &self.thick_view);
+        self.comp_tex_bg = Self::build_comp_bg(
+            device,
+            &self.comp_tex_bgl,
+            scene_depth_view,
+            &self.thick_view,
+            &self.curl_lut_view,
+            &self.curl_repeat_sampler,
+            &self.sun_view,
+            &self.lin_sampler,
+            shadow_v,
+            shadow_s,
+        );
     }
 
     /// Half-resolution camera thickness target size in texels.
@@ -1065,6 +1876,62 @@ impl FluidSprayVolume {
     #[must_use]
     pub const fn half_size(&self) -> [u32; 2] {
         self.half_size
+    }
+
+    /// Byte size of the precomputed tileable `32×32×32` `Rgba8Unorm` 3D curl LUT (`131,072` bytes).
+    #[inline]
+    #[must_use]
+    pub const fn curl_lut_bytes(&self) -> usize {
+        (SPRAY_CURL_LUT_DIM * SPRAY_CURL_LUT_DIM * SPRAY_CURL_LUT_DIM * 4) as usize
+    }
+
+    /// Indirect draw buffer written by `cs_vapor_prepare_sun_billboards` (`offset 0`)
+    /// and `cs_vapor_prepare_billboards` (`offset 16`).
+    #[inline]
+    #[must_use]
+    pub fn indirect_args_buffer(&self) -> &wgpu::Buffer {
+        &self.indirect_buf
+    }
+
+    /// Exact total GPU VRAM allocated by this [`FluidSprayVolume`] instance in bytes.
+    #[must_use]
+    pub fn allocated_vram_bytes(&self) -> usize {
+        let sun_bytes = (SPRAY_SUN_TARGET_SIZE * SPRAY_SUN_TARGET_SIZE * 8) as usize;
+        let thick_bytes = (self.half_size[0] * self.half_size[1] * 8) as usize;
+        let curl_bytes = self.curl_lut_bytes();
+        let fallback_shadow_bytes = 4usize;
+        let buf_bytes = (self.uniform_buf.size()
+            + self.billboards_buf.size()
+            + self.indirect_buf.size()
+            + self.prep_dispatch_buf.size()
+            + self.in_indirect_mirror_buf.size()) as usize;
+        sun_bytes + thick_bytes + curl_bytes + fallback_shadow_bytes + buf_bytes
+    }
+
+    /// Upload the deterministic `32×32×32` tileable 3D curl-noise LUT (`128 KB`) if not yet uploaded.
+    pub fn ensure_curl_lut_uploaded(&self, queue: &wgpu::Queue) {
+        if !self.curl_lut_uploaded.swap(true, Ordering::AcqRel) {
+            let bytes = generate_tileable_curl_lut_32();
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self._curl_lut_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(SPRAY_CURL_LUT_DIM * 4),
+                    rows_per_image: Some(SPRAY_CURL_LUT_DIM),
+                },
+                wgpu::Extent3d {
+                    width: SPRAY_CURL_LUT_DIM,
+                    height: SPRAY_CURL_LUT_DIM,
+                    depth_or_array_layers: SPRAY_CURL_LUT_DIM,
+                },
+            );
+        }
     }
 
     /// Pack the uniform block for `frame` (exposed for tests).
@@ -1083,6 +1950,7 @@ impl FluidSprayVolume {
             inv_view_proj: frame.inv_view_proj,
             sun_view_proj: frame.sun_view_proj,
             light_view_proj,
+            prev_view_proj: frame.view_proj,
             cam_right_shutter: [
                 frame.cam_right[0],
                 frame.cam_right[1],
@@ -1135,7 +2003,63 @@ impl FluidSprayVolume {
             kind_ext_a: [k[0], k[1], k[2], k[3]],
             kind_ext_b: [k[4], k[5], params.mist_radius_scale, params.drop_radius_scale],
             tune2: [params.depth_pull_radii.max(0.0), 0.0, 0.0, 0.0],
+            optics: [
+                params.rainbow_intensity.max(0.0),
+                params.glory_intensity.max(0.0),
+                params.sun_shaft_intensity.max(0.0),
+                1.0 / 60.0,
+            ],
         }
+    }
+
+    fn resolve_prev_view_proj(
+        &self,
+        frame: &FluidSprayVolumeFrame,
+        explicit: Option<[[f32; 4]; 4]>,
+    ) -> [[f32; 4]; 4] {
+        let mut guard = self.prev_view_proj.lock().unwrap_or_else(|e| e.into_inner());
+        let resolved = explicit.or(*guard).unwrap_or(frame.view_proj);
+        *guard = Some(frame.view_proj);
+        resolved
+    }
+
+    fn cached_prep_args_bind_group(&self, src_buf: &wgpu::Buffer) -> wgpu::BindGroup {
+        const MAX_CACHED: usize = 8;
+        let mut cache = self.bg_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, bg)) = cache.prep_args.iter().find(|(b, _)| b == src_buf) {
+            return bg.clone();
+        }
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fluid_spray_prep_args_bg"),
+            layout: &self.prep_args_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: src_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.alive_indices_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.billboards_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.indirect_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.prep_dispatch_buf.as_entire_binding(),
+                },
+            ],
+        });
+        if cache.prep_args.len() >= MAX_CACHED {
+            cache.prep_args.remove(0);
+        }
+        cache.prep_args.push((src_buf.clone(), bg.clone()));
+        bg
     }
 
     fn splat_pass(
@@ -1145,7 +2069,7 @@ impl FluidSprayVolume {
         view: &wgpu::TextureView,
         pipeline: &wgpu::RenderPipeline,
         tex_bg: Option<&wgpu::BindGroup>,
-        indirect_args_buffer: &wgpu::Buffer,
+        indirect_offset: u64,
     ) {
         let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(label),
@@ -1162,14 +2086,102 @@ impl FluidSprayVolume {
             ..Default::default()
         });
         rp.set_pipeline(pipeline);
-        rp.set_bind_group(0, &self.particle_bg, &[]);
+        rp.set_bind_group(0, &self.render_bg, &[]);
         if let Some(bg) = tex_bg {
             rp.set_bind_group(1, bg, &[]);
         }
-        rp.draw_indirect(indirect_args_buffer, 0);
+        rp.draw_indirect(&self.indirect_buf, indirect_offset);
     }
 
-    /// Record pass 1 (sun-view thickness) and pass 2 (half-res camera thickness).
+    fn encode_thickness_internal(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        indirect_args_buffer: &wgpu::Buffer,
+        frame: &FluidSprayVolumeFrame,
+        prev_view_proj: Option<[[f32; 4]; 4]>,
+        dt_s: f32,
+    ) {
+        self.ensure_curl_lut_uploaded(queue);
+
+        let mut uniforms = Self::pack_uniforms(
+            &self.params,
+            frame,
+            self.half_size,
+            self.full_size,
+            self.light_view_proj,
+            self.shadow_view.is_some(),
+        );
+        uniforms.prev_view_proj = self.resolve_prev_view_proj(frame, prev_view_proj);
+        uniforms.tune2[1] = self.time_s;
+        uniforms.optics[3] = dt_s.max(0.0);
+        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        let args_src = if indirect_args_buffer.usage().contains(wgpu::BufferUsages::STORAGE) {
+            indirect_args_buffer
+        } else {
+            if indirect_args_buffer.usage().contains(wgpu::BufferUsages::COPY_SRC) {
+                encoder.copy_buffer_to_buffer(
+                    indirect_args_buffer,
+                    0,
+                    &self.in_indirect_mirror_buf,
+                    0,
+                    16,
+                );
+            }
+            &self.in_indirect_mirror_buf
+        };
+        let prep_args_bg = self.cached_prep_args_bind_group(args_src);
+
+        // 1. 1-thread/particle compute prep for sun billboards + indirect args
+        {
+            let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Spray Prepare Sun Billboards"),
+                timestamp_writes: None,
+            });
+            cp.set_pipeline(&self.prep_args_pipeline);
+            cp.set_bind_group(0, &prep_args_bg, &[]);
+            cp.dispatch_workgroups(1, 1, 1);
+
+            cp.set_pipeline(&self.prep_sun_pipeline);
+            cp.set_bind_group(0, &self.prep_billboard_bg, &[]);
+            cp.dispatch_workgroups_indirect(&self.prep_dispatch_buf, 0);
+        }
+
+        // 2. Sun-view thickness splat pass
+        self.splat_pass(
+            encoder,
+            "Spray Sun Thickness",
+            &self.sun_view,
+            &self.sun_pipeline,
+            None,
+            SPRAY_SUN_INDIRECT_OFFSET,
+        );
+
+        // 3. 1-thread/particle compute prep + frustum cull + 1-tap shadow/sun_tau for camera billboards
+        {
+            let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Spray Prepare Camera Billboards"),
+                timestamp_writes: None,
+            });
+            cp.set_pipeline(&self.prep_cam_pipeline);
+            cp.set_bind_group(0, &self.prep_billboard_bg, &[]);
+            cp.set_bind_group(1, &self.splat_tex_bg, &[]);
+            cp.dispatch_workgroups_indirect(&self.prep_dispatch_buf, 0);
+        }
+
+        // 4. Half-res camera thickness splat pass (consuming pre-evaluated descriptors)
+        self.splat_pass(
+            encoder,
+            "Spray Camera Thickness",
+            &self.thick_view,
+            &self.cam_pipeline,
+            Some(&self.splat_tex_bg),
+            SPRAY_CAM_INDIRECT_OFFSET,
+        );
+    }
+
+    /// Record compute prep + pass 1 (sun-view thickness) + pass 2 (half-res camera thickness).
     ///
     /// `indirect_args_buffer` is `FluidParticlesGpu::indirect_args_buffer()` (6 vertices x alive
     /// count), so the alive count never touches the CPU.
@@ -1180,35 +2192,17 @@ impl FluidSprayVolume {
         indirect_args_buffer: &wgpu::Buffer,
         frame: &FluidSprayVolumeFrame,
     ) {
-        let mut uniforms = Self::pack_uniforms(
-            &self.params,
+        self.encode_thickness_internal(
+            queue,
+            encoder,
+            indirect_args_buffer,
             frame,
-            self.half_size,
-            self.full_size,
-            self.light_view_proj,
-            self.shadow_view.is_some(),
-        );
-        uniforms.tune2[1] = self.time_s;
-        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-        self.splat_pass(
-            encoder,
-            "Spray Sun Thickness",
-            &self.sun_view,
-            &self.sun_pipeline,
             None,
-            indirect_args_buffer,
-        );
-        self.splat_pass(
-            encoder,
-            "Spray Camera Thickness",
-            &self.thick_view,
-            &self.cam_pipeline,
-            Some(&self.splat_tex_bg),
-            indirect_args_buffer,
+            1.0 / 60.0,
         );
     }
 
-    /// Record pass 3: composite the lit volume over `hdr_view` (premultiplied blend).
+    /// Record pass 3: composite the lit volume + physical optics over `hdr_view` (premultiplied blend).
     pub fn encode_composite(&self, encoder: &mut wgpu::CommandEncoder, hdr_view: &wgpu::TextureView) {
         let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Spray Volume Composite"),
@@ -1225,12 +2219,50 @@ impl FluidSprayVolume {
             ..Default::default()
         });
         rp.set_pipeline(&self.comp_pipeline);
-        rp.set_bind_group(0, &self.particle_bg, &[]);
+        rp.set_bind_group(0, &self.render_bg, &[]);
         rp.set_bind_group(1, &self.comp_tex_bg, &[]);
         rp.draw(0..3, 0..1);
     }
 
-    /// Record all three passes. Call after the scene depth copy and before TAA / post.
+    /// Record pass 3 with 2nd MRT `Rg16Float` TAA/TSR motion-vector output for drifting mist plumes.
+    pub fn encode_composite_with_motion_vectors(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        hdr_view: &wgpu::TextureView,
+        motion_vectors_view: &wgpu::TextureView,
+    ) {
+        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Spray Volume Composite MV"),
+            color_attachments: &[
+                Some(wgpu::RenderPassColorAttachment {
+                    view: hdr_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: motion_vectors_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+            ],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        rp.set_pipeline(&self.comp_mv_pipeline);
+        rp.set_bind_group(0, &self.render_bg, &[]);
+        rp.set_bind_group(1, &self.comp_tex_bg, &[]);
+        rp.draw(0..3, 0..1);
+    }
+
+    /// Record all passes. Call after the scene depth copy and before TAA / post.
     pub fn encode(
         &self,
         queue: &wgpu::Queue,
@@ -1241,6 +2273,30 @@ impl FluidSprayVolume {
     ) {
         self.encode_thickness(queue, encoder, indirect_args_buffer, frame);
         self.encode_composite(encoder, hdr_view);
+    }
+
+    /// Record all passes including 2nd MRT `Rg16Float` TAA/TSR motion-vector output.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_pass_with_motion_vectors(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        indirect_args_buffer: &wgpu::Buffer,
+        frame: &FluidSprayVolumeFrame,
+        prev_view_proj: Option<[[f32; 4]; 4]>,
+        dt_s: f32,
+        hdr_view: &wgpu::TextureView,
+        motion_vectors_view: &wgpu::TextureView,
+    ) {
+        self.encode_thickness_internal(
+            queue,
+            encoder,
+            indirect_args_buffer,
+            frame,
+            prev_view_proj,
+            dt_s,
+        );
+        self.encode_composite_with_motion_vectors(encoder, hdr_view, motion_vectors_view);
     }
 }
 
@@ -1306,5 +2362,790 @@ mod tests {
         let tail = (12.0 * p.shutter_s).min(p.max_stretch_radii * radius);
         assert!(tail <= p.max_stretch_radii * radius + 1e-6);
         assert!(tail < 0.7, "tail {tail} m would read as a line");
+    }
+
+    fn create_test_device() -> (wgpu::Device, wgpu::Queue) {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .expect("wgpu adapter required");
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("fluid_spray_volume_test_device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
+        .expect("wgpu device required")
+    }
+
+    fn look_at_rh(eye: bevy_math::Vec3, target: bevy_math::Vec3, up: bevy_math::Vec3) -> bevy_math::Mat4 {
+        let f = (target - eye).normalize();
+        let s = f.cross(up).normalize();
+        let u = s.cross(f);
+        bevy_math::Mat4::from_cols(
+            bevy_math::Vec4::new(s.x, u.x, -f.x, 0.0),
+            bevy_math::Vec4::new(s.y, u.y, -f.y, 0.0),
+            bevy_math::Vec4::new(s.z, u.z, -f.z, 0.0),
+            bevy_math::Vec4::new(-s.dot(eye), -u.dot(eye), f.dot(eye), 1.0),
+        )
+    }
+
+    fn perspective_rh_wgpu(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> bevy_math::Mat4 {
+        let f = 1.0 / (fov_y_rad * 0.5).tan();
+        let inv_nf = 1.0 / (near - far);
+        bevy_math::Mat4::from_cols(
+            bevy_math::Vec4::new(f / aspect, 0.0, 0.0, 0.0),
+            bevy_math::Vec4::new(0.0, f, 0.0, 0.0),
+            bevy_math::Vec4::new(0.0, 0.0, far * inv_nf, -1.0),
+            bevy_math::Vec4::new(0.0, 0.0, near * far * inv_nf, 0.0),
+        )
+    }
+
+    fn ortho_rh_wgpu(
+        left: f32,
+        right: f32,
+        bottom: f32,
+        top: f32,
+        near: f32,
+        far: f32,
+    ) -> bevy_math::Mat4 {
+        let rml = right - left;
+        let tmb = top - bottom;
+        let fmn = far - near;
+        bevy_math::Mat4::from_cols(
+            bevy_math::Vec4::new(2.0 / rml, 0.0, 0.0, 0.0),
+            bevy_math::Vec4::new(0.0, 2.0 / tmb, 0.0, 0.0),
+            bevy_math::Vec4::new(0.0, 0.0, -1.0 / fmn, 0.0),
+            bevy_math::Vec4::new(
+                -(right + left) / rml,
+                -(top + bottom) / tmb,
+                -near / fmn,
+                1.0,
+            ),
+        )
+    }
+
+    fn build_mist_frame(
+        eye: bevy_math::Vec3,
+        target: bevy_math::Vec3,
+        sun_dir: [f32; 3],
+        plume_center: bevy_math::Vec3,
+        w: u32,
+        h: u32,
+    ) -> FluidSprayVolumeFrame {
+        let cam_fwd = (target - eye).normalize();
+        let cam_right = cam_fwd.cross(bevy_math::Vec3::Y).normalize();
+        let cam_up = cam_right.cross(cam_fwd).normalize();
+        let view = look_at_rh(eye, target, bevy_math::Vec3::Y);
+        let proj = perspective_rh_wgpu(55.0_f32.to_radians(), w as f32 / h as f32, 0.2, 200.0);
+        let vp = proj * view;
+
+        let s_dir = bevy_math::Vec3::from(sun_dir).normalize();
+        let sun_up = if s_dir.y.abs() > 0.95 {
+            bevy_math::Vec3::Z
+        } else {
+            bevy_math::Vec3::Y
+        };
+        let sun_eye = plume_center + s_dir * 40.0;
+        let sun_view = look_at_rh(sun_eye, plume_center, sun_up);
+        let sun_proj = ortho_rh_wgpu(-12.0, 12.0, -12.0, 12.0, 0.5, 80.0);
+        let sun_vp = sun_proj * sun_view;
+
+        FluidSprayVolumeFrame {
+            view_proj: vp.to_cols_array_2d(),
+            inv_view_proj: vp.inverse().to_cols_array_2d(),
+            sun_view_proj: sun_vp.to_cols_array_2d(),
+            sun_depth_range_m: 79.5,
+            cam_pos: eye.to_array(),
+            cam_right: cam_right.to_array(),
+            cam_up: cam_up.to_array(),
+            cam_forward: cam_fwd.to_array(),
+            sun_dir: s_dir.to_array(),
+            near: 0.2,
+            far: 200.0,
+        }
+    }
+
+    fn build_mist_plume_buffers(
+        device: &wgpu::Device,
+        center: bevy_math::Vec3,
+        count: usize,
+    ) -> (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer) {
+        use crate::particles::{FluidParticle, FluidParticleKind, GpuFluidIndirectArgs};
+        let mut particles = Vec::with_capacity(count);
+        let mut alive = Vec::with_capacity(count);
+        let cols = (count as f32).sqrt().ceil() as usize;
+        for i in 0..count {
+            let ix = i % cols;
+            let iy = i / cols;
+            let fx = (ix as f32 / cols.max(1) as f32 - 0.5) * 6.0;
+            let fy = (iy as f32 / cols.max(1) as f32 - 0.5) * 4.2;
+            let fz = (((i * 73) % 100) as f32 / 100.0 - 0.5) * 1.4;
+            let mut p = FluidParticle::new(
+                [center.x + fx, center.y + fy, center.z + fz],
+                [0.4, 2.2, 0.6],
+                1.25,
+                [0.95, 0.98, 1.0, 0.92],
+                FluidParticleKind::WaterfallMist,
+                0,
+                i as u32 + 1,
+                10.0,
+            );
+            p.pos_age[3] = 2.5; // mid-life smoothstep = 1.0
+            particles.push(p);
+            alive.push(i as u32);
+        }
+        let p_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("vapor_test_particles"),
+            contents: bytemuck::cast_slice(&particles),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let a_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("vapor_test_alive"),
+            contents: bytemuck::cast_slice(&alive),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let args = GpuFluidIndirectArgs {
+            vertex_count: 6,
+            instance_count: count as u32,
+            first_vertex: 0,
+            first_instance: 0,
+        };
+        let ind_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("vapor_test_indirect"),
+            contents: bytemuck::bytes_of(&args),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
+        });
+        (p_buf, a_buf, ind_buf)
+    }
+
+    fn make_tex_2d(
+        device: &wgpu::Device,
+        label: &str,
+        w: u32,
+        h: u32,
+        format: wgpu::TextureFormat,
+        extra_usage: wgpu::TextureUsages,
+    ) -> (wgpu::Texture, wgpu::TextureView) {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | extra_usage,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        (tex, view)
+    }
+
+    fn readback_rgba16f(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tex: &wgpu::Texture,
+        width: u32,
+        height: u32,
+    ) -> Vec<[f32; 4]> {
+        let unpadded_bpr = width * 8;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vapor_rgba16f_readback"),
+            size: u64::from(padded_bpr) * u64::from(height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([enc.finish()]);
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let view = slice.get_mapped_range().unwrap();
+        let mut out = vec![[0.0f32; 4]; (width * height) as usize];
+        for y in 0..height as usize {
+            let row_start = y * padded_bpr as usize;
+            let row_bytes = &view[row_start..row_start + unpadded_bpr as usize];
+            let row_u16: &[u16] = bytemuck::cast_slice(row_bytes);
+            for x in 0..width as usize {
+                out[y * width as usize + x] = [
+                    crate::error::f16_bits_to_f32(row_u16[x * 4]),
+                    crate::error::f16_bits_to_f32(row_u16[x * 4 + 1]),
+                    crate::error::f16_bits_to_f32(row_u16[x * 4 + 2]),
+                    crate::error::f16_bits_to_f32(row_u16[x * 4 + 3]),
+                ];
+            }
+        }
+        drop(view);
+        staging.unmap();
+        out
+    }
+
+    fn readback_rg16f(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tex: &wgpu::Texture,
+        width: u32,
+        height: u32,
+    ) -> Vec<[f32; 2]> {
+        let unpadded_bpr = width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vapor_rg16f_readback"),
+            size: u64::from(padded_bpr) * u64::from(height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([enc.finish()]);
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let view = slice.get_mapped_range().unwrap();
+        let mut out = vec![[0.0f32; 2]; (width * height) as usize];
+        for y in 0..height as usize {
+            let row_start = y * padded_bpr as usize;
+            let row_bytes = &view[row_start..row_start + unpadded_bpr as usize];
+            let row_u16: &[u16] = bytemuck::cast_slice(row_bytes);
+            for x in 0..width as usize {
+                out[y * width as usize + x] = [
+                    crate::error::f16_bits_to_f32(row_u16[x * 2]),
+                    crate::error::f16_bits_to_f32(row_u16[x * 2 + 1]),
+                ];
+            }
+        }
+        drop(view);
+        staging.unmap();
+        out
+    }
+
+    fn readback_indirect_counts(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        buf: &wgpu::Buffer,
+    ) -> (u32, u32) {
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vapor_indirect_readback"),
+            size: 48,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc.copy_buffer_to_buffer(buf, 0, &staging, 0, 48);
+        queue.submit([enc.finish()]);
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let view = slice.get_mapped_range().unwrap();
+        let words: &[u32] = bytemuck::cast_slice(&view);
+        let res = (words[1], words[5]); // (sun_instance_count, cam_instance_count)
+        drop(view);
+        staging.unmap();
+        res
+    }
+
+    #[test]
+    fn vapor_wave2b_curl_lut_frustum_cull_and_non_zero_mist() {
+        let (device, queue) = create_test_device();
+        let (w, h) = (320u32, 180u32);
+        let plume_center = bevy_math::Vec3::new(0.0, 2.0, -10.0);
+        let (p_buf, a_buf, ind_buf) = build_mist_plume_buffers(&device, plume_center, 512);
+        let (_depth_tex, depth_view) = make_tex_2d(
+            &device,
+            "vapor_cull_depth",
+            w,
+            h,
+            wgpu::TextureFormat::Depth32Float,
+            wgpu::TextureUsages::empty(),
+        );
+        let (hdr_tex, hdr_view) = make_tex_2d(
+            &device,
+            "vapor_cull_hdr",
+            w,
+            h,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureUsages::COPY_SRC,
+        );
+
+        // Verify deterministic 32x32x32 periodic curl LUT (128 KB).
+        let lut_bytes = generate_tileable_curl_lut_32();
+        assert_eq!(lut_bytes.len(), 32 * 32 * 32 * 4);
+        assert_eq!(lut_bytes.len(), 131_072);
+
+        let mut spray = FluidSprayVolume::new(
+            &device,
+            &p_buf,
+            &a_buf,
+            wgpu::TextureFormat::Rgba16Float,
+            w,
+            h,
+            &depth_view,
+        );
+        spray.set_time_s(1.25);
+        assert_eq!(spray.curl_lut_bytes(), 131_072);
+        assert!(spray.allocated_vram_bytes() > 2_000_000);
+
+        // 1. Camera looking directly at plume -> non-zero mist + camera billboards prepared.
+        let frame_front = build_mist_frame(
+            bevy_math::Vec3::new(0.0, 2.0, 0.0),
+            plume_center,
+            [0.35, 0.65, 0.67],
+            plume_center,
+            w,
+            h,
+        );
+        {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            {
+                let _c = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("vapor_clear_front"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &hdr_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+            }
+            spray.encode(&queue, &mut enc, &ind_buf, &frame_front, &hdr_view);
+            queue.submit([enc.finish()]);
+        }
+        let (sun_vis, cam_vis) = readback_indirect_counts(&device, &queue, spray.indirect_args_buffer());
+        assert_eq!(sun_vis, 512);
+        assert_eq!(cam_vis, 512);
+
+        let px_front = readback_rgba16f(&device, &queue, &hdr_tex, w, h);
+        let lit_px = px_front.iter().filter(|p| p[3] > 0.01).count();
+        assert!(lit_px > 5_000, "expected rich mist coverage, got {lit_px} px");
+
+        // 2. Turn camera 180° away (+Z) -> cs_vapor_prepare_billboards culls camera instances to 0!
+        let frame_away = build_mist_frame(
+            bevy_math::Vec3::new(0.0, 2.0, 0.0),
+            bevy_math::Vec3::new(0.0, 2.0, 10.0),
+            [0.35, 0.65, 0.67],
+            plume_center,
+            w,
+            h,
+        );
+        {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            spray.encode(&queue, &mut enc, &ind_buf, &frame_away, &hdr_view);
+            queue.submit([enc.finish()]);
+        }
+        let (_sun_away, cam_away) = readback_indirect_counts(&device, &queue, spray.indirect_args_buffer());
+        eprintln!(
+            "[WAVE2B VAPOR CULL/LUT] front=({sun_vis},{cam_vis}) lit_px={lit_px} away180_cam={cam_away} lut_bytes={}",
+            spray.curl_lut_bytes()
+        );
+        assert_eq!(cam_away, 0, "180° away camera must cull all mist billboards to 0");
+    }
+
+    #[test]
+    fn vapor_wave2b_physical_42deg_rainbow_and_mie_glory() {
+        let (device, queue) = create_test_device();
+        let (w, h) = (320u32, 180u32);
+        let plume_center = bevy_math::Vec3::new(0.0, 2.0, -10.0);
+        // Sunlit translucent waterfall mist plume (tau_col ~ 0.6..1.2 so sun_trans stays bright).
+        let (p_buf, a_buf, ind_buf) = {
+            use crate::particles::{FluidParticle, FluidParticleKind, GpuFluidIndirectArgs};
+            let count = 160usize;
+            let mut particles = Vec::with_capacity(count);
+            let mut alive = Vec::with_capacity(count);
+            let cols = 16usize;
+            for i in 0..count {
+                let ix = i % cols;
+                let iy = i / cols;
+                let fx = (ix as f32 / (cols - 1) as f32 - 0.5) * 6.5;
+                let fy = (iy as f32 / 9.0 - 0.5) * 4.0;
+                let fz = (((i * 73) % 100) as f32 / 100.0 - 0.5) * 0.8;
+                let mut p = FluidParticle::new(
+                    [plume_center.x + fx, plume_center.y + fy, plume_center.z + fz],
+                    [0.4, 2.2, 0.6],
+                    0.85,
+                    [0.95, 0.98, 1.0, 0.28],
+                    FluidParticleKind::WaterfallMist,
+                    0,
+                    i as u32 + 1,
+                    10.0,
+                );
+                p.pos_age[3] = 2.5;
+                particles.push(p);
+                alive.push(i as u32);
+            }
+            let p_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("rainbow_test_particles"),
+                contents: bytemuck::cast_slice(&particles),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            let a_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("rainbow_test_alive"),
+                contents: bytemuck::cast_slice(&alive),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            let args = GpuFluidIndirectArgs {
+                vertex_count: 6,
+                instance_count: count as u32,
+                first_vertex: 0,
+                first_instance: 0,
+            };
+            let ind_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("rainbow_test_indirect"),
+                contents: bytemuck::bytes_of(&args),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
+            });
+            (p_buf, a_buf, ind_buf)
+        };
+        let (_depth_tex, depth_view) = make_tex_2d(
+            &device,
+            "rainbow_depth",
+            w,
+            h,
+            wgpu::TextureFormat::Depth32Float,
+            wgpu::TextureUsages::empty(),
+        );
+        let (hdr_tex, hdr_view) = make_tex_2d(
+            &device,
+            "rainbow_hdr",
+            w,
+            h,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureUsages::COPY_SRC,
+        );
+
+        let mut spray = FluidSprayVolume::new(
+            &device,
+            &p_buf,
+            &a_buf,
+            wgpu::TextureFormat::Rgba16Float,
+            w,
+            h,
+            &depth_view,
+        );
+        spray.set_time_s(0.5);
+        spray.params.rainbow_intensity = 1.35;
+        spray.params.glory_intensity = 0.85;
+        spray.params.sun_shaft_intensity = 0.35;
+
+        let render_with_sun = |sun_dir: [f32; 3]| -> Vec<[f32; 4]> {
+            let frame = build_mist_frame(
+                bevy_math::Vec3::new(0.0, 2.0, 0.0),
+                plume_center,
+                sun_dir,
+                plume_center,
+                w,
+                h,
+            );
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            {
+                let _c = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("rainbow_clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &hdr_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+            }
+            spray.encode(&queue, &mut enc, &ind_buf, &frame, &hdr_view);
+            queue.submit([enc.finish()]);
+            readback_rgba16f(&device, &queue, &hdr_tex, w, h)
+        };
+
+        // 1. Exact anti-solar 42° geometry: sun over right shoulder at 42° from +Z.
+        // Across the mist plume, theta sweeps smoothly across 40.6° (B) .. 42.4° (R) and 51.6° (2nd bow)!
+        let ang42 = 42.0_f32.to_radians();
+        let px_42 = render_with_sun([ang42.sin(), 0.0, ang42.cos()]);
+        // 2. 90° off-axis geometry: theta ~ 90° -> rainbow & glory both drop to 0.
+        let px_90 = render_with_sun([1.0, 0.0, 0.0]);
+        // 3. Anti-solar Mie glory (theta < 6°): sun directly behind viewer (+Z).
+        let px_glory = render_with_sun([0.0, 0.0, 1.0]);
+
+        let analyze = |pixels: &[[f32; 4]]| -> (f32, f32, f32, f32, f32) {
+            let mut lums = Vec::new();
+            let mut max_rb_diff = 0.0f32;
+            let mut max_br_diff = 0.0f32;
+            for p in pixels {
+                if p[3] > 0.05 {
+                    let lum = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+                    lums.push(lum);
+                    max_rb_diff = max_rb_diff.max(p[0] - p[2]);
+                    max_br_diff = max_br_diff.max(p[2] - p[0]);
+                }
+            }
+            lums.sort_by(|a, b| a.total_cmp(b));
+            let mean = lums.iter().sum::<f32>() / lums.len().max(1) as f32;
+            let p95 = lums[(lums.len() * 95) / 100];
+            let max_l = *lums.last().unwrap_or(&0.0);
+            (mean, p95, max_l, max_rb_diff, max_br_diff)
+        };
+
+        let (mean_42, p95_42, max_42, rb_42, br_42) = analyze(&px_42);
+        let (mean_90, p95_90, max_90, rb_90, br_90) = analyze(&px_90);
+        let (mean_glory, p95_glory, _, _, _) = analyze(&px_glory);
+
+        eprintln!(
+            "[WAVE2B RAINBOW/GLORY] 42deg(mean={mean_42:.4}, p95={p95_42:.4}, max={max_42:.4}, R-B={rb_42:.4}, B-R={br_42:.4}) | 90deg(mean={mean_90:.4}, p95={p95_90:.4}, max={max_90:.4}, R-B={rb_90:.4}, B-R={br_90:.4}) | glory0deg(mean={mean_glory:.4}, p95={p95_glory:.4})"
+        );
+
+        assert!(
+            mean_42 > mean_90 * 1.20 && p95_42 > p95_90 * 1.45 && max_42 > max_90 * 1.65,
+            "42° primary bow must strongly boost luminance over 90° off-axis: mean=({mean_42:.4} vs {mean_90:.4}) p95=({p95_42:.4} vs {p95_90:.4}) max=({max_42:.4} vs {max_90:.4})"
+        );
+        assert!(
+            rb_42 > rb_90 * 10.0 && rb_42 > 0.20,
+            "42° rainbow must produce strong red dispersion peak: rb_42={rb_42:.4} vs rb_90={rb_90:.4}"
+        );
+        assert!(
+            br_42 > br_90 * 2.0 && br_42 > 0.08,
+            "40.6° inner rainbow arc must show strong blue/violet separation over 90° off-axis: br_42={br_42:.4} vs br_90={br_90:.4}"
+        );
+        assert!(
+            mean_glory > mean_90 * 1.15 && p95_glory > p95_90 * 1.30,
+            "anti-solar Mie glory (<6°) must boost luminance over 90° off-axis: mean=({mean_glory:.4} vs {mean_90:.4}) p95=({p95_glory:.4} vs {p95_90:.4})"
+        );
+    }
+
+    #[test]
+    fn vapor_wave2b_motion_vectors_rg16f_and_1280x720_metal_timing() {
+        let (device, queue) = create_test_device();
+        let (w, h) = (1280u32, 720u32);
+        let plume_center = bevy_math::Vec3::new(0.0, 2.0, -10.0);
+        let (p_buf, a_buf, ind_buf) = build_mist_plume_buffers(&device, plume_center, 4096);
+        let (_depth_tex, depth_view) = make_tex_2d(
+            &device,
+            "vapor_bench_depth",
+            w,
+            h,
+            wgpu::TextureFormat::Depth32Float,
+            wgpu::TextureUsages::empty(),
+        );
+        let (hdr_tex, hdr_view) = make_tex_2d(
+            &device,
+            "vapor_bench_hdr",
+            w,
+            h,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureUsages::COPY_SRC,
+        );
+        let (mv_tex, mv_view) = make_tex_2d(
+            &device,
+            "vapor_bench_mv",
+            w,
+            h,
+            SPRAY_MOTION_VECTOR_FORMAT,
+            wgpu::TextureUsages::COPY_SRC,
+        );
+
+        let mut spray = FluidSprayVolume::new(
+            &device,
+            &p_buf,
+            &a_buf,
+            wgpu::TextureFormat::Rgba16Float,
+            w,
+            h,
+            &depth_view,
+        );
+        spray.set_time_s(1.0);
+        let ang42 = 42.0_f32.to_radians();
+        let frame = build_mist_frame(
+            bevy_math::Vec3::new(0.0, 2.0, 0.0),
+            plume_center,
+            [ang42.sin(), 0.25, ang42.cos()],
+            plume_center,
+            w,
+            h,
+        );
+
+        {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            {
+                let _c = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("vapor_mv_clear"),
+                    color_attachments: &[
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &hdr_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &mv_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                    ],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+            }
+            spray.encode_pass_with_motion_vectors(
+                &queue,
+                &mut enc,
+                &ind_buf,
+                &frame,
+                Some(frame.view_proj),
+                1.0 / 60.0,
+                &hdr_view,
+                &mv_view,
+            );
+            queue.submit([enc.finish()]);
+        }
+
+        let hdr_px = readback_rgba16f(&device, &queue, &hdr_tex, w, h);
+        let mv_px = readback_rg16f(&device, &queue, &mv_tex, w, h);
+        let mut mv_non_zero = 0usize;
+        let mut bg_zero = 0usize;
+        for (hdr, mv) in hdr_px.iter().zip(mv_px.iter()) {
+            assert!(
+                mv[0].is_finite() && mv[1].is_finite(),
+                "non-finite vapor MV: {mv:?}"
+            );
+            let mag = (mv[0] * mv[0] + mv[1] * mv[1]).sqrt();
+            if hdr[3] > 0.05 && mag > 1e-4 {
+                mv_non_zero += 1;
+            } else if hdr[3] == 0.0 {
+                assert_eq!(*mv, [0.0, 0.0], "background pixel must remain 0 MV");
+                bg_zero += 1;
+            }
+        }
+        assert!(
+            mv_non_zero > 20_000,
+            "expected finite non-zero mist plume motion vectors, got {mv_non_zero}"
+        );
+        assert!(bg_zero > 100_000, "expected zero-MV background pixels");
+
+        // Warmup + 1280x720 Metal timing benchmark (4,096 mist packets: prep + sun + cam + curl3D/rainbow/shafts composite).
+        for _ in 0..8 {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            spray.encode(&queue, &mut enc, &ind_buf, &frame, &hdr_view);
+            queue.submit([enc.finish()]);
+        }
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+
+        let frames = 24u32;
+        let t0 = std::time::Instant::now();
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        for _ in 0..frames {
+            spray.encode(&queue, &mut enc, &ind_buf, &frame, &hdr_view);
+        }
+        queue.submit([enc.finish()]);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let ms_per_frame = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(frames);
+        eprintln!(
+            "[PERF WAVE2B VAPOR] FluidSprayVolume 1280×720 (4,096 packets, prep + 32³ Curl LUT + 42°/52° Bow + 4-Tap Shafts): {ms_per_frame:.3} ms/frame (VRAM={} bytes, CurlLUT={} bytes)",
+            spray.allocated_vram_bytes(),
+            spray.curl_lut_bytes()
+        );
+        assert!(
+            ms_per_frame < 4.0,
+            "FluidSprayVolume 1280x720 exceeded 4.0 ms ceiling: {ms_per_frame:.3} ms/frame"
+        );
     }
 }

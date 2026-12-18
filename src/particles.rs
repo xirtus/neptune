@@ -1455,8 +1455,6 @@ impl GpuLipAirUniforms {
     }
 }
 
-const AIR_FIELD_UNIFORM_BYTES: u64 =
-    (2 + (AIR_FIELD_GRID_DIM as u64) * (AIR_FIELD_GRID_DIM as u64)) * 16;
 const AIR_STORAGE_VEC4_LEN: usize =
     2 + (AIR_FIELD_GRID_DIM as usize) * (AIR_FIELD_GRID_DIM as usize) + 128;
 const SWE_SPAWN_TABLE_CAP: usize = 256;
@@ -1866,13 +1864,19 @@ fn cs_build_swe_spawn_table(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 }
+
+@compute @workgroup_size(1, 1, 1)
+fn cs_reset_swe_table() {
+    atomicStore(&swe_spawn_table.steep_count, 0u);
+    atomicStore(&swe_spawn_table.rapids_count, 0u);
+    swe_spawn_table.pad0 = 0u;
+    swe_spawn_table.pad1 = 0u;
+}
 "#;
 
-/// Complete Metal-safe WGSL compute shader for [`FluidParticlesGpu`].
-///
-/// Entry points: `cs_step_fluid_particles` (`@workgroup_size(64, 1, 1)`) and
-/// `cs_step_fluid_particles_fast`.
-pub const FLUID_PARTICLES_GPU_WGSL: &str = r#"
+macro_rules! fluid_particles_core_wgsl {
+    () => {
+        r#"
 struct FluidParticlesUniforms {
     counts: vec4<u32>,         // [particle_count, emitter_count, step_counter, flags]
     sim_params: vec4<f32>,     // [dt, elapsed_time_s, gravity, water_level_y]
@@ -1955,11 +1959,7 @@ struct AirFieldUniforms {
 @group(2) @binding(0) var<uniform> lip_air_u: LipAirUniforms;
 @group(2) @binding(1) var<storage, read> lip_segments: array<GpuLipSegment>;
 @group(2) @binding(2) var<storage, read> lip_count_buf: array<u32>;
-@group(2) @binding(3) var<uniform> air_u: AirFieldUniforms;
-
-var<workgroup> wg_alive_count: atomic<u32>;
-var<workgroup> wg_base_offset: u32;
-var<workgroup> wg_local_indices: array<u32, 64>;
+@group(2) @binding(3) var<storage, read> air_u: AirFieldUniforms;
 
 const KIND_MIST: u32 = 0u;
 const KIND_PLUNGE_SPRAY: u32 = 1u;
@@ -2676,7 +2676,10 @@ fn step_fluid_particle_cell(idx: u32, allow_swe: bool) -> bool {
             var kind = p.kind_seed.x;
             let e_idx = min(p.kind_seed.y, max(u.counts.y, 1u) - 1u);
             let particle_seed = p.kind_seed.z;
-            let mist_tier = rand01(wang_hash(particle_seed ^ 2769398195u));
+            var mist_tier = 0.0;
+            if (kind == KIND_MIST || p.pos_age.y <= water_y + 1.5) {
+                mist_tier = rand01(wang_hash(particle_seed ^ 2769398195u));
+            }
             var seed = wang_hash(particle_seed ^ (u.counts.z * 747796405u + idx) ^ u32(max(new_age, 0.0) * 1000.0));
             let age_norm = clamp(new_age / max_life_s, 0.0, 1.0);
             var aeration = f32((flags_life >> AERATION_SHIFT) & 255u) / 255.0;
@@ -3106,6 +3109,49 @@ fn step_fluid_particle_cell(idx: u32, allow_swe: bool) -> bool {
     }
     return alive_out;
 }
+"#
+    };
+}
+
+/// Complete portable Metal-safe WGSL compute shader for [`FluidParticlesGpu`].
+///
+/// Entry points: `cs_reset_fluid_indirect`, `cs_step_fluid_particles`,
+/// `cs_step_fluid_particles_fast`, and `cs_compact_alive_particles`.
+pub const FLUID_PARTICLES_GPU_WGSL: &str = concat!(
+    fluid_particles_core_wgsl!(),
+    r#"
+var<workgroup> wg_alive_count: atomic<u32>;
+var<workgroup> wg_base_offset: u32;
+var<workgroup> wg_local_indices: array<u32, 64>;
+
+@compute @workgroup_size(1, 1, 1)
+fn cs_reset_fluid_indirect() {
+    indirect.vertex_count = 6u;
+    atomicStore(&indirect.instance_count, 0u);
+    indirect.first_vertex = 0u;
+    indirect.first_instance = 0u;
+}
+
+fn compact_alive_portable(idx: u32, lid: u32, alive_out: bool) {
+    if (alive_out) {
+        let local_slot = atomicAdd(&wg_alive_count, 1u);
+        wg_local_indices[local_slot] = idx;
+    }
+    workgroupBarrier();
+
+    if (lid == 0u) {
+        let wg_count = atomicLoad(&wg_alive_count);
+        if (wg_count > 0u) {
+            wg_base_offset = atomicAdd(&indirect.instance_count, wg_count);
+        }
+    }
+    workgroupBarrier();
+
+    let wg_count = atomicLoad(&wg_alive_count);
+    if (lid < wg_count) {
+        alive_indices[wg_base_offset + lid] = wg_local_indices[lid];
+    }
+}
 
 @compute @workgroup_size(64, 1, 1)
 fn cs_step_fluid_particles(
@@ -3125,25 +3171,7 @@ fn cs_step_fluid_particles(
     if (idx < total) {
         alive_out = step_fluid_particle_cell(idx, true);
     }
-
-    if (alive_out) {
-        let local_slot = atomicAdd(&wg_alive_count, 1u);
-        wg_local_indices[local_slot] = idx;
-    }
-    workgroupBarrier();
-
-    if (lid == 0u) {
-        let wg_count = atomicLoad(&wg_alive_count);
-        if (wg_count > 0u) {
-            wg_base_offset = atomicAdd(&indirect.instance_count, wg_count);
-        }
-    }
-    workgroupBarrier();
-
-    let wg_count = atomicLoad(&wg_alive_count);
-    if (lid < wg_count) {
-        alive_indices[wg_base_offset + lid] = wg_local_indices[lid];
-    }
+    compact_alive_portable(idx, lid, alive_out);
 }
 
 @compute @workgroup_size(64, 1, 1)
@@ -3164,27 +3192,112 @@ fn cs_step_fluid_particles_fast(
     if (idx < total) {
         alive_out = step_fluid_particle_cell(idx, false);
     }
+    compact_alive_portable(idx, lid, alive_out);
+}
 
-    if (alive_out) {
-        let local_slot = atomicAdd(&wg_alive_count, 1u);
-        wg_local_indices[local_slot] = idx;
-    }
-    workgroupBarrier();
+@compute @workgroup_size(64, 1, 1)
+fn cs_compact_alive_particles(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let idx = gid.x;
+    let lid = lid_v.x;
+    let total = u.counts.x;
 
     if (lid == 0u) {
-        let wg_count = atomicLoad(&wg_alive_count);
-        if (wg_count > 0u) {
-            wg_base_offset = atomicAdd(&indirect.instance_count, wg_count);
-        }
+        atomicStore(&wg_alive_count, 0u);
     }
     workgroupBarrier();
 
-    let wg_count = atomicLoad(&wg_alive_count);
-    if (lid < wg_count) {
-        alive_indices[wg_base_offset + lid] = wg_local_indices[lid];
+    var alive_out = false;
+    if (idx < total) {
+        alive_out = (particles[idx].kind_seed.w & FLAG_ALIVE) != 0u;
+    }
+    compact_alive_portable(idx, lid, alive_out);
+}
+"#
+);
+
+/// Subgroup-accelerated WGSL compute shader for [`FluidParticlesGpu`] (`wgpu::Features::SUBGROUP`).
+///
+/// Uses `subgroupExclusiveAdd` + `subgroupBallot` + `subgroupBroadcastFirst` to compact alive
+/// particles with zero `var<workgroup>` allocations and zero `workgroupBarrier()` synchronizations.
+pub const FLUID_PARTICLES_SUBGROUP_WGSL: &str = concat!(
+    fluid_particles_core_wgsl!(),
+    r#"
+@compute @workgroup_size(1, 1, 1)
+fn cs_reset_fluid_indirect() {
+    indirect.vertex_count = 6u;
+    atomicStore(&indirect.instance_count, 0u);
+    indirect.first_vertex = 0u;
+    indirect.first_instance = 0u;
+}
+
+fn compact_alive_subgroup(idx: u32, alive_out: bool, sg_lid: u32, sg_size: u32) {
+    let alive_u = select(0u, 1u, alive_out);
+    let lane_off = subgroupExclusiveAdd(alive_u);
+    let ballot = subgroupBallot(alive_out);
+    let sg_count = select(
+        subgroupAdd(alive_u),
+        countOneBits(ballot.x),
+        sg_size <= 32u,
+    );
+    var sg_base = 0u;
+    if (sg_lid == 0u && sg_count > 0u) {
+        sg_base = atomicAdd(&indirect.instance_count, sg_count);
+    }
+    let base = subgroupBroadcastFirst(sg_base);
+    if (alive_out) {
+        alive_indices[base + lane_off] = idx;
     }
 }
-"#;
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_step_fluid_particles(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(subgroup_invocation_id) sg_lid: u32,
+    @builtin(subgroup_size) sg_size: u32,
+) {
+    let idx = gid.x;
+    let total = u.counts.x;
+    var alive_out = false;
+    if (idx < total) {
+        alive_out = step_fluid_particle_cell(idx, true);
+    }
+    compact_alive_subgroup(idx, alive_out, sg_lid, sg_size);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_step_fluid_particles_fast(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(subgroup_invocation_id) sg_lid: u32,
+    @builtin(subgroup_size) sg_size: u32,
+) {
+    let idx = gid.x;
+    let total = u.counts.x;
+    var alive_out = false;
+    if (idx < total) {
+        alive_out = step_fluid_particle_cell(idx, false);
+    }
+    compact_alive_subgroup(idx, alive_out, sg_lid, sg_size);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_compact_alive_particles(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(subgroup_invocation_id) sg_lid: u32,
+    @builtin(subgroup_size) sg_size: u32,
+) {
+    let idx = gid.x;
+    let total = u.counts.x;
+    var alive_out = false;
+    if (idx < total) {
+        alive_out = (particles[idx].kind_seed.w & FLAG_ALIVE) != 0u;
+    }
+    compact_alive_subgroup(idx, alive_out, sg_lid, sg_size);
+}
+"#
+);
 
 // ============================================================================
 // 4. WGSL Indirect Billboard Render Shader & Pipeline (`FluidParticlesRenderPass`)
@@ -4797,10 +4910,12 @@ pub struct FluidParticlesGpu {
     particle_buf: wgpu::Buffer,
     emitter_buf: wgpu::Buffer,
     indirect_buf: wgpu::Buffer,
-    indirect_clear_buf: wgpu::Buffer,
     alive_indices_buf: wgpu::Buffer,
+    has_subgroups: bool,
+    reset_indirect_pipeline: wgpu::ComputePipeline,
     compute_pipeline: wgpu::ComputePipeline,
     compute_pipeline_fast: wgpu::ComputePipeline,
+    compact_alive_pipeline: wgpu::ComputePipeline,
     bind_group: wgpu::BindGroup,
     swe_bgl: wgpu::BindGroupLayout,
     swe_table_bgl: wgpu::BindGroupLayout,
@@ -4808,9 +4923,9 @@ pub struct FluidParticlesGpu {
     dummy_swe_vel_buf: wgpu::Buffer,
     dummy_swe_ground_buf: wgpu::Buffer,
     swe_spawn_table_buf: wgpu::Buffer,
-    swe_table_clear_buf: wgpu::Buffer,
     swe_bind_group: wgpu::BindGroup,
     swe_table_bind_group: wgpu::BindGroup,
+    swe_table_reset_pipeline: wgpu::ComputePipeline,
     swe_table_pipeline: wgpu::ComputePipeline,
     swe_field_desc: Option<SweSplashFieldDesc>,
     lip_step_bgl: wgpu::BindGroupLayout,
@@ -4819,7 +4934,6 @@ pub struct FluidParticlesGpu {
     owned_lip_segments_buf: wgpu::Buffer,
     owned_lip_count_buf: wgpu::Buffer,
     air_field_buf: wgpu::Buffer,
-    air_uniform_buf: wgpu::Buffer,
     lip_step_bind_group: wgpu::BindGroup,
     air_bind_group: wgpu::BindGroup,
     air_prepare_pipeline: wgpu::ComputePipeline,
@@ -4891,21 +5005,26 @@ impl FluidParticlesGpu {
                 | wgpu::BufferUsages::COPY_DST,
         });
 
-        let indirect_clear_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("fluid_particles_indirect_clear"),
-            contents: bytemuck::bytes_of(&cleared_indirect),
-            usage: wgpu::BufferUsages::COPY_SRC,
-        });
-
         let alive_indices_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("fluid_particles_alive_indices"),
             contents: bytemuck::cast_slice(&zero_indices),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         });
 
+        // Probe device subgroup capability directly (matches NeptuneCapabilities::has_subgroups).
+        let has_subgroups = device.features().contains(wgpu::Features::SUBGROUP);
+        let shader_src = if has_subgroups {
+            FLUID_PARTICLES_SUBGROUP_WGSL
+        } else {
+            FLUID_PARTICLES_GPU_WGSL
+        };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("fluid_particles_gpu_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(FLUID_PARTICLES_GPU_WGSL.into()),
+            label: Some(if has_subgroups {
+                "fluid_particles_subgroup_wgsl"
+            } else {
+                "fluid_particles_gpu_wgsl"
+            }),
+            source: wgpu::ShaderSource::Wgsl(shader_src.into()),
         });
         let air_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("fluid_air_field_wgsl"),
@@ -4954,7 +5073,7 @@ impl FluidParticlesGpu {
                 bgl_uniform(0),
                 bgl_storage(1, true),
                 bgl_storage(2, true),
-                bgl_uniform(3),
+                bgl_storage(3, true),
             ],
         });
 
@@ -4987,12 +5106,25 @@ impl FluidParticlesGpu {
                 immediate_size: 0,
             });
 
+        let compute_opts = wgpu::PipelineCompilationOptions {
+            zero_initialize_workgroup_memory: false,
+            ..Default::default()
+        };
+        let reset_indirect_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("cs_reset_fluid_indirect"),
+                layout: Some(&pipeline_layout),
+                module: &shader,
+                entry_point: Some("cs_reset_fluid_indirect"),
+                compilation_options: compute_opts.clone(),
+                cache: None,
+            });
         let compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("cs_step_fluid_particles"),
             layout: Some(&pipeline_layout),
             module: &shader,
             entry_point: Some("cs_step_fluid_particles"),
-            compilation_options: Default::default(),
+            compilation_options: compute_opts.clone(),
             cache: None,
         });
         let compute_pipeline_fast = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -5000,15 +5132,24 @@ impl FluidParticlesGpu {
             layout: Some(&pipeline_layout),
             module: &shader,
             entry_point: Some("cs_step_fluid_particles_fast"),
-            compilation_options: Default::default(),
+            compilation_options: compute_opts.clone(),
             cache: None,
         });
+        let compact_alive_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("cs_compact_alive_particles"),
+                layout: Some(&pipeline_layout),
+                module: &shader,
+                entry_point: Some("cs_compact_alive_particles"),
+                compilation_options: compute_opts.clone(),
+                cache: None,
+            });
         let air_prepare_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("cs_prepare_air_field"),
             layout: Some(&air_pipeline_layout),
             module: &air_shader,
             entry_point: Some("cs_prepare_air_field"),
-            compilation_options: Default::default(),
+            compilation_options: compute_opts.clone(),
             cache: None,
         });
         let air_update_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -5016,15 +5157,24 @@ impl FluidParticlesGpu {
             layout: Some(&air_pipeline_layout),
             module: &air_shader,
             entry_point: Some("cs_update_air_field"),
-            compilation_options: Default::default(),
+            compilation_options: compute_opts.clone(),
             cache: None,
         });
+        let swe_table_reset_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("cs_reset_swe_table"),
+                layout: Some(&swe_table_pipeline_layout),
+                module: &swe_table_shader,
+                entry_point: Some("cs_reset_swe_table"),
+                compilation_options: compute_opts.clone(),
+                cache: None,
+            });
         let swe_table_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("cs_build_swe_spawn_table"),
             layout: Some(&swe_table_pipeline_layout),
             module: &swe_table_shader,
             entry_point: Some("cs_build_swe_spawn_table"),
-            compilation_options: Default::default(),
+            compilation_options: compute_opts,
             cache: None,
         });
 
@@ -5078,11 +5228,6 @@ impl FluidParticlesGpu {
             size: SWE_SPAWN_TABLE_BYTES,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-        let swe_table_clear_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("fluid_particles_swe_table_clear"),
-            contents: bytemuck::cast_slice(&[0_u32; 4]),
-            usage: wgpu::BufferUsages::COPY_SRC,
         });
         let swe_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("fluid_particles_swe_bg"),
@@ -5157,12 +5302,6 @@ impl FluidParticlesGpu {
             contents: bytemuck::cast_slice(&zero_air_storage),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         });
-        let zero_air_uniform = vec![0_u8; AIR_FIELD_UNIFORM_BYTES as usize];
-        let air_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("fluid_particles_air_uniform"),
-            contents: &zero_air_uniform,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
         let lip_step_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("fluid_particles_lip_step_bg"),
             layout: &lip_step_bgl,
@@ -5181,7 +5320,7 @@ impl FluidParticlesGpu {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: air_uniform_buf.as_entire_binding(),
+                    resource: air_field_buf.as_entire_binding(),
                 },
             ],
         });
@@ -5232,10 +5371,12 @@ impl FluidParticlesGpu {
             particle_buf,
             emitter_buf,
             indirect_buf,
-            indirect_clear_buf,
             alive_indices_buf,
+            has_subgroups,
+            reset_indirect_pipeline,
             compute_pipeline,
             compute_pipeline_fast,
+            compact_alive_pipeline,
             bind_group,
             swe_bgl,
             swe_table_bgl,
@@ -5243,9 +5384,9 @@ impl FluidParticlesGpu {
             dummy_swe_vel_buf,
             dummy_swe_ground_buf,
             swe_spawn_table_buf,
-            swe_table_clear_buf,
             swe_bind_group,
             swe_table_bind_group,
+            swe_table_reset_pipeline,
             swe_table_pipeline,
             swe_field_desc: None,
             lip_step_bgl,
@@ -5254,7 +5395,6 @@ impl FluidParticlesGpu {
             owned_lip_segments_buf,
             owned_lip_count_buf,
             air_field_buf,
-            air_uniform_buf,
             lip_step_bind_group,
             air_bind_group,
             air_prepare_pipeline,
@@ -5697,7 +5837,7 @@ impl FluidParticlesGpu {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: self.air_uniform_buf.as_entire_binding(),
+                    resource: self.air_field_buf.as_entire_binding(),
                 },
             ],
         });
@@ -5761,7 +5901,7 @@ impl FluidParticlesGpu {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: self.air_uniform_buf.as_entire_binding(),
+                    resource: self.air_field_buf.as_entire_binding(),
                 },
             ],
         });
@@ -5892,77 +6032,102 @@ impl FluidParticlesGpu {
         queue.write_buffer(&self.particle_buf, 0, bytemuck::cast_slice(particles));
     }
 
-    /// Encode one `cs_step_fluid_particles` dispatch (and indirect counter reset) into `encoder`.
-    ///
-    /// Callers should write uniforms beforehand via [`Self::upload_uniforms`].
-    pub fn encode_step(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        if self.air_field_dirty {
-            {
-                let mut air_prep = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("fluid_particles_air_prepare_pass"),
-                    timestamp_writes: None,
-                });
-                air_prep.set_pipeline(&self.air_prepare_pipeline);
-                air_prep.set_bind_group(0, &self.air_bind_group, &[]);
-                air_prep.dispatch_workgroups(1, 1, 1);
-            }
-            {
-                let mut air_upd = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("fluid_particles_air_update_pass"),
-                    timestamp_writes: None,
-                });
-                air_upd.set_pipeline(&self.air_update_pipeline);
-                air_upd.set_bind_group(0, &self.air_bind_group, &[]);
-                let air_wg = AIR_FIELD_GRID_DIM.div_ceil(8);
-                air_upd.dispatch_workgroups(air_wg, air_wg, 1);
-            }
-            encoder.copy_buffer_to_buffer(
-                &self.air_field_buf,
-                0,
-                &self.air_uniform_buf,
-                0,
-                AIR_FIELD_UNIFORM_BYTES,
-            );
-            self.air_field_dirty = false;
-        }
-        if self.swe_field_desc.is_some() {
-            encoder.copy_buffer_to_buffer(
-                &self.swe_table_clear_buf,
-                0,
-                &self.swe_spawn_table_buf,
-                0,
-                16,
-            );
-            let mut table_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("fluid_particles_swe_spawn_table_pass"),
-                timestamp_writes: None,
-            });
-            table_pass.set_pipeline(&self.swe_table_pipeline);
-            table_pass.set_bind_group(0, &self.swe_table_bind_group, &[]);
-            table_pass.dispatch_workgroups(4, 1, 1);
-        }
-        encoder.copy_buffer_to_buffer(&self.indirect_clear_buf, 0, &self.indirect_buf, 0, 16);
+    /// Whether this solver uses hardware subgroup/SIMD intrinsics (`wgpu::Features::SUBGROUP`)
+    /// for alive-particle compaction instead of the portable workgroup-memory fallback.
+    #[inline]
+    #[must_use]
+    pub const fn uses_subgroups(&self) -> bool {
+        self.has_subgroups
+    }
+
+    /// Exact persistent GPU VRAM allocated by this [`FluidParticlesGpu`] compute solver in bytes.
+    #[must_use]
+    pub fn allocated_vram_bytes(&self) -> usize {
+        (self.uniform_buf.size()
+            + self.particle_buf.size()
+            + self.emitter_buf.size()
+            + self.indirect_buf.size()
+            + self.alive_indices_buf.size()
+            + self.swe_uniform_buf.size()
+            + self.dummy_swe_vel_buf.size()
+            + self.dummy_swe_ground_buf.size()
+            + self.swe_spawn_table_buf.size()
+            + self.lip_air_uniform_buf.size()
+            + self.owned_lip_segments_buf.size()
+            + self.owned_lip_count_buf.size()
+            + self.air_field_buf.size()) as usize
+    }
+
+    /// Encode standalone alive-particle index compaction (`cs_compact_alive_particles`) into `encoder`.
+    pub fn encode_compact_alive(&self, encoder: &mut wgpu::CommandEncoder) {
         let wg_x = self
             .config
             .particle_count
             .div_ceil(FLUID_PARTICLE_WORKGROUP_SIZE);
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("fluid_particles_step_pass"),
-                timestamp_writes: None,
-            });
-            let pipeline = if self.swe_field_desc.is_some() {
-                &self.compute_pipeline
-            } else {
-                &self.compute_pipeline_fast
-            };
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.set_bind_group(1, &self.swe_bind_group, &[]);
-            pass.set_bind_group(2, &self.lip_step_bind_group, &[]);
-            pass.dispatch_workgroups(wg_x, 1, 1);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("fluid_particles_compact_alive_pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.compact_alive_pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(1, &self.swe_bind_group, &[]);
+        pass.set_bind_group(2, &self.lip_step_bind_group, &[]);
+        pass.set_pipeline(&self.reset_indirect_pipeline);
+        pass.dispatch_workgroups(1, 1, 1);
+        pass.set_pipeline(&self.compact_alive_pipeline);
+        pass.dispatch_workgroups(wg_x, 1, 1);
+    }
+
+    fn encode_step_into_pass(&mut self, pass: &mut wgpu::ComputePass<'_>) {
+        if self.air_field_dirty {
+            pass.set_pipeline(&self.air_prepare_pipeline);
+            pass.set_bind_group(0, &self.air_bind_group, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+
+            pass.set_pipeline(&self.air_update_pipeline);
+            pass.set_bind_group(0, &self.air_bind_group, &[]);
+            let air_wg = AIR_FIELD_GRID_DIM.div_ceil(8);
+            pass.dispatch_workgroups(air_wg, air_wg, 1);
+            self.air_field_dirty = false;
         }
+        if self.swe_field_desc.is_some() {
+            pass.set_pipeline(&self.swe_table_reset_pipeline);
+            pass.set_bind_group(0, &self.swe_table_bind_group, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+
+            pass.set_pipeline(&self.swe_table_pipeline);
+            pass.set_bind_group(0, &self.swe_table_bind_group, &[]);
+            pass.dispatch_workgroups(4, 1, 1);
+        }
+        let wg_x = self
+            .config
+            .particle_count
+            .div_ceil(FLUID_PARTICLE_WORKGROUP_SIZE);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(1, &self.swe_bind_group, &[]);
+        pass.set_bind_group(2, &self.lip_step_bind_group, &[]);
+        pass.set_pipeline(&self.reset_indirect_pipeline);
+        pass.dispatch_workgroups(1, 1, 1);
+
+        let pipeline = if self.swe_field_desc.is_some() {
+            &self.compute_pipeline
+        } else {
+            &self.compute_pipeline_fast
+        };
+        pass.set_pipeline(pipeline);
+        pass.dispatch_workgroups(wg_x, 1, 1);
         self.step_counter = self.step_counter.wrapping_add(1);
+    }
+
+    /// Encode one `cs_step_fluid_particles` dispatch (and indirect counter reset) inside a single `ComputePass`.
+    ///
+    /// Callers should write uniforms beforehand via [`Self::upload_uniforms`].
+    pub fn encode_step(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("fluid_particles_step_pass"),
+            timestamp_writes: None,
+        });
+        self.encode_step_into_pass(&mut pass);
     }
 
     /// Upload current configuration uniforms for timestep `dt`.
@@ -5999,7 +6164,8 @@ impl FluidParticlesGpu {
         queue.submit(Some(encoder.finish()));
     }
 
-    /// Execute `substeps` consecutive compute steps of `sub_dt` seconds in a single GPU submission.
+    /// Execute `substeps` consecutive compute steps of `sub_dt` seconds in a single GPU submission
+    /// inside one fused `ComputePass` (eliminating Blit/Compute encoder transitions).
     pub fn step_substeps(
         &mut self,
         device: &wgpu::Device,
@@ -6031,8 +6197,14 @@ impl FluidParticlesGpu {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("fluid_particles_substeps_encoder"),
         });
-        for _ in 0..substeps {
-            self.encode_step(&mut encoder);
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("fluid_particles_substeps_pass"),
+                timestamp_writes: None,
+            });
+            for _ in 0..substeps {
+                self.encode_step_into_pass(&mut pass);
+            }
         }
         queue.submit(Some(encoder.finish()));
     }
@@ -6233,59 +6405,79 @@ mod tests {
             return;
         };
 
+        let no_zero_init = wgpu::PipelineCompilationOptions {
+            zero_initialize_workgroup_memory: false,
+            ..Default::default()
+        };
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("validate_fluid_particles_gpu_wgsl"),
             source: wgpu::ShaderSource::Wgsl(FLUID_PARTICLES_GPU_WGSL.into()),
         });
-        let _pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("cs_step_fluid_particles"),
-            layout: None,
-            module: &sm,
-            entry_point: Some("cs_step_fluid_particles"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let _pipe_fast = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("cs_step_fluid_particles_fast"),
-            layout: None,
-            module: &sm,
-            entry_point: Some("cs_step_fluid_particles_fast"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        for entry in [
+            "cs_reset_fluid_indirect",
+            "cs_step_fluid_particles",
+            "cs_step_fluid_particles_fast",
+            "cs_compact_alive_particles",
+        ] {
+            let _pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: None,
+                module: &sm,
+                entry_point: Some(entry),
+                compilation_options: no_zero_init.clone(),
+                cache: None,
+            });
+        }
+        if device.features().contains(wgpu::Features::SUBGROUP) {
+            let sg_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("validate_fluid_particles_subgroup_wgsl"),
+                source: wgpu::ShaderSource::Wgsl(FLUID_PARTICLES_SUBGROUP_WGSL.into()),
+            });
+            for entry in [
+                "cs_reset_fluid_indirect",
+                "cs_step_fluid_particles",
+                "cs_step_fluid_particles_fast",
+                "cs_compact_alive_particles",
+            ] {
+                let _pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(entry),
+                    layout: None,
+                    module: &sg_sm,
+                    entry_point: Some(entry),
+                    compilation_options: no_zero_init.clone(),
+                    cache: None,
+                });
+            }
+        }
         let air_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("validate_fluid_air_field_wgsl"),
             source: wgpu::ShaderSource::Wgsl(FLUID_AIR_FIELD_WGSL.into()),
         });
-        let _air_prep = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("cs_prepare_air_field"),
-            layout: None,
-            module: &air_sm,
-            entry_point: Some("cs_prepare_air_field"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let _air_upd = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("cs_update_air_field"),
-            layout: None,
-            module: &air_sm,
-            entry_point: Some("cs_update_air_field"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        for entry in ["cs_prepare_air_field", "cs_update_air_field"] {
+            let _pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: None,
+                module: &air_sm,
+                entry_point: Some(entry),
+                compilation_options: no_zero_init.clone(),
+                cache: None,
+            });
+        }
         let swe_tbl_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("validate_fluid_swe_spawn_table_wgsl"),
             source: wgpu::ShaderSource::Wgsl(FLUID_SWE_SPAWN_TABLE_WGSL.into()),
         });
-        let _swe_tbl = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("cs_build_swe_spawn_table"),
-            layout: None,
-            module: &swe_tbl_sm,
-            entry_point: Some("cs_build_swe_spawn_table"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        for entry in ["cs_reset_swe_table", "cs_build_swe_spawn_table"] {
+            let _pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: None,
+                module: &swe_tbl_sm,
+                entry_point: Some(entry),
+                compilation_options: no_zero_init.clone(),
+                cache: None,
+            });
+        }
         let solver = FluidParticlesGpu::new_waterfall_and_surf_preset(device, 64)
             .with_render_pipeline(
                 device,
@@ -8794,6 +8986,146 @@ mod tests {
         println!(
             "32x32 Entrained-Air Downdraft verified: col_vy={min_vy:.2} m/s | radial_flare={max_flare:.2} m/s | mist_spread={:.2} m | mean_y={mean_y:.2} m",
             after_stats.mist_radial_spread_m
+        );
+    }
+
+    #[test]
+    fn live_metal_subgroup_and_portable_fallback_compaction() {
+        let _gpu_guard = METAL_GPU_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let device_wrap = WgpuRenderDevice::new_or_fallback();
+        let Some((sg_device, sg_queue)) = device_wrap.device().zip(device_wrap.queue()) else {
+            if cfg!(target_os = "macos") {
+                panic!("macOS Metal adapter must execute subgroup vs fallback compaction test");
+            }
+            return;
+        };
+
+        // Construct an explicit Features::empty() device to force the portable WGSL fallback path.
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .expect("wgpu adapter required");
+        let (fb_device, fb_queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("fluid_particles_fallback_features_empty"),
+            required_features: wgpu::Features::empty(),
+            required_limits: adapter.limits(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
+        .expect("fallback Features::empty() device required");
+
+        // Non-multiple-of-64 count with alternating sparse alive/dead pattern across workgroups
+        let total_count = 1003_u32;
+        let mut pool = Vec::with_capacity(total_count as usize);
+        let mut expected_alive = Vec::new();
+        for i in 0..total_count {
+            let alive = (i % 3 != 0) && ((i / 32) % 5 != 2);
+            let mut p = FluidParticle::new(
+                [0.0, 5.0 + (i as f32) * 0.01, 0.0],
+                [0.2, -1.0, 0.0],
+                0.15,
+                [0.95, 0.98, 1.0, 0.40],
+                FluidParticleKind::PlungeSpray,
+                0,
+                i + 1,
+                3.0,
+            );
+            if !alive {
+                p.kind_seed[3] &= !(1_u32 << 17);
+            } else {
+                expected_alive.push(i);
+            }
+            pool.push(p);
+        }
+
+        let read_alive_indices = |dev: &wgpu::Device, q: &wgpu::Queue, solver: &FluidParticlesGpu, n: usize| -> Vec<u32> {
+            let byte_len = (n * 4) as u64;
+            let staging = dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("compact_alive_staging"),
+                size: byte_len,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            enc.copy_buffer_to_buffer(solver.alive_indices_buffer(), 0, &staging, 0, byte_len);
+            q.submit(Some(enc.finish()));
+            let raw = read_mapped_bytes(dev, &staging, byte_len as usize).expect("readback alive_indices");
+            raw.chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+
+        let cfg = FluidParticlesConfig {
+            particle_count: total_count,
+            respawn_enabled: false,
+            ..FluidParticlesConfig::default()
+        };
+
+        // 1. Subgroup-accelerated path (when supported by hardware adapter — true on Apple M5 Metal)
+        let scope_sg = sg_device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut solver_sg = FluidParticlesGpu::new(sg_device, cfg, &[]);
+        if cfg!(target_os = "macos") {
+            assert!(
+                solver_sg.uses_subgroups(),
+                "Apple Silicon Metal must enable wgpu::Features::SUBGROUP compaction path"
+            );
+        }
+        solver_sg.upload_particles(sg_queue, &pool);
+        solver_sg.upload_uniforms(sg_queue, 1.0 / 60.0);
+        let mut enc_sg = sg_device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        solver_sg.encode_compact_alive(&mut enc_sg);
+        sg_queue.submit(Some(enc_sg.finish()));
+        let sg_indirect = solver_sg.readback_indirect_args(sg_device, sg_queue).expect("sg indirect");
+        let mut sg_indices = read_alive_indices(sg_device, sg_queue, &solver_sg, sg_indirect.instance_count as usize);
+        sg_indices.sort_unstable();
+        solver_sg.step_substeps(sg_device, sg_queue, 1.0 / 60.0, 4);
+        let sg_after_step = solver_sg.readback_indirect_args(sg_device, sg_queue).expect("sg step indirect");
+        if let Some(err) = pollster::block_on(scope_sg.pop()) {
+            panic!("subgroup WGSL validation failed: {err}");
+        }
+
+        // 2. Portable Features::empty() fallback path
+        let scope_fb = fb_device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut solver_fb = FluidParticlesGpu::new(&fb_device, cfg, &[]);
+        assert!(
+            !solver_fb.uses_subgroups(),
+            "Features::empty() device must select portable workgroup-memory compaction fallback"
+        );
+        solver_fb.upload_particles(&fb_queue, &pool);
+        solver_fb.upload_uniforms(&fb_queue, 1.0 / 60.0);
+        let mut enc_fb = fb_device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        solver_fb.encode_compact_alive(&mut enc_fb);
+        fb_queue.submit(Some(enc_fb.finish()));
+        let fb_indirect = solver_fb.readback_indirect_args(&fb_device, &fb_queue).expect("fb indirect");
+        let mut fb_indices = read_alive_indices(&fb_device, &fb_queue, &solver_fb, fb_indirect.instance_count as usize);
+        fb_indices.sort_unstable();
+        solver_fb.step_substeps(&fb_device, &fb_queue, 1.0 / 60.0, 4);
+        let fb_after_step = solver_fb.readback_indirect_args(&fb_device, &fb_queue).expect("fb step indirect");
+        if let Some(err) = pollster::block_on(scope_fb.pop()) {
+            panic!("portable fallback WGSL validation failed: {err}");
+        }
+
+        assert_eq!(sg_indirect.vertex_count, 6);
+        assert_eq!(fb_indirect.vertex_count, 6);
+        assert_eq!(sg_indirect.instance_count as usize, expected_alive.len());
+        assert_eq!(fb_indirect.instance_count as usize, expected_alive.len());
+        assert_eq!(sg_indices, expected_alive, "subgroup compaction mismatch");
+        assert_eq!(fb_indices, expected_alive, "portable fallback compaction mismatch");
+        assert_eq!(sg_after_step.instance_count, fb_after_step.instance_count);
+        println!(
+            "Subgroup vs Portable Compaction verified: alive={}/{} | uses_subgroups(default={}, fallback={}) | vram={} B",
+            expected_alive.len(),
+            total_count,
+            solver_sg.uses_subgroups(),
+            solver_fb.uses_subgroups(),
+            solver_sg.allocated_vram_bytes(),
         );
     }
 }

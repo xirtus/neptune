@@ -47,6 +47,15 @@ pub const SSFR_THICKNESS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16F
 /// Hardware Z-test depth format (`Depth32Float`).
 pub const SSFR_HARDWARE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
+/// Per-pixel TAA/TSR screen-space motion vector texture format (`Rg16Float`, `(curr_uv - prev_uv)`).
+pub const SSFR_MOTION_VECTOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+
+/// Default initial liquid-index compaction buffer capacity (particles; grows lazily if exceeded).
+const DEFAULT_SSFR_INDIRECT_CAP: u32 = 16_384;
+
+/// Compute workgroup size for liquid-only indirect compaction (`64` threads/WG).
+const CULL_WG_SIZE: u32 = 64;
+
 /// Compute workgroup dimensions for separable narrow-range bilateral depth blur (`128` threads/WG).
 const BLUR_H_WG_X: u32 = 16;
 const BLUR_H_WG_Y: u32 = 8;
@@ -173,12 +182,32 @@ impl FluidSsfrCamera {
 struct SsfrSplatUniforms {
     view: [[f32; 4]; 4],
     proj: [[f32; 4]; 4],
+    inv_view: [[f32; 4]; 4],
+    prev_view_proj: [[f32; 4]; 4],
     /// `[radius_scale, min_radius_m, thickness_scale, has_scene_depth (0 or 1)]`
     splat_params: [f32; 4],
     /// `[near_plane, far_plane, width_f32, height_f32]`
     camera_params: [f32; 4],
     /// `[active_flag_mask, liquid_phase_id, 0, 0]`
     phase_flags: [u32; 4],
+    /// `[dt, 0, 0, 0]`
+    mv_params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct SsfrCullUniforms {
+    /// `[particle_count, active_flag_mask, liquid_phase_id, 0]`
+    params: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct SsfrDrawIndirectArgs {
+    vertex_count: u32,
+    instance_count: u32,
+    first_vertex: u32,
+    first_instance: u32,
 }
 
 #[repr(C)]
@@ -218,15 +247,145 @@ struct SsfrCompositeUniforms {
 // 3. WGSL Shaders (Zero Reserved Keywords, wgpu 30 Validated)
 // ============================================================================
 
-/// Pass 1 WGSL: velocity-aligned anisotropic ellipsoid depth (`R32Float` + `Depth32Float`) &
-/// additive chord thickness (`R16Float`) rasterizer for `Liquid`-phase [`GpuFlipParticle`] records.
+macro_rules! ssfr_cull_core_wgsl {
+    () => {
+        r#"
+struct SsfrCullUniforms {
+    params: vec4<u32>, // [particle_count, active_flag_mask, liquid_phase_id, 0]
+};
+
+struct FlipParticleCullRecord {
+    pos_age: vec4<f32>,
+    vel_mass: vec4<f32>,
+    c_col0_phase: vec4<f32>,
+    c_col1_foam: vec4<f32>,
+    c_col2_size: vec4<f32>,
+    phase_flags_seed_life: vec4<u32>,
+};
+
+struct SsfrIndirectArgs {
+    vertex_count: u32,
+    instance_count: atomic<u32>,
+    first_vertex: u32,
+    first_instance: u32,
+};
+
+@group(0) @binding(0) var<uniform> u_cull: SsfrCullUniforms;
+@group(0) @binding(1) var<storage, read> particles: array<FlipParticleCullRecord>;
+@group(0) @binding(2) var<storage, read_write> liquid_indices: array<u32>;
+@group(0) @binding(3) var<storage, read_write> indirect_args: SsfrIndirectArgs;
+
+@compute @workgroup_size(1, 1, 1)
+fn cs_ssfr_reset_indirect() {
+    indirect_args.vertex_count = 6u;
+    atomicStore(&indirect_args.instance_count, 0u);
+    indirect_args.first_vertex = 0u;
+    indirect_args.first_instance = 0u;
+}
+"#
+    };
+}
+
+/// Portable WGSL compute pre-pass compacting only `Liquid`-phase active particle indices and
+/// populating `DrawIndirectArgs` (`vertex_count = 6, instance_count = liquid_count`).
+pub const FLUID_SSFR_CULL_WGSL: &str = concat!(
+    ssfr_cull_core_wgsl!(),
+    r#"
+var<workgroup> wg_liq_count: atomic<u32>;
+var<workgroup> wg_liq_base: u32;
+var<workgroup> wg_liq_indices: array<u32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_ssfr_build_liquid_indirect(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let pid = gid.x;
+    let lid = lid_v.x;
+    if (lid == 0u) {
+        atomicStore(&wg_liq_count, 0u);
+    }
+    workgroupBarrier();
+
+    var is_liquid = false;
+    if (pid < u_cull.params.x) {
+        let pf = particles[pid].phase_flags_seed_life;
+        is_liquid = ((pf.y & u_cull.params.y) != 0u) && (pf.x == u_cull.params.z);
+    }
+
+    if (is_liquid) {
+        let slot = atomicAdd(&wg_liq_count, 1u);
+        wg_liq_indices[slot] = pid;
+    }
+    workgroupBarrier();
+
+    if (lid == 0u) {
+        let cnt = atomicLoad(&wg_liq_count);
+        if (cnt > 0u) {
+            wg_liq_base = atomicAdd(&indirect_args.instance_count, cnt);
+        }
+    }
+    workgroupBarrier();
+
+    let cnt = atomicLoad(&wg_liq_count);
+    if (lid < cnt) {
+        liquid_indices[wg_liq_base + lid] = wg_liq_indices[lid];
+    }
+}
+"#
+);
+
+/// Subgroup-accelerated WGSL compute pre-pass (`wgpu::Features::SUBGROUP`) for liquid-only
+/// indirect compaction with zero shared memory and zero workgroup barriers.
+pub const FLUID_SSFR_CULL_SUBGROUP_WGSL: &str = concat!(
+    ssfr_cull_core_wgsl!(),
+    r#"
+@compute @workgroup_size(64, 1, 1)
+fn cs_ssfr_build_liquid_indirect(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(subgroup_invocation_id) sg_lid: u32,
+    @builtin(subgroup_size) sg_size: u32,
+) {
+    let pid = gid.x;
+    var is_liquid = false;
+    if (pid < u_cull.params.x) {
+        let pf = particles[pid].phase_flags_seed_life;
+        is_liquid = ((pf.y & u_cull.params.y) != 0u) && (pf.x == u_cull.params.z);
+    }
+
+    let liq_u = select(0u, 1u, is_liquid);
+    let lane_off = subgroupExclusiveAdd(liq_u);
+    let ballot = subgroupBallot(is_liquid);
+    let sg_count = select(
+        subgroupAdd(liq_u),
+        countOneBits(ballot.x),
+        sg_size <= 32u,
+    );
+    var sg_base = 0u;
+    if (sg_lid == 0u && sg_count > 0u) {
+        sg_base = atomicAdd(&indirect_args.instance_count, sg_count);
+    }
+    let base = subgroupBroadcastFirst(sg_base);
+    if (is_liquid) {
+        liquid_indices[base + lane_off] = pid;
+    }
+}
+"#
+);
+
+/// Pass 1 WGSL: velocity-aligned anisotropic ellipsoid depth (`R32Float` + `Depth32Float`),
+/// optional per-pixel TAA/TSR motion vectors (`Rg16Float`), & additive chord thickness (`R16Float`)
+/// rasterizer for `Liquid`-phase [`GpuFlipParticle`] records.
 pub const FLUID_SSFR_SPLAT_WGSL: &str = r#"
 struct SsfrSplatUniforms {
     view: mat4x4<f32>,
     proj: mat4x4<f32>,
+    inv_view: mat4x4<f32>,
+    prev_view_proj: mat4x4<f32>,
     splat_params: vec4<f32>,  // [radius_scale, min_radius_m, thickness_scale, has_scene_depth]
     camera_params: vec4<f32>, // [near_plane, far_plane, width, height]
     phase_flags: vec4<u32>,   // [active_flag_mask, liquid_phase_id, 0, 0]
+    mv_params: vec4<f32>,     // [dt, 0, 0, 0]
 };
 
 // Matches GpuFlipParticle's exact 96-byte layout in fluid_flip_gpu.rs.
@@ -242,6 +401,7 @@ struct FlipParticleRecord {
 @group(0) @binding(0) var<uniform> u: SsfrSplatUniforms;
 @group(0) @binding(1) var<storage, read> particles: array<FlipParticleRecord>;
 @group(0) @binding(2) var scene_depth_tex: texture_depth_2d;
+@group(0) @binding(3) var<storage, read> liquid_indices: array<u32>;
 
 struct SphereVertexOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -251,8 +411,24 @@ struct SphereVertexOut {
     @location(3) tilt_z_per_u: f32,
 };
 
+struct SphereMvVertexOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) quad_uv: vec2<f32>,
+    @location(1) view_center: vec3<f32>,
+    @location(2) radius_eff: f32,
+    @location(3) tilt_z_per_u: f32,
+    @location(4) view_corner_xy: vec2<f32>,
+    @location(5) vel_world: vec3<f32>,
+};
+
 struct DepthFragOut {
     @location(0) linear_depth: f32,
+    @builtin(frag_depth) frag_depth: f32,
+};
+
+struct DepthMvFragOut {
+    @location(0) linear_depth: f32,
+    @location(1) motion_uv: vec2<f32>,
     @builtin(frag_depth) frag_depth: f32,
 };
 
@@ -265,11 +441,7 @@ const QUAD_CORNERS: array<vec2<f32>, 6> = array<vec2<f32>, 6>(
     vec2<f32>(-1.0,  1.0),
 );
 
-@vertex
-fn vs_ssfr_sphere(
-    @builtin(vertex_index) vid: u32,
-    @builtin(instance_index) iid: u32,
-) -> SphereVertexOut {
+fn ssfr_sphere_vertex_for_particle(vid: u32, pid: u32) -> SphereVertexOut {
     var vout: SphereVertexOut;
     vout.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     vout.quad_uv = vec2<f32>(0.0, 0.0);
@@ -277,7 +449,7 @@ fn vs_ssfr_sphere(
     vout.radius_eff = 0.0;
     vout.tilt_z_per_u = 0.0;
 
-    let p = particles[iid];
+    let p = particles[pid];
     let phase_id = p.phase_flags_seed_life.x;
     let flags = p.phase_flags_seed_life.y;
     if ((flags & u.phase_flags.x) == 0u || phase_id != u.phase_flags.y) {
@@ -345,6 +517,114 @@ fn vs_ssfr_sphere(
     return vout;
 }
 
+fn ssfr_sphere_mv_vertex_for_particle(vid: u32, pid: u32) -> SphereMvVertexOut {
+    var vout: SphereMvVertexOut;
+    vout.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    vout.quad_uv = vec2<f32>(0.0, 0.0);
+    vout.view_center = vec3<f32>(0.0, 0.0, 0.0);
+    vout.radius_eff = 0.0;
+    vout.tilt_z_per_u = 0.0;
+    vout.view_corner_xy = vec2<f32>(0.0, 0.0);
+    vout.vel_world = vec3<f32>(0.0, 0.0, 0.0);
+
+    let p = particles[pid];
+    let phase_id = p.phase_flags_seed_life.x;
+    let flags = p.phase_flags_seed_life.y;
+    if ((flags & u.phase_flags.x) == 0u || phase_id != u.phase_flags.y) {
+        return vout;
+    }
+
+    let view_center4 = u.view * vec4<f32>(p.pos_age.xyz, 1.0);
+    let view_center = view_center4.xyz;
+    let r_iso = max(p.c_col2_size.w, u.splat_params.y) * u.splat_params.x;
+    let vel_world = p.vel_mass.xyz;
+    let speed_sq = dot(vel_world, vel_world);
+    var along_scale = 1.0;
+    var axis_along = vec2<f32>(1.0, 0.0);
+    var axis_perp = vec2<f32>(0.0, 1.0);
+    var r_along = r_iso;
+    var r_perp = r_iso;
+    var r_eff = r_iso;
+    var tilt_z_per_u = 0.0;
+
+    if (speed_sq > 2.25) {
+        let speed = sqrt(speed_sq);
+        along_scale = clamp(1.0 + speed * 0.14, 1.0, 3.6);
+        let perp_scale = clamp(1.0 / sqrt(along_scale), 0.48, 1.0);
+
+        let vel_view = (u.view * vec4<f32>(vel_world, 0.0)).xyz;
+        let vel_view_len = length(vel_view);
+        if (vel_view_len > 1e-5) {
+            let v_dir = vel_view / vel_view_len;
+            let xy_len = length(v_dir.xy);
+            if (xy_len > 1e-4) {
+                axis_along = v_dir.xy / xy_len;
+            } else {
+                axis_along = vec2<f32>(0.0, 1.0);
+            }
+            axis_perp = vec2<f32>(-axis_along.y, axis_along.x);
+
+            let a = r_iso * along_scale;
+            let b = r_iso * perp_scale;
+            let cos_phi = xy_len;
+            let sin_phi = v_dir.z;
+            r_along = sqrt(a * a * cos_phi * cos_phi + b * b * sin_phi * sin_phi);
+            r_perp = b;
+            r_eff = (a * b) / max(r_along, 1e-5);
+            tilt_z_per_u = ((a * a - b * b) * sin_phi * cos_phi) / max(r_along, 1e-5);
+        }
+    }
+
+    let max_r = r_iso * along_scale;
+    if (-view_center.z + max_r <= u.camera_params.x) {
+        return vout;
+    }
+
+    let quad_uv = QUAD_CORNERS[vid] * 1.04;
+    let view_offset_xy = axis_along * (quad_uv.x * r_along) + axis_perp * (quad_uv.y * r_perp);
+    let view_corner = vec3<f32>(view_center.xy + view_offset_xy, view_center.z);
+    vout.clip_pos = u.proj * vec4<f32>(view_corner, 1.0);
+    vout.quad_uv = quad_uv;
+    vout.view_center = view_center;
+    vout.radius_eff = r_eff;
+    vout.tilt_z_per_u = tilt_z_per_u;
+    vout.view_corner_xy = view_corner.xy;
+    vout.vel_world = vel_world;
+    return vout;
+}
+
+@vertex
+fn vs_ssfr_sphere(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> SphereVertexOut {
+    return ssfr_sphere_vertex_for_particle(vid, iid);
+}
+
+@vertex
+fn vs_ssfr_sphere_indirect(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> SphereVertexOut {
+    return ssfr_sphere_vertex_for_particle(vid, liquid_indices[iid]);
+}
+
+@vertex
+fn vs_ssfr_sphere_mv(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> SphereMvVertexOut {
+    return ssfr_sphere_mv_vertex_for_particle(vid, iid);
+}
+
+@vertex
+fn vs_ssfr_sphere_mv_indirect(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> SphereMvVertexOut {
+    return ssfr_sphere_mv_vertex_for_particle(vid, liquid_indices[iid]);
+}
+
 @fragment
 fn fs_ssfr_sphere_depth(vin: SphereVertexOut) -> DepthFragOut {
     let r2 = dot(vin.quad_uv, vin.quad_uv);
@@ -372,6 +652,52 @@ fn fs_ssfr_sphere_depth(vin: SphereVertexOut) -> DepthFragOut {
 
     var fout: DepthFragOut;
     fout.linear_depth = lin_depth;
+    fout.frag_depth = ndc_z;
+    return fout;
+}
+
+@fragment
+fn fs_ssfr_sphere_depth_mv(vin: SphereMvVertexOut) -> DepthMvFragOut {
+    let r2 = dot(vin.quad_uv, vin.quad_uv);
+    if (r2 > 1.0) {
+        discard;
+    }
+    let half_chord = sqrt(max(1.0 - r2, 0.0)) * vin.radius_eff;
+    let surf_view_z = vin.view_center.z + vin.tilt_z_per_u * vin.quad_uv.x + half_chord;
+    let lin_depth = -surf_view_z;
+    if (lin_depth <= u.camera_params.x) {
+        discard;
+    }
+
+    let clip_z = u.proj[2][2] * surf_view_z + u.proj[3][2];
+    let ndc_z = clamp(clip_z / max(lin_depth, 1e-6), 0.0, 1.0);
+
+    if (u.splat_params.w > 0.5) {
+        let px = vec2<i32>(i32(vin.clip_pos.x), i32(vin.clip_pos.y));
+        let scene_z = textureLoad(scene_depth_tex, px, 0);
+        if (ndc_z > scene_z) {
+            discard;
+        }
+    }
+
+    let surf_view = vec3<f32>(vin.view_corner_xy, surf_view_z);
+    let curr_world = (u.inv_view * vec4<f32>(surf_view, 1.0)).xyz;
+    let prev_world = curr_world - vin.vel_world * max(u.mv_params.x, 0.0);
+    let curr_clip = u.proj * vec4<f32>(surf_view, 1.0);
+    let prev_clip = u.prev_view_proj * vec4<f32>(prev_world, 1.0);
+
+    var mv = vec2<f32>(0.0, 0.0);
+    if (curr_clip.w > 1e-4 && prev_clip.w > 1e-4) {
+        let curr_ndc = curr_clip.xy / curr_clip.w;
+        let prev_ndc = prev_clip.xy / prev_clip.w;
+        let curr_uv = vec2<f32>(curr_ndc.x * 0.5 + 0.5, 0.5 - curr_ndc.y * 0.5);
+        let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+        mv = clamp(curr_uv - prev_uv, vec2<f32>(-4.0), vec2<f32>(4.0));
+    }
+
+    var fout: DepthMvFragOut;
+    fout.linear_depth = lin_depth;
+    fout.motion_uv = mv;
     fout.frag_depth = ndc_z;
     return fout;
 }
@@ -805,8 +1131,15 @@ struct SsfrViewportTargets {
 
 #[derive(Debug, Default)]
 struct SsfrBindGroupCache {
-    splat: Vec<(wgpu::Buffer, wgpu::TextureView, wgpu::BindGroup)>,
+    splat: Vec<(wgpu::Buffer, wgpu::TextureView, wgpu::Buffer, wgpu::BindGroup)>,
+    cull: Vec<(wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup)>,
     composite: Vec<(wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup)>,
+}
+
+#[derive(Debug)]
+struct SsfrLiquidIndicesState {
+    buf: wgpu::Buffer,
+    capacity: u32,
 }
 
 /// Hardware `wgpu 30` 3-pass Narrow-Range Bilateral Screen-Space Fluid Renderer.
@@ -814,16 +1147,27 @@ struct SsfrBindGroupCache {
 pub struct FluidSsfrGpu {
     config: FluidSsfrConfig,
     splat_uniform_buf: wgpu::Buffer,
+    cull_uniform_buf: wgpu::Buffer,
     blur_h_uniform_buf: wgpu::Buffer,
     blur_v_uniform_buf: wgpu::Buffer,
     composite_uniform_buf: wgpu::Buffer,
+    indirect_args_buf: wgpu::Buffer,
+    dummy_liquid_indices_buf: wgpu::Buffer,
+    liquid_indices_state: Mutex<SsfrLiquidIndicesState>,
 
     splat_bgl: wgpu::BindGroupLayout,
+    cull_bgl: wgpu::BindGroupLayout,
     blur_bgl: wgpu::BindGroupLayout,
     composite_bgl: wgpu::BindGroupLayout,
 
+    reset_indirect_pipeline: wgpu::ComputePipeline,
+    build_liquid_indirect_pipeline: wgpu::ComputePipeline,
     depth_splat_pipeline: wgpu::RenderPipeline,
+    depth_indirect_splat_pipeline: wgpu::RenderPipeline,
+    depth_mv_splat_pipeline: wgpu::RenderPipeline,
+    depth_mv_indirect_splat_pipeline: wgpu::RenderPipeline,
     thickness_splat_pipeline: wgpu::RenderPipeline,
+    thickness_indirect_splat_pipeline: wgpu::RenderPipeline,
     blur_h_pipeline: wgpu::ComputePipeline,
     blur_v_pipeline: wgpu::ComputePipeline,
     composite_pipeline: wgpu::RenderPipeline,
@@ -853,6 +1197,38 @@ impl FluidSsfrGpu {
             contents: bytemuck::bytes_of(&SsfrSplatUniforms::zeroed()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let cull_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fluid_ssfr_cull_uniforms"),
+            contents: bytemuck::bytes_of(&SsfrCullUniforms::zeroed()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let indirect_args_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fluid_ssfr_indirect_args"),
+            contents: bytemuck::bytes_of(&SsfrDrawIndirectArgs {
+                vertex_count: 6,
+                instance_count: 0,
+                first_vertex: 0,
+                first_instance: 0,
+            }),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_SRC,
+        });
+        let dummy_liquid_indices_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fluid_ssfr_dummy_liquid_indices"),
+            contents: bytemuck::cast_slice(&[0_u32; 1]),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let initial_liquid_indices_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fluid_ssfr_liquid_indices"),
+            size: u64::from(DEFAULT_SSFR_INDIRECT_CAP) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let liquid_indices_state = Mutex::new(SsfrLiquidIndicesState {
+            buf: initial_liquid_indices_buf,
+            capacity: DEFAULT_SSFR_INDIRECT_CAP,
+        });
         let blur_h_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("fluid_ssfr_blur_h_uniforms"),
             contents: bytemuck::bytes_of(&SsfrBlurUniforms::zeroed()),
@@ -869,6 +1245,18 @@ impl FluidSsfrGpu {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
+        let has_subgroups = device.features().contains(wgpu::Features::SUBGROUP);
+        let cull_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fluid_ssfr_cull_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(
+                if has_subgroups {
+                    FLUID_SSFR_CULL_SUBGROUP_WGSL
+                } else {
+                    FLUID_SSFR_CULL_WGSL
+                }
+                .into(),
+            ),
+        });
         let splat_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("fluid_ssfr_splat_wgsl"),
             source: wgpu::ShaderSource::Wgsl(FLUID_SSFR_SPLAT_WGSL.into()),
@@ -882,7 +1270,80 @@ impl FluidSsfrGpu {
             source: wgpu::ShaderSource::Wgsl(FLUID_SSFR_COMPOSITE_WGSL.into()),
         });
 
-        // Pass 1 layout: uniform + FlipParticleRecord storage + optional scene depth
+        let cull_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fluid_ssfr_cull_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let cull_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("fluid_ssfr_cull_pl"),
+            bind_group_layouts: &[Some(&cull_bgl)],
+            immediate_size: 0,
+        });
+        let cull_opts = wgpu::PipelineCompilationOptions {
+            zero_initialize_workgroup_memory: false,
+            ..Default::default()
+        };
+        let reset_indirect_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("cs_ssfr_reset_indirect"),
+                layout: Some(&cull_pl),
+                module: &cull_shader,
+                entry_point: Some("cs_ssfr_reset_indirect"),
+                compilation_options: cull_opts.clone(),
+                cache: None,
+            });
+        let build_liquid_indirect_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("cs_ssfr_build_liquid_indirect"),
+                layout: Some(&cull_pl),
+                module: &cull_shader,
+                entry_point: Some("cs_ssfr_build_liquid_indirect"),
+                compilation_options: cull_opts,
+                cache: None,
+            });
+
+        // Pass 1 layout: uniform + FlipParticleRecord storage + optional scene depth + liquid_indices
         let splat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("fluid_ssfr_splat_bgl"),
             entries: &[
@@ -916,6 +1377,16 @@ impl FluidSsfrGpu {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let splat_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -924,49 +1395,83 @@ impl FluidSsfrGpu {
             immediate_size: 0,
         });
 
-        let depth_splat_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("fluid_ssfr_depth_splat_pipeline"),
-            layout: Some(&splat_pl),
-            vertex: wgpu::VertexState {
-                module: &splat_shader,
-                entry_point: Some("vs_ssfr_sphere"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &splat_shader,
-                entry_point: Some("fs_ssfr_sphere_depth"),
-                targets: &[Some(wgpu::ColorTargetState {
+        let make_depth_pipeline = |label: &str, vs_entry: &str, with_mv: bool| {
+            let targets_no_mv = [Some(wgpu::ColorTargetState {
+                format: SSFR_LINEAR_DEPTH_FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::RED,
+            })];
+            let targets_mv = [
+                Some(wgpu::ColorTargetState {
                     format: SSFR_LINEAR_DEPTH_FORMAT,
                     blend: None,
                     write_mask: wgpu::ColorWrites::RED,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: SSFR_HARDWARE_DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        let thickness_splat_pipeline =
+                }),
+                Some(wgpu::ColorTargetState {
+                    format: SSFR_MOTION_VECTOR_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::RED | wgpu::ColorWrites::GREEN,
+                }),
+            ];
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("fluid_ssfr_thickness_splat_pipeline"),
+                label: Some(label),
                 layout: Some(&splat_pl),
                 vertex: wgpu::VertexState {
                     module: &splat_shader,
-                    entry_point: Some("vs_ssfr_sphere"),
+                    entry_point: Some(vs_entry),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &splat_shader,
+                    entry_point: Some(if with_mv {
+                        "fs_ssfr_sphere_depth_mv"
+                    } else {
+                        "fs_ssfr_sphere_depth"
+                    }),
+                    targets: if with_mv { &targets_mv } else { &targets_no_mv },
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: SSFR_HARDWARE_DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+
+        let depth_splat_pipeline =
+            make_depth_pipeline("fluid_ssfr_depth_splat_pipeline", "vs_ssfr_sphere", false);
+        let depth_indirect_splat_pipeline = make_depth_pipeline(
+            "fluid_ssfr_depth_indirect_splat_pipeline",
+            "vs_ssfr_sphere_indirect",
+            false,
+        );
+        let depth_mv_splat_pipeline =
+            make_depth_pipeline("fluid_ssfr_depth_mv_splat_pipeline", "vs_ssfr_sphere_mv", true);
+        let depth_mv_indirect_splat_pipeline = make_depth_pipeline(
+            "fluid_ssfr_depth_mv_indirect_splat_pipeline",
+            "vs_ssfr_sphere_mv_indirect",
+            true,
+        );
+
+        let make_thickness_pipeline = |label: &str, vs_entry: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&splat_pl),
+                vertex: wgpu::VertexState {
+                    module: &splat_shader,
+                    entry_point: Some(vs_entry),
                     buffers: &[],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
@@ -1000,7 +1505,14 @@ impl FluidSsfrGpu {
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: None,
-            });
+            })
+        };
+        let thickness_splat_pipeline =
+            make_thickness_pipeline("fluid_ssfr_thickness_splat_pipeline", "vs_ssfr_sphere");
+        let thickness_indirect_splat_pipeline = make_thickness_pipeline(
+            "fluid_ssfr_thickness_indirect_splat_pipeline",
+            "vs_ssfr_sphere_indirect",
+        );
 
         // Pass 2 layout: uniform + R32Float input texture + R32Float write storage texture
         let blur_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1191,14 +1703,25 @@ impl FluidSsfrGpu {
         Ok(Self {
             config,
             splat_uniform_buf,
+            cull_uniform_buf,
             blur_h_uniform_buf,
             blur_v_uniform_buf,
             composite_uniform_buf,
+            indirect_args_buf,
+            dummy_liquid_indices_buf,
+            liquid_indices_state,
             splat_bgl,
+            cull_bgl,
             blur_bgl,
             composite_bgl,
+            reset_indirect_pipeline,
+            build_liquid_indirect_pipeline,
             depth_splat_pipeline,
+            depth_indirect_splat_pipeline,
+            depth_mv_splat_pipeline,
+            depth_mv_indirect_splat_pipeline,
             thickness_splat_pipeline,
+            thickness_indirect_splat_pipeline,
             blur_h_pipeline,
             blur_v_pipeline,
             composite_pipeline,
@@ -1400,11 +1923,48 @@ impl FluidSsfrGpu {
         let tex_bytes = (w * h * 4) * 3 // raw_depth (R32F) + temp_depth (R32F) + hw_depth (Depth32F)
             + (half_w * half_h * 2)     // thickness (R16F half-res)
             + 4;                        // 1x1 fallback scene depth (Depth32F)
+        let liq_bytes = self
+            .liquid_indices_state
+            .lock()
+            .map_or(0, |s| s.buf.size() as usize);
         let buf_bytes = (self.splat_uniform_buf.size()
+            + self.cull_uniform_buf.size()
             + self.blur_h_uniform_buf.size()
             + self.blur_v_uniform_buf.size()
-            + self.composite_uniform_buf.size()) as usize;
+            + self.composite_uniform_buf.size()
+            + self.indirect_args_buf.size()
+            + self.dummy_liquid_indices_buf.size()) as usize
+            + liq_bytes;
         tex_bytes + buf_bytes
+    }
+
+    /// Indirect draw arguments buffer populated by [`Self::encode_ssfr_pass_indirect`]
+    /// (`[vertex_count=6, liquid_instance_count, first_vertex=0, first_instance=0]`).
+    #[inline]
+    #[must_use]
+    pub fn indirect_args_buffer(&self) -> &wgpu::Buffer {
+        &self.indirect_args_buf
+    }
+
+    fn ensure_liquid_indices_buf(&self, device: &wgpu::Device, particle_count: u32) -> wgpu::Buffer {
+        let mut state = self
+            .liquid_indices_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if particle_count > state.capacity {
+            let new_cap = particle_count.next_power_of_two().max(DEFAULT_SSFR_INDIRECT_CAP);
+            state.buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("fluid_ssfr_liquid_indices"),
+                size: u64::from(new_cap) * 4,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            state.capacity = new_cap;
+            if let Ok(mut cache) = self.bg_cache.lock() {
+                cache.cull.clear();
+            }
+        }
+        state.buf.clone()
     }
 
     /// Linear depth texture (`R32Float`, `0.0` = background; populated with raw depth in Pass 1a
@@ -1450,19 +2010,66 @@ impl FluidSsfrGpu {
         &self.targets.thickness_view
     }
 
+    fn cached_cull_bind_group(
+        &self,
+        device: &wgpu::Device,
+        particle_buffer: &wgpu::Buffer,
+        liquid_indices_buf: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        const MAX_CACHED_BGS: usize = 4;
+        let mut cache = self.bg_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, bg)) = cache
+            .cull
+            .iter()
+            .find(|(pb, lb, _)| pb == particle_buffer && lb == liquid_indices_buf)
+        {
+            return bg.clone();
+        }
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fluid_ssfr_cull_bg"),
+            layout: &self.cull_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.cull_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: particle_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: liquid_indices_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.indirect_args_buf.as_entire_binding(),
+                },
+            ],
+        });
+        if cache.cull.len() >= MAX_CACHED_BGS {
+            cache.cull.remove(0);
+        }
+        cache.cull.push((
+            particle_buffer.clone(),
+            liquid_indices_buf.clone(),
+            bg.clone(),
+        ));
+        bg
+    }
+
     fn cached_splat_bind_group(
         &self,
         device: &wgpu::Device,
         particle_buffer: &wgpu::Buffer,
         eff_scene_depth_view: &wgpu::TextureView,
+        liquid_indices_buf: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         const MAX_CACHED_BGS: usize = 4;
         let mut cache = self.bg_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, bg)) = cache
-            .splat
-            .iter()
-            .find(|(buf, dv, _)| buf == particle_buffer && dv == eff_scene_depth_view)
-        {
+        if let Some((_, _, _, bg)) = cache.splat.iter().find(|(buf, dv, lb, _)| {
+            buf == particle_buffer && dv == eff_scene_depth_view && lb == liquid_indices_buf
+        }) {
             return bg.clone();
         }
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1481,6 +2088,10 @@ impl FluidSsfrGpu {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(eff_scene_depth_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: liquid_indices_buf.as_entire_binding(),
+                },
             ],
         });
         if cache.splat.len() >= MAX_CACHED_BGS {
@@ -1489,6 +2100,7 @@ impl FluidSsfrGpu {
         cache.splat.push((
             particle_buffer.clone(),
             eff_scene_depth_view.clone(),
+            liquid_indices_buf.clone(),
             bg.clone(),
         ));
         bg
@@ -1564,6 +2176,10 @@ impl FluidSsfrGpu {
         let splat_u = SsfrSplatUniforms {
             view: camera.view,
             proj: camera.proj,
+            inv_view: camera.inv_view,
+            prev_view_proj: Mat4::from_cols_array_2d(&camera.proj)
+                .mul_mat4(&Mat4::from_cols_array_2d(&camera.view))
+                .to_cols_array_2d(),
             splat_params: [
                 self.config.particle_radius_scale.max(0.05),
                 self.config.min_particle_radius_m.max(1e-3),
@@ -1572,11 +2188,17 @@ impl FluidSsfrGpu {
             ],
             camera_params: [camera.near_plane, camera.far_plane, w as f32, h as f32],
             phase_flags: [FLIP_FLAG_ACTIVE, 0, 0, 0],
+            mv_params: [0.0; 4],
         };
         queue.write_buffer(&self.splat_uniform_buf, 0, bytemuck::bytes_of(&splat_u));
 
         let eff_scene_depth_view = scene_depth_view.unwrap_or(&self.fallback_scene_depth_view);
-        let splat_bg = self.cached_splat_bind_group(device, particle_buffer, eff_scene_depth_view);
+        let splat_bg = self.cached_splat_bind_group(
+            device,
+            particle_buffer,
+            eff_scene_depth_view,
+            &self.dummy_liquid_indices_buf,
+        );
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("fluid_ssfr_test_splat_only"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1625,6 +2247,118 @@ impl FluidSsfrGpu {
         scene_depth_view: Option<&wgpu::TextureView>,
         target_hdr_view: &wgpu::TextureView,
     ) {
+        let curr_vp = Mat4::from_cols_array_2d(&camera.proj)
+            .mul_mat4(&Mat4::from_cols_array_2d(&camera.view))
+            .to_cols_array_2d();
+        self.encode_ssfr_core(
+            device,
+            queue,
+            encoder,
+            particle_buffer,
+            particle_count,
+            camera,
+            curr_vp,
+            0.0,
+            scene_color_view,
+            scene_depth_view,
+            None,
+            target_hdr_view,
+            false,
+        );
+    }
+
+    /// Encode liquid-culled indirect SSFR passes (`cs_ssfr_build_liquid_indirect` + `draw_indirect`
+    /// for Pass 1a & Pass 1b), skipping 100% of non-liquid (`Spray`/`Foam`/`Bubble`/`WetSand`)
+    /// particles with zero wasted vertex/fragment invocations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_ssfr_pass_indirect(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        particle_buffer: &wgpu::Buffer,
+        particle_count: u32,
+        camera: &FluidSsfrCamera,
+        scene_color_view: &wgpu::TextureView,
+        scene_depth_view: Option<&wgpu::TextureView>,
+        target_hdr_view: &wgpu::TextureView,
+    ) {
+        let curr_vp = Mat4::from_cols_array_2d(&camera.proj)
+            .mul_mat4(&Mat4::from_cols_array_2d(&camera.view))
+            .to_cols_array_2d();
+        self.encode_ssfr_core(
+            device,
+            queue,
+            encoder,
+            particle_buffer,
+            particle_count,
+            camera,
+            curr_vp,
+            0.0,
+            scene_color_view,
+            scene_depth_view,
+            None,
+            target_hdr_view,
+            true,
+        );
+    }
+
+    /// Encode liquid-culled indirect SSFR passes plus optional per-pixel `Rg16Float` TAA/TSR
+    /// screen-space motion vectors (`curr_uv - prev_uv` from `prev_view_proj` and `pos - vel * dt`).
+    ///
+    /// When `motion_vectors_view` is `Some`, Pass 1a renders MRT (`R32Float` depth + `Rg16Float`
+    /// motion vectors with `LoadOp::Load` so non-liquid background pixels preserve existing motion
+    /// vectors).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_ssfr_pass_with_motion_vectors(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        particle_buffer: &wgpu::Buffer,
+        particle_count: u32,
+        camera: &FluidSsfrCamera,
+        prev_view_proj: [[f32; 4]; 4],
+        dt: f32,
+        scene_color_view: &wgpu::TextureView,
+        scene_depth_view: Option<&wgpu::TextureView>,
+        motion_vectors_view: Option<&wgpu::TextureView>,
+        target_hdr_view: &wgpu::TextureView,
+    ) {
+        self.encode_ssfr_core(
+            device,
+            queue,
+            encoder,
+            particle_buffer,
+            particle_count,
+            camera,
+            prev_view_proj,
+            dt,
+            scene_color_view,
+            scene_depth_view,
+            motion_vectors_view,
+            target_hdr_view,
+            true,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_ssfr_core(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        particle_buffer: &wgpu::Buffer,
+        particle_count: u32,
+        camera: &FluidSsfrCamera,
+        prev_view_proj: [[f32; 4]; 4],
+        dt: f32,
+        scene_color_view: &wgpu::TextureView,
+        scene_depth_view: Option<&wgpu::TextureView>,
+        motion_vectors_view: Option<&wgpu::TextureView>,
+        target_hdr_view: &wgpu::TextureView,
+        use_indirect: bool,
+    ) {
         if particle_count == 0 {
             return;
         }
@@ -1636,6 +2370,8 @@ impl FluidSsfrGpu {
         let splat_u = SsfrSplatUniforms {
             view: camera.view,
             proj: camera.proj,
+            inv_view: camera.inv_view,
+            prev_view_proj,
             splat_params: [
                 self.config.particle_radius_scale.max(0.05),
                 self.config.min_particle_radius_m.max(1e-3),
@@ -1644,6 +2380,7 @@ impl FluidSsfrGpu {
             ],
             camera_params: [camera.near_plane, camera.far_plane, w as f32, h as f32],
             phase_flags: [FLIP_FLAG_ACTIVE, 0, 0, 0],
+            mv_params: [dt.max(0.0), 0.0, 0.0, 0.0],
         };
         queue.write_buffer(&self.splat_uniform_buf, 0, bytemuck::bytes_of(&splat_u));
 
@@ -1717,23 +2454,65 @@ impl FluidSsfrGpu {
         };
         queue.write_buffer(&self.composite_uniform_buf, 0, bytemuck::bytes_of(&comp_u));
 
+        let eff_liquid_indices = if use_indirect {
+            let liq_buf = self.ensure_liquid_indices_buf(device, particle_count);
+            let cull_u = SsfrCullUniforms {
+                params: [particle_count, FLIP_FLAG_ACTIVE, 0, 0],
+            };
+            queue.write_buffer(&self.cull_uniform_buf, 0, bytemuck::bytes_of(&cull_u));
+            let cull_bg = self.cached_cull_bind_group(device, particle_buffer, &liq_buf);
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("fluid_ssfr_cull_liquid_indirect"),
+                timestamp_writes: None,
+            });
+            cpass.set_bind_group(0, &cull_bg, &[]);
+            cpass.set_pipeline(&self.reset_indirect_pipeline);
+            cpass.dispatch_workgroups(1, 1, 1);
+            cpass.set_pipeline(&self.build_liquid_indirect_pipeline);
+            cpass.dispatch_workgroups(particle_count.div_ceil(CULL_WG_SIZE), 1, 1);
+            liq_buf
+        } else {
+            self.dummy_liquid_indices_buf.clone()
+        };
+
         let eff_scene_depth_view = scene_depth_view.unwrap_or(&self.fallback_scene_depth_view);
-        let splat_bg = self.cached_splat_bind_group(device, particle_buffer, eff_scene_depth_view);
+        let splat_bg = self.cached_splat_bind_group(
+            device,
+            particle_buffer,
+            eff_scene_depth_view,
+            &eff_liquid_indices,
+        );
         let composite_bg = self.cached_composite_bind_group(device, scene_color_view);
 
-        // Pass 1a: Sphere linear depth (R32Float) + hardware Depth32Float Z-test (TBDR tile-discard).
+        // Pass 1a: Sphere linear depth (R32Float) + optional Rg16Float motion vectors + Depth32Float Z-test.
         {
+            let depth_att = Some(wgpu::RenderPassColorAttachment {
+                view: &self.targets.raw_depth_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            });
+            let mv_att = motion_vectors_view.map(|mv_view| wgpu::RenderPassColorAttachment {
+                view: mv_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            });
+            let attachments_no_mv = [depth_att.clone()];
+            let attachments_with_mv = [depth_att, mv_att];
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("fluid_ssfr_pass1a_sphere_depth"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.targets.raw_depth_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
+                color_attachments: if motion_vectors_view.is_some() {
+                    &attachments_with_mv
+                } else {
+                    &attachments_no_mv
+                },
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.targets.hw_depth_view,
                     depth_ops: Some(wgpu::Operations {
@@ -1744,9 +2523,19 @@ impl FluidSsfrGpu {
                 }),
                 ..Default::default()
             });
-            rpass.set_pipeline(&self.depth_splat_pipeline);
+            let pipe = match (use_indirect, motion_vectors_view.is_some()) {
+                (false, false) => &self.depth_splat_pipeline,
+                (true, false) => &self.depth_indirect_splat_pipeline,
+                (false, true) => &self.depth_mv_splat_pipeline,
+                (true, true) => &self.depth_mv_indirect_splat_pipeline,
+            };
+            rpass.set_pipeline(pipe);
             rpass.set_bind_group(0, &splat_bg, &[]);
-            rpass.draw(0..6, 0..particle_count);
+            if use_indirect {
+                rpass.draw_indirect(&self.indirect_args_buf, 0);
+            } else {
+                rpass.draw(0..6, 0..particle_count);
+            }
         }
 
         // Pass 1b: Additive optical chord thickness (R16Float).
@@ -1765,9 +2554,17 @@ impl FluidSsfrGpu {
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
-            rpass.set_pipeline(&self.thickness_splat_pipeline);
+            rpass.set_pipeline(if use_indirect {
+                &self.thickness_indirect_splat_pipeline
+            } else {
+                &self.thickness_splat_pipeline
+            });
             rpass.set_bind_group(0, &splat_bg, &[]);
-            rpass.draw(0..6, 0..particle_count);
+            if use_indirect {
+                rpass.draw_indirect(&self.indirect_args_buf, 0);
+            } else {
+                rpass.draw(0..6, 0..particle_count);
+            }
         }
 
         // Pass 2: Separable H + V narrow-range bilateral depth blur (ping-ponged back into raw_depth).
@@ -2593,6 +3390,355 @@ mod tests {
         assert!(
             ms_per_frame < 2.5,
             "Anisotropic SSFR 1280x720 exceeded 2.5 ms ceiling (< 1.5 ms idle target): {ms_per_frame:.3} ms/frame"
+        );
+    }
+
+    fn readback_rg16f_texture(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tex: &wgpu::Texture,
+        width: u32,
+        height: u32,
+    ) -> Vec<[f32; 2]> {
+        let unpadded_bpr = width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ssfr_rg16f_readback"),
+            size: u64::from(padded_bpr) * u64::from(height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ssfr_rg16f_readback_enc"),
+        });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([enc.finish()]);
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let view = slice.get_mapped_range().unwrap();
+        let mut out = vec![[0.0f32; 2]; (width * height) as usize];
+        for y in 0..height as usize {
+            let row_start = y * padded_bpr as usize;
+            let row_bytes = &view[row_start..row_start + unpadded_bpr as usize];
+            let row_u16: &[u16] = bytemuck::cast_slice(row_bytes);
+            for x in 0..width as usize {
+                out[y * width as usize + x] = [
+                    f16_bits_to_f32(row_u16[x * 2]),
+                    f16_bits_to_f32(row_u16[x * 2 + 1]),
+                ];
+            }
+        }
+        drop(view);
+        staging.unmap();
+        out
+    }
+
+    fn readback_indirect_args(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        buf: &wgpu::Buffer,
+    ) -> [u32; 4] {
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ssfr_indirect_args_readback"),
+            size: 16,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc.copy_buffer_to_buffer(buf, 0, &staging, 0, 16);
+        queue.submit([enc.finish()]);
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let view = slice.get_mapped_range().unwrap();
+        let args: [u32; 4] = *bytemuck::from_bytes(&view[..16]);
+        drop(view);
+        staging.unmap();
+        args
+    }
+
+    #[test]
+    fn ssfr_indirect_liquid_culling_matches_direct_depth_and_skips_non_liquid() {
+        let (fb_device, fb_queue) = create_test_device();
+        let sg_wrap = crate::WgpuRenderDevice::new_or_fallback();
+
+        // Mixed 4,096 particle buffer: 1,000 active Liquid + 3,096 non-liquid (Spray=1, Foam=2, Bubble=3, WetSand=4, inactive Liquid)
+        let total = 4_096_u32;
+        let mut particles = Vec::with_capacity(total as usize);
+        let mut expected_liquid = 0_u32;
+        for i in 0..total {
+            let fx = ((i % 64) as f32 / 63.0 - 0.5) * 3.0;
+            let fy = (((i / 64) % 64) as f32 / 63.0 - 0.5) * 2.2;
+            let fz = -5.5 - (i % 7) as f32 * 0.08;
+            let mut p = GpuFlipParticle::new_liquid([fx, fy, fz], [0.5, -4.0, 0.0], 0.14, i + 1);
+            match i % 4 {
+                0 if expected_liquid < 1_000 => {
+                    expected_liquid += 1;
+                }
+                1 => {
+                    p.meta[0] = 1; // Spray
+                    p.pos_age[2] = -1.5; // Right in front of camera: must be skipped!
+                }
+                2 => {
+                    p.meta[0] = 2; // Foam
+                    p.pos_age[2] = -1.6;
+                }
+                3 => {
+                    p.meta[0] = 3; // Bubble
+                }
+                _ => {
+                    p.meta[1] &= !FLIP_FLAG_ACTIVE; // Inactive liquid
+                }
+            }
+            particles.push(p);
+        }
+        assert_eq!(expected_liquid, 1_000);
+
+        let (w, h) = (256u32, 256u32);
+        let cam = test_camera(w, h);
+
+        // Test on both portable (Features::empty) and hardware subgroup devices
+        let run_verify = |device: &wgpu::Device, queue: &wgpu::Queue, tag: &str| {
+            let ssfr = FluidSsfrGpu::new(
+                device,
+                FluidSsfrConfig {
+                    width: w,
+                    height: h,
+                    blur_iterations: 1,
+                    ..Default::default()
+                },
+            )
+            .expect("init FluidSsfrGpu indirect test");
+            let p_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("ssfr_indirect_test_particles"),
+                contents: bytemuck::cast_slice(&particles),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            let (_scene_tex, scene_view) = make_hdr_target(device, "ssfr_ind_scene", w, h);
+            let (direct_tex, direct_view) = make_hdr_target(device, "ssfr_ind_direct", w, h);
+            let (indirect_tex, indirect_view) = make_hdr_target(device, "ssfr_ind_indirect", w, h);
+
+            let mut enc_dir = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            ssfr.encode_ssfr_pass(
+                device,
+                queue,
+                &mut enc_dir,
+                &p_buf,
+                total,
+                &cam,
+                &scene_view,
+                None,
+                &direct_view,
+            );
+            queue.submit([enc_dir.finish()]);
+            let direct_depth = readback_r32f_texture(device, queue, ssfr.smooth_depth_texture(), w, h);
+            let direct_hdr = readback_rgba16f_texture(device, queue, &direct_tex, w, h);
+
+            let mut enc_ind = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            ssfr.encode_ssfr_pass_indirect(
+                device,
+                queue,
+                &mut enc_ind,
+                &p_buf,
+                total,
+                &cam,
+                &scene_view,
+                None,
+                &indirect_view,
+            );
+            queue.submit([enc_ind.finish()]);
+            let indirect_depth = readback_r32f_texture(device, queue, ssfr.smooth_depth_texture(), w, h);
+            let indirect_hdr = readback_rgba16f_texture(device, queue, &indirect_tex, w, h);
+            let args = readback_indirect_args(device, queue, ssfr.indirect_args_buffer());
+
+            assert_eq!(args[0], 6, "{tag}: vertex_count must be 6");
+            assert_eq!(
+                args[1], expected_liquid,
+                "{tag}: indirect instance_count ({}) must equal exact liquid count ({expected_liquid})",
+                args[1]
+            );
+            let mut max_depth_diff = 0.0_f32;
+            let mut lit_depth_px = 0_usize;
+            for (&d0, &d1) in direct_depth.iter().zip(indirect_depth.iter()) {
+                if d0 > 0.0 {
+                    lit_depth_px += 1;
+                }
+                max_depth_diff = max_depth_diff.max((d0 - d1).abs());
+            }
+            assert!(lit_depth_px > 500, "{tag}: expected visible liquid pixels");
+            assert!(
+                max_depth_diff < 1e-5,
+                "{tag}: indirect culled depth must match direct depth identically (max_diff={max_depth_diff})"
+            );
+            let max_hdr_diff = direct_hdr
+                .iter()
+                .zip(indirect_hdr.iter())
+                .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_hdr_diff < 2e-3,
+                "{tag}: indirect HDR composite must match direct rendering within 1 f16 ULP (max_diff={max_hdr_diff})"
+            );
+            eprintln!(
+                "[SSFR INDIRECT {tag}] total={total} -> liquid_culled={} (skipped {}), lit_px={lit_depth_px}, max_depth_diff={max_depth_diff:.2e}",
+                args[1],
+                total - args[1]
+            );
+        };
+
+        run_verify(&fb_device, &fb_queue, "portable");
+        if let (Some(sg_dev), Some(sg_q)) = (sg_wrap.device(), sg_wrap.queue()) {
+            run_verify(sg_dev, sg_q, "subgroup");
+        }
+    }
+
+    #[test]
+    fn ssfr_motion_vectors_rg16f_writes_accurate_uv_deltas() {
+        let (device, queue) = create_test_device();
+        let (w, h) = (256u32, 256u32);
+        let ssfr = FluidSsfrGpu::new(
+            &device,
+            FluidSsfrConfig {
+                width: w,
+                height: h,
+                particle_radius_scale: 1.0,
+                blur_iterations: 1,
+                ..Default::default()
+            },
+        )
+        .expect("init FluidSsfrGpu motion vectors test");
+
+        // Two moving liquid particles with known distinct world velocities and stationary camera:
+        // Left particle moves right (+X) and down (-Y); Right particle moves left (-X) and up (+Y).
+        let dt = 1.0_f32 / 60.0;
+        let particles = vec![
+            GpuFlipParticle::new_liquid([-0.8, 0.0, -4.0], [6.0, -6.0, 0.0], 0.30, 1),
+            GpuFlipParticle::new_liquid([0.8, 0.0, -4.0], [-6.0, 6.0, 0.0], 0.30, 2),
+        ];
+        let p_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ssfr_mv_particles"),
+            contents: bytemuck::cast_slice(&particles),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
+        let (_scene_tex, scene_view) = make_hdr_target(&device, "ssfr_mv_scene", w, h);
+        let (_target_tex, target_view) = make_hdr_target(&device, "ssfr_mv_target", w, h);
+        let mv_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ssfr_mv_rg16f"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SSFR_MOTION_VECTOR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let mv_view = mv_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let cam = test_camera(w, h);
+        let curr_vp = Mat4::from_cols_array_2d(&cam.proj)
+            .mul_mat4(&Mat4::from_cols_array_2d(&cam.view))
+            .to_cols_array_2d();
+
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        ssfr.encode_ssfr_pass_with_motion_vectors(
+            &device,
+            &queue,
+            &mut enc,
+            &p_buf,
+            particles.len() as u32,
+            &cam,
+            curr_vp,
+            dt,
+            &scene_view,
+            None,
+            Some(&mv_view),
+            &target_view,
+        );
+        queue.submit([enc.finish()]);
+
+        let depth = readback_r32f_texture(&device, &queue, ssfr.smooth_depth_texture(), w, h);
+        let mv = readback_rg16f_texture(&device, &queue, &mv_tex, w, h);
+
+        let mut left_sum = [0.0_f64; 2];
+        let mut left_cnt = 0_usize;
+        let mut right_sum = [0.0_f64; 2];
+        let mut right_cnt = 0_usize;
+        let mut bg_nonzero = 0_usize;
+
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let idx = y * w as usize + x;
+                let [u_mv, v_mv] = mv[idx];
+                assert!(u_mv.is_finite() && v_mv.is_finite(), "non-finite motion vector at ({x},{y})");
+                if depth[idx] == 0.0 {
+                    if u_mv != 0.0 || v_mv != 0.0 {
+                        bg_nonzero += 1;
+                    }
+                } else if x < 128 {
+                    left_sum[0] += f64::from(u_mv);
+                    left_sum[1] += f64::from(v_mv);
+                    left_cnt += 1;
+                } else {
+                    right_sum[0] += f64::from(u_mv);
+                    right_sum[1] += f64::from(v_mv);
+                    right_cnt += 1;
+                }
+            }
+        }
+
+        assert_eq!(bg_nonzero, 0, "background pixels must preserve zero motion vector");
+        assert!(left_cnt > 50 && right_cnt > 50, "expected rasterized moving liquid droplets");
+        let left_mean = [left_sum[0] / left_cnt as f64, left_sum[1] / left_cnt as f64];
+        let right_mean = [right_sum[0] / right_cnt as f64, right_sum[1] / right_cnt as f64];
+        eprintln!(
+            "[SSFR MV] left_px={left_cnt} mean_uv=({:+.5}, {:+.5}) | right_px={right_cnt} mean_uv=({:+.5}, {:+.5})",
+            left_mean[0], left_mean[1], right_mean[0], right_mean[1]
+        );
+
+        // Moving +X -> +delta_u; moving -Y (world down = screen down) -> +delta_v.
+        assert!(
+            left_mean[0] > 0.01 && left_mean[1] > 0.01,
+            "left (+X, -Y) particle must produce (+u, +v) UV delta, got {left_mean:?}"
+        );
+        // Moving -X -> -delta_u; moving +Y (world up = screen up) -> -delta_v.
+        assert!(
+            right_mean[0] < -0.01 && right_mean[1] < -0.01,
+            "right (-X, +Y) particle must produce (-u, -v) UV delta, got {right_mean:?}"
         );
     }
 }

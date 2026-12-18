@@ -66,6 +66,9 @@ const GRID_WG_Z: u32 = 2;
 /// Compute workgroup size for 1D particle passes (`64` threads per workgroup).
 const PARTICLE_WG_SIZE: u32 = 64;
 
+/// Number of 3D Morton Z-order buckets (`16 × 16 × 16 = 4,096`, `12` bits).
+const FLIP_MORTON_BUCKETS: u32 = 4096;
+
 // ============================================================================
 // 1. Enums, 96-Byte GPU Particle, Configuration & Stats
 // ============================================================================
@@ -307,6 +310,8 @@ pub struct FlipGridConfig {
     pub granular_friction_angle_deg: f32,
     /// Capillary cohesion factor for damp `WetSand` particles (default `0.15`).
     pub granular_cohesion: f32,
+    /// Cadence (in simulation steps) for GPU 3D Morton Z-order spatial particle sorting (`0` disables, default `4`).
+    pub morton_sort_interval: u32,
 }
 
 impl Default for FlipGridConfig {
@@ -335,6 +340,7 @@ impl Default for FlipGridConfig {
             smooth_sdf_boundaries: true,
             granular_friction_angle_deg: 32.0,
             granular_cohesion: 0.15,
+            morton_sort_interval: 4,
         }
     }
 }
@@ -578,12 +584,28 @@ const FIXED_SCALE: f32 = 8192.0;
 @group(0) @binding(14) var<storage, read> coarse_pressure_ro: array<f32>;
 @group(0) @binding(15) var<storage, read_write> coarse_rhs_rw: array<f32>;
 @group(0) @binding(16) var<storage, read_write> coarse_flags_rw: array<u32>;
-@group(0) @binding(17) var<storage, read_write> bed_sdf_rw: array<vec4<f32>>;
-@group(0) @binding(18) var<storage, read> bed_sdf_ro: array<vec4<f32>>;
+@group(0) @binding(17) var<storage, read_write> bed_sdf_rw: array<vec2<u32>>;
+@group(0) @binding(18) var<storage, read> bed_sdf_ro: array<vec2<u32>>;
 @group(0) @binding(19) var<storage, read_write> vorticity_rw: array<vec4<f32>>;
 @group(0) @binding(20) var<storage, read> vorticity_ro: array<vec4<f32>>;
 @group(0) @binding(21) var<storage, read> coarse_rhs_ro: array<f32>;
 @group(0) @binding(22) var<storage, read> coarse_flags_ro: array<u32>;
+@group(0) @binding(23) var<storage, read> particles_ro: array<FlipParticle>;
+@group(0) @binding(24) var<storage, read_write> morton_counts_rw: array<atomic<u32>>;
+@group(0) @binding(25) var<storage, read_write> morton_tags_rw: array<u32>;
+@group(0) @binding(26) var<storage, read_write> particles_scratch_rw: array<FlipParticle>;
+
+fn pack_sdf_vec4(v: vec4<f32>) -> vec2<u32> {
+    let clamped = vec4<f32>(
+        clamp(v.xyz, vec3<f32>(-1.0), vec3<f32>(1.0)),
+        clamp(v.w, -60000.0, 60000.0),
+    );
+    return vec2<u32>(pack2x16float(clamped.xy), pack2x16float(clamped.zw));
+}
+
+fn unpack_sdf_vec4(p: vec2<u32>) -> vec4<f32> {
+    return vec4<f32>(unpack2x16float(p.x), unpack2x16float(p.y));
+}
 
 fn voxel_idx(x: u32, y: u32, z: u32) -> u32 {
     let nx = u_flip.dims.x;
@@ -674,7 +696,7 @@ fn cs_flip_build_sdf(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let sdf = select(min_dist, -min_dist, inside);
-    bed_sdf_rw[voxel_idx(gid.x, gid.y, gid.z)] = vec4<f32>(n_hf.x, n_hf.y, n_hf.z, sdf);
+    bed_sdf_rw[voxel_idx(gid.x, gid.y, gid.z)] = pack_sdf_vec4(vec4<f32>(n_hf.x, n_hf.y, n_hf.z, sdf));
 }
 
 @compute @workgroup_size(8, 4, 2)
@@ -687,7 +709,7 @@ fn cs_flip_build_sdf_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let idx = voxel_idx(gid.x, gid.y, gid.z);
-    let center = bed_sdf_ro[idx];
+    let center = unpack_sdf_vec4(bed_sdf_ro[idx]);
     let gx_i = i32(gid.x);
     let gy_i = i32(gid.y);
     let gz_i = i32(gid.z);
@@ -706,7 +728,7 @@ fn cs_flip_build_sdf_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
             for (var dx_i = -1; dx_i <= 1; dx_i = dx_i + 1) {
                 let wx_s = select(1.0, 2.0, dx_i == 0);
                 let sx_u = u32(clamp(gx_i + dx_i, 0, nx_m1));
-                let s_val = bed_sdf_ro[voxel_idx(sx_u, sy_u, sz_u)].w;
+                let s_val = unpack_sdf_vec4(bed_sdf_ro[voxel_idx(sx_u, sy_u, sz_u)]).w;
                 grad.x += f32(dx_i) * wy_s * wz_s * s_val;
                 grad.y += f32(dy) * wx_s * wz_s * s_val;
                 grad.z += f32(dz) * wx_s * wy_s * s_val;
@@ -716,7 +738,95 @@ fn cs_flip_build_sdf_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let glen = length(grad);
     let n = select(vec3<f32>(0.0, 1.0, 0.0), grad / glen, glen > 1e-5);
-    bed_sdf_rw[idx] = vec4<f32>(n.x, n.y, n.z, center.w);
+    bed_sdf_rw[idx] = pack_sdf_vec4(vec4<f32>(n.x, n.y, n.z, center.w));
+}
+
+// ----------------------------------------------------------------------------
+// Pass M0/M1/M2: 12-bit 3D Morton Z-Order Particle Spatial Sort (4,096 buckets)
+// ----------------------------------------------------------------------------
+fn expand_morton_4bits(v_in: u32) -> u32 {
+    var v = v_in & 15u;
+    v = (v | (v << 4u)) & 0x00C3u;
+    v = (v | (v << 2u)) & 0x0249u;
+    return v;
+}
+
+fn particle_morton_bucket(pos: vec3<f32>) -> u32 {
+    let origin = u_flip.grid_origin.xyz;
+    let dx = u_flip.grid_origin.w;
+    let span = vec3<f32>(f32(u_flip.dims.x), f32(u_flip.dims.y), f32(u_flip.dims.z)) * dx;
+    let norm = clamp((pos - origin) / max(span, vec3<f32>(1e-4)), vec3<f32>(0.0), vec3<f32>(0.9999));
+    let mx = u32(norm.x * 16.0);
+    let my = u32(norm.y * 16.0);
+    let mz = u32(norm.z * 16.0);
+    return expand_morton_4bits(mx) | (expand_morton_4bits(mz) << 1u) | (expand_morton_4bits(my) << 2u);
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn cs_flip_morton_clear(@builtin(local_invocation_index) lid: u32) {
+    let base = lid * 16u;
+    for (var k = 0u; k < 16u; k = k + 1u) {
+        atomicStore(&morton_counts_rw[base + k], 0u);
+    }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_flip_morton_count(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let pid = gid.x;
+    if (pid >= u_flip.dims.w) {
+        return;
+    }
+    let pos = particles_ro[pid].pos_age.xyz;
+    let bucket = particle_morton_bucket(pos);
+    let slot = atomicAdd(&morton_counts_rw[bucket], 1u);
+    morton_tags_rw[pid] = (bucket << 20u) | (slot & 0xFFFFFu);
+}
+
+var<workgroup> wg_morton_scan: array<u32, 256>;
+
+@compute @workgroup_size(256, 1, 1)
+fn cs_flip_morton_prefix(@builtin(local_invocation_index) lid: u32) {
+    let base = lid * 16u;
+    var local_counts: array<u32, 16>;
+    var block_sum = 0u;
+    for (var k = 0u; k < 16u; k = k + 1u) {
+        let c = atomicLoad(&morton_counts_rw[base + k]);
+        local_counts[k] = c;
+        block_sum = block_sum + c;
+    }
+    wg_morton_scan[lid] = block_sum;
+    workgroupBarrier();
+
+    for (var stride = 1u; stride < 256u; stride = stride << 1u) {
+        var add_v = 0u;
+        if (lid >= stride) {
+            add_v = wg_morton_scan[lid - stride];
+        }
+        workgroupBarrier();
+        wg_morton_scan[lid] = wg_morton_scan[lid] + add_v;
+        workgroupBarrier();
+    }
+
+    var running = select(0u, wg_morton_scan[lid - 1u], lid > 0u);
+    for (var k = 0u; k < 16u; k = k + 1u) {
+        atomicStore(&morton_counts_rw[base + k], running);
+        running = running + local_counts[k];
+    }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_flip_morton_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let pid = gid.x;
+    if (pid >= u_flip.dims.w) {
+        return;
+    }
+    let tag = morton_tags_rw[pid];
+    let bucket = tag >> 20u;
+    let slot = tag & 0xFFFFFu;
+    let dst = atomicLoad(&morton_counts_rw[bucket]) + slot;
+    if (dst < u_flip.dims.w) {
+        particles_scratch_rw[dst] = particles_ro[pid];
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -741,7 +851,7 @@ fn cs_flip_clear_grid(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var is_solid = voxel_y <= bed_y;
     if (smooth_sdf) {
-        let sdf = bed_sdf_ro[idx].w;
+        let sdf = unpack_sdf_vec4(bed_sdf_ro[idx]).w;
         is_solid = sdf <= -0.15 * dx;
     }
     if (gid.y == 0u) {
@@ -756,6 +866,11 @@ fn cs_flip_clear_grid(@builtin(global_invocation_id) gid: vec3<u32>) {
     cell_density_rw[idx] = 0.0;
     pressure_rw[idx] = 0.0;
     mac_vel_rw[idx] = vec4<f32>(0.0, 0.0, 0.0, f32(flag));
+    let m_base = idx * 4u;
+    atomicStore(&mac_accum[m_base + 0u], 0);
+    atomicStore(&mac_accum[m_base + 1u], 0);
+    atomicStore(&mac_accum[m_base + 2u], 0);
+    atomicStore(&mac_accum[m_base + 3u], 0);
 }
 
 // ----------------------------------------------------------------------------
@@ -806,92 +921,193 @@ fn drucker_prager_effective_c(
     return w_spin + iso * vol_scale + d_dev * (1.0 - shear_resist);
 }
 
+// 8x6x8 workgroup-local atomic accumulator tile: 384 voxels * 4 atomic<i32> = 6,144 B + 16 B anchor <= 8 KB.
+var<workgroup> wg_p2g_tile: array<atomic<i32>, 1536>;
+var<workgroup> wg_p2g_origin: vec3<i32>;
+var<workgroup> wg_p2g_has_anchor: u32;
+
 @compute @workgroup_size(64, 1, 1)
-fn cs_flip_p2g(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cs_flip_p2g(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+) {
     let pid = gid.x;
-    if (pid >= u_flip.dims.w) {
-        return;
-    }
-
-    let p = particles[pid];
-    if ((p.kind_flags.y & FLAG_ACTIVE) == 0u) {
-        return;
-    }
-
+    let lid = lid_v.x;
     let nx = u_flip.dims.x;
     let ny = u_flip.dims.y;
     let nz = u_flip.dims.z;
+    let total_p = u_flip.dims.w;
     let origin = u_flip.grid_origin.xyz;
     let dx = u_flip.grid_origin.w;
-    let max_vel = u_flip.sim_params.w * 2.0;
+    let g_max = vec3<f32>(f32(nx) - 2.001, f32(ny) - 2.001, f32(nz) - 2.001);
 
-    let pos = p.pos_age.xyz;
-    let vel = p.vel_mass.xyz;
-    let mass = clamp(p.vel_mass.w, 0.05, 10.0);
-    let is_granular = ((p.kind_flags.y & FLAG_GRANULAR) != 0u) || (p.kind_flags.x == PHASE_WET_SAND);
-    var c_mat = mat3x3<f32>(
-        p.c_col0_phase.xyz,
-        p.c_col1_foam.xyz,
-        p.c_col2_size.xyz
-    );
-    if (is_granular) {
-        c_mat = drucker_prager_effective_c(
-            c_mat,
-            p.c_col1_foam.w,
-            u_flip.mg_vort_params.z,
-            u_flip.mg_vort_params.w
-        );
+    // Clear 384-voxel workgroup tile (6 voxels per thread) + select workgroup anchor from median particle.
+    let clear_base = lid * 24u;
+    for (var k = 0u; k < 24u; k = k + 1u) {
+        atomicStore(&wg_p2g_tile[clear_base + k], 0);
+    }
+    if (lid == 0u) {
+        let mid_pid = min(wg_id.x * 64u + 32u, total_p - 1u);
+        let anchor_p = particles[mid_pid];
+        if ((anchor_p.kind_flags.y & FLAG_ACTIVE) != 0u) {
+            let g_a = clamp((anchor_p.pos_age.xyz - origin) / dx, vec3<f32>(1.0), g_max);
+            wg_p2g_origin = vec3<i32>(floor(g_a)) - vec3<i32>(3, 2, 3);
+            wg_p2g_has_anchor = 1u;
+        } else {
+            wg_p2g_origin = vec3<i32>(0);
+            wg_p2g_has_anchor = 0u;
+        }
+    }
+    workgroupBarrier();
+
+    if (pid < total_p) {
+        let p = particles[pid];
+        if ((p.kind_flags.y & FLAG_ACTIVE) != 0u) {
+            let max_vel = u_flip.sim_params.w * 2.0;
+            let pos = p.pos_age.xyz;
+            let vel = p.vel_mass.xyz;
+            let mass = clamp(p.vel_mass.w, 0.05, 10.0);
+            let is_granular = ((p.kind_flags.y & FLAG_GRANULAR) != 0u) || (p.kind_flags.x == PHASE_WET_SAND);
+            var c_mat = mat3x3<f32>(
+                p.c_col0_phase.xyz,
+                p.c_col1_foam.xyz,
+                p.c_col2_size.xyz
+            );
+            if (is_granular) {
+                c_mat = drucker_prager_effective_c(
+                    c_mat,
+                    p.c_col1_foam.w,
+                    u_flip.mg_vort_params.z,
+                    u_flip.mg_vort_params.w
+                );
+            }
+
+            let g = (pos - origin) / dx;
+            let g_safe = clamp(g, vec3<f32>(1.0, 1.0, 1.0), g_max);
+            let cell_base = vec3<i32>(floor(g_safe));
+            let f = g_safe - (vec3<f32>(cell_base) + 0.5);
+
+            let wx = quad_bspline_weights(f.x);
+            let wy = quad_bspline_weights(f.y);
+            let wz = quad_bspline_weights(f.z);
+
+            let tile_origin = wg_p2g_origin;
+            let rel_base = cell_base - tile_origin;
+            let fits_tile = (wg_p2g_has_anchor != 0u)
+                && (rel_base.x >= 1 && rel_base.x <= 6)
+                && (rel_base.y >= 1 && rel_base.y <= 4)
+                && (rel_base.z >= 1 && rel_base.z <= 6);
+
+            if (fits_tile) {
+                for (var dz = -1; dz <= 1; dz = dz + 1) {
+                    let wz_v = wz[u32(dz + 1)];
+                    let lz = u32(rel_base.z + dz);
+                    let gz = u32(cell_base.z + dz);
+                    for (var dy = -1; dy <= 1; dy = dy + 1) {
+                        let wyz_v = wy[u32(dy + 1)] * wz_v;
+                        let ly = u32(rel_base.y + dy);
+                        let gy = u32(cell_base.y + dy);
+                        for (var dx_i = -1; dx_i <= 1; dx_i = dx_i + 1) {
+                            let w = wx[u32(dx_i + 1)] * wyz_v;
+                            if (w < 1e-5) {
+                                continue;
+                            }
+                            let mw = mass * w;
+                            let m_fixed = i32(round(clamp(mw * FIXED_SCALE, 0.0, 2000000.0)));
+                            if (m_fixed <= 0) {
+                                continue;
+                            }
+                            let lx = u32(rel_base.x + dx_i);
+                            let gx = u32(cell_base.x + dx_i);
+                            let node_g = vec3<f32>(f32(gx) + 0.5, f32(gy) + 0.5, f32(gz) + 0.5);
+                            let dpos = (node_g - g_safe) * dx;
+                            let v_apic = clamp(vel + c_mat * dpos, vec3<f32>(-max_vel), vec3<f32>(max_vel));
+
+                            let t_base = ((lz * 6u + ly) * 8u + lx) * 4u;
+                            let mx_fixed = i32(round(clamp(mw * v_apic.x * FIXED_SCALE, -10000000.0, 10000000.0)));
+                            let my_fixed = i32(round(clamp(mw * v_apic.y * FIXED_SCALE, -10000000.0, 10000000.0)));
+                            let mz_fixed = i32(round(clamp(mw * v_apic.z * FIXED_SCALE, -10000000.0, 10000000.0)));
+
+                            atomicAdd(&wg_p2g_tile[t_base + 0u], mx_fixed);
+                            atomicAdd(&wg_p2g_tile[t_base + 1u], my_fixed);
+                            atomicAdd(&wg_p2g_tile[t_base + 2u], mz_fixed);
+                            atomicAdd(&wg_p2g_tile[t_base + 3u], m_fixed);
+                        }
+                    }
+                }
+            } else {
+                for (var dz = -1; dz <= 1; dz = dz + 1) {
+                    let wz_v = wz[u32(dz + 1)];
+                    let gz = u32(cell_base.z + dz);
+                    for (var dy = -1; dy <= 1; dy = dy + 1) {
+                        let wyz_v = wy[u32(dy + 1)] * wz_v;
+                        let gy = u32(cell_base.y + dy);
+                        for (var dx_i = -1; dx_i <= 1; dx_i = dx_i + 1) {
+                            let w = wx[u32(dx_i + 1)] * wyz_v;
+                            if (w < 1e-5) {
+                                continue;
+                            }
+                            let gx = u32(cell_base.x + dx_i);
+                            let n_idx = voxel_idx(gx, gy, gz);
+                            if (cell_flags_ro[n_idx] == CELL_SOLID) {
+                                continue;
+                            }
+
+                            let node_g = vec3<f32>(f32(gx) + 0.5, f32(gy) + 0.5, f32(gz) + 0.5);
+                            let dpos = (node_g - g_safe) * dx;
+                            let v_apic = clamp(vel + c_mat * dpos, vec3<f32>(-max_vel), vec3<f32>(max_vel));
+
+                            let mw = mass * w;
+                            let m_fixed = i32(round(clamp(mw * FIXED_SCALE, 0.0, 2000000.0)));
+                            if (m_fixed <= 0) {
+                                continue;
+                            }
+
+                            let base = n_idx * 4u;
+                            let mx_fixed = i32(round(clamp(mw * v_apic.x * FIXED_SCALE, -10000000.0, 10000000.0)));
+                            let my_fixed = i32(round(clamp(mw * v_apic.y * FIXED_SCALE, -10000000.0, 10000000.0)));
+                            let mz_fixed = i32(round(clamp(mw * v_apic.z * FIXED_SCALE, -10000000.0, 10000000.0)));
+
+                            atomicAdd(&mac_accum[base + 0u], mx_fixed);
+                            atomicAdd(&mac_accum[base + 1u], my_fixed);
+                            atomicAdd(&mac_accum[base + 2u], mz_fixed);
+                            atomicAdd(&mac_accum[base + 3u], m_fixed);
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    let g = (pos - origin) / dx;
-    let g_safe = clamp(
-        g,
-        vec3<f32>(1.0, 1.0, 1.0),
-        vec3<f32>(f32(nx) - 2.001, f32(ny) - 2.001, f32(nz) - 2.001)
-    );
-    let cell_base = vec3<i32>(floor(g_safe));
-    let f = g_safe - (vec3<f32>(cell_base) + 0.5);
+    workgroupBarrier();
 
-    let wx = quad_bspline_weights(f.x);
-    let wy = quad_bspline_weights(f.y);
-    let wz = quad_bspline_weights(f.z);
-
-    for (var dz = -1; dz <= 1; dz = dz + 1) {
-        let wz_v = wz[u32(dz + 1)];
-        let gz = u32(cell_base.z + dz);
-        for (var dy = -1; dy <= 1; dy = dy + 1) {
-            let wyz_v = wy[u32(dy + 1)] * wz_v;
-            let gy = u32(cell_base.y + dy);
-            for (var dx_i = -1; dx_i <= 1; dx_i = dx_i + 1) {
-                let w = wx[u32(dx_i + 1)] * wyz_v;
-                if (w < 1e-5) {
-                    continue;
+    if (wg_p2g_has_anchor != 0u) {
+        let tile_origin = wg_p2g_origin;
+        let nx_i = i32(nx);
+        let ny_i = i32(ny);
+        let nz_i = i32(nz);
+        for (var v = lid; v < 384u; v = v + 64u) {
+            let t_base = v * 4u;
+            let m_sum = atomicLoad(&wg_p2g_tile[t_base + 3u]);
+            if (m_sum <= 0) {
+                continue;
+            }
+            let lx = i32(v & 7u);
+            let ly = i32((v >> 3u) % 6u);
+            let lz = i32(v >> 3u) / 6;
+            let gx = tile_origin.x + lx;
+            let gy = tile_origin.y + ly;
+            let gz = tile_origin.z + lz;
+            if (gx >= 0 && gx < nx_i && gy >= 0 && gy < ny_i && gz >= 0 && gz < nz_i) {
+                let n_idx = voxel_idx(u32(gx), u32(gy), u32(gz));
+                if (cell_flags_ro[n_idx] != CELL_SOLID) {
+                    let g_base = n_idx * 4u;
+                    atomicAdd(&mac_accum[g_base + 0u], atomicLoad(&wg_p2g_tile[t_base + 0u]));
+                    atomicAdd(&mac_accum[g_base + 1u], atomicLoad(&wg_p2g_tile[t_base + 1u]));
+                    atomicAdd(&mac_accum[g_base + 2u], atomicLoad(&wg_p2g_tile[t_base + 2u]));
+                    atomicAdd(&mac_accum[g_base + 3u], m_sum);
                 }
-                let gx = u32(cell_base.x + dx_i);
-                let n_idx = voxel_idx(gx, gy, gz);
-                if (cell_flags_ro[n_idx] == CELL_SOLID) {
-                    continue;
-                }
-
-                let node_g = vec3<f32>(f32(gx) + 0.5, f32(gy) + 0.5, f32(gz) + 0.5);
-                let dpos = (node_g - g_safe) * dx;
-                let v_apic = clamp(vel + c_mat * dpos, vec3<f32>(-max_vel), vec3<f32>(max_vel));
-
-                let mw = mass * w;
-                let m_fixed = i32(round(clamp(mw * FIXED_SCALE, 0.0, 2000000.0)));
-                if (m_fixed <= 0) {
-                    continue;
-                }
-
-                let base = n_idx * 4u;
-                let mx_fixed = i32(round(clamp(mw * v_apic.x * FIXED_SCALE, -10000000.0, 10000000.0)));
-                let my_fixed = i32(round(clamp(mw * v_apic.y * FIXED_SCALE, -10000000.0, 10000000.0)));
-                let mz_fixed = i32(round(clamp(mw * v_apic.z * FIXED_SCALE, -10000000.0, 10000000.0)));
-
-                atomicAdd(&mac_accum[base + 0u], mx_fixed);
-                atomicAdd(&mac_accum[base + 1u], my_fixed);
-                atomicAdd(&mac_accum[base + 2u], mz_fixed);
-                atomicAdd(&mac_accum[base + 3u], m_fixed);
             }
         }
     }
@@ -1249,7 +1465,7 @@ fn sdf_slip_corr_for_cell(gx: u32, gy: u32, gz: u32) -> vec3<f32> {
         return vec3<f32>(0.0);
     }
     let dx = u_flip.grid_origin.w;
-    let sdf_v = bed_sdf_ro[idx];
+    let sdf_v = unpack_sdf_vec4(bed_sdf_ro[idx]);
     let sdf = sdf_v.w;
     let band = 1.15 * dx;
     if (sdf >= band || sdf <= -0.15 * dx) {
@@ -1556,11 +1772,15 @@ fn cs_flip_pressure_rb_black(@builtin(global_invocation_id) gid: vec3<u32>) {
     fine_rb_sor_pass(gid, 1u);
 }
 
-// Fused 2-sweep 8x8x8 tile-local Fine Red-Black SOR smoother in var<workgroup>
+// Fused 2-sweep 8x8x8 tile-local Fine Red-Black SOR smoother in var<workgroup> (<= 8 KB: 6,308 B)
 var<workgroup> fg_p: array<f32, 1000>;
-var<workgroup> fg_flag: array<u32, 1000>;
+var<workgroup> fg_flag_packed: array<atomic<u32>, 64>;
 var<workgroup> fg_div: array<f32, 512>;
 var<workgroup> fg_has_fluid: atomic<u32>;
+
+fn fg_get_flag(tile_idx: u32) -> u32 {
+    return (atomicLoad(&fg_flag_packed[tile_idx >> 4u]) >> ((tile_idx & 15u) * 2u)) & 3u;
+}
 
 @compute @workgroup_size(8, 8, 4)
 fn cs_flip_pressure_rb_fused(
@@ -1570,6 +1790,9 @@ fn cs_flip_pressure_rb_fused(
     let tid = (lid.z * 8u + lid.y) * 8u + lid.x; // 0..255
     if (tid == 0u) {
         atomicStore(&fg_has_fluid, 0u);
+    }
+    if (tid < 64u) {
+        atomicStore(&fg_flag_packed[tid], 0u);
     }
     workgroupBarrier();
 
@@ -1600,7 +1823,9 @@ fn cs_flip_pressure_rb_fused(
             }
         }
         let tile_idx = (iz + 1u) * 100u + (iy + 1u) * 10u + (ix + 1u);
-        fg_flag[tile_idx] = f_val;
+        if (f_val != 0u) {
+            atomicOr(&fg_flag_packed[tile_idx >> 4u], (f_val & 3u) << ((tile_idx & 15u) * 2u));
+        }
         fg_p[tile_idx] = p_val;
         fg_div[j] = d_val;
     }
@@ -1630,7 +1855,9 @@ fn cs_flip_pressure_rb_fused(
                 f_val = CELL_AIR;
             }
             fg_p[i] = p_val;
-            fg_flag[i] = f_val;
+            if (f_val != 0u) {
+                atomicOr(&fg_flag_packed[i >> 4u], (f_val & 3u) << ((i & 15u) * 2u));
+            }
         }
     }
     workgroupBarrier();
@@ -1649,27 +1876,27 @@ fn cs_flip_pressure_rb_fused(
     let gy = base.y + i32(iy);
     let gz = base.z + i32(iz);
 
-    let r_fluid = (r_gx < nx && gy < ny && gz < nz) && (fg_flag[r_tile] == CELL_FLUID);
-    let b_fluid = (b_gx < nx && gy < ny && gz < nz) && (fg_flag[b_tile] == CELL_FLUID);
+    let r_fluid = (r_gx < nx && gy < ny && gz < nz) && (fg_get_flag(r_tile) == CELL_FLUID);
+    let b_fluid = (b_gx < nx && gy < ny && gz < nz) && (fg_get_flag(b_tile) == CELL_FLUID);
 
     var r_inv_faces = 0.0;
     if (r_fluid) {
-        let nf = f32(fg_flag[r_tile - 1u] != CELL_SOLID)
-               + f32(fg_flag[r_tile + 1u] != CELL_SOLID)
-               + f32(fg_flag[r_tile - 10u] != CELL_SOLID)
-               + f32(fg_flag[r_tile + 10u] != CELL_SOLID)
-               + f32(fg_flag[r_tile - 100u] != CELL_SOLID)
-               + f32(fg_flag[r_tile + 100u] != CELL_SOLID);
+        let nf = f32(fg_get_flag(r_tile - 1u) != CELL_SOLID)
+               + f32(fg_get_flag(r_tile + 1u) != CELL_SOLID)
+               + f32(fg_get_flag(r_tile - 10u) != CELL_SOLID)
+               + f32(fg_get_flag(r_tile + 10u) != CELL_SOLID)
+               + f32(fg_get_flag(r_tile - 100u) != CELL_SOLID)
+               + f32(fg_get_flag(r_tile + 100u) != CELL_SOLID);
         if (nf > 0.5) { r_inv_faces = 1.0 / nf; }
     }
     var b_inv_faces = 0.0;
     if (b_fluid) {
-        let nf = f32(fg_flag[b_tile - 1u] != CELL_SOLID)
-               + f32(fg_flag[b_tile + 1u] != CELL_SOLID)
-               + f32(fg_flag[b_tile - 10u] != CELL_SOLID)
-               + f32(fg_flag[b_tile + 10u] != CELL_SOLID)
-               + f32(fg_flag[b_tile - 100u] != CELL_SOLID)
-               + f32(fg_flag[b_tile + 100u] != CELL_SOLID);
+        let nf = f32(fg_get_flag(b_tile - 1u) != CELL_SOLID)
+               + f32(fg_get_flag(b_tile + 1u) != CELL_SOLID)
+               + f32(fg_get_flag(b_tile - 10u) != CELL_SOLID)
+               + f32(fg_get_flag(b_tile + 10u) != CELL_SOLID)
+               + f32(fg_get_flag(b_tile - 100u) != CELL_SOLID)
+               + f32(fg_get_flag(b_tile + 100u) != CELL_SOLID);
         if (nf > 0.5) { b_inv_faces = 1.0 / nf; }
     }
 
@@ -1862,10 +2089,14 @@ fn cs_flip_mg_coarse_rb_black(@builtin(global_invocation_id) gid: vec3<u32>) {
     coarse_rb_sor_pass(gid, 1u);
 }
 
-// Fused 8x8x8 tile-local Red-Black SOR coarse-grid solver in var<workgroup> (4 sweeps/dispatch)
+// Fused 8x8x8 tile-local Red-Black SOR coarse-grid solver in var<workgroup> (<= 8 KB: 6,304 B, 4 sweeps/dispatch)
 var<workgroup> cg_p: array<f32, 1000>;
-var<workgroup> cg_flag: array<u32, 1000>;
+var<workgroup> cg_flag_packed: array<atomic<u32>, 64>;
 var<workgroup> cg_rhs: array<f32, 512>;
+
+fn cg_get_flag(tile_idx: u32) -> u32 {
+    return (atomicLoad(&cg_flag_packed[tile_idx >> 4u]) >> ((tile_idx & 15u) * 2u)) & 3u;
+}
 
 @compute @workgroup_size(8, 8, 4)
 fn cs_flip_mg_coarse_rb_fused(
@@ -1878,6 +2109,11 @@ fn cs_flip_mg_coarse_rb_fused(
     let solid_walls = u_flip.flags_pad.x != 0u;
     let base = vec3<i32>(i32(wg_id.x) * 8, i32(wg_id.y) * 8, i32(wg_id.z) * 8);
     let tid = (lid.z * 8u + lid.y) * 8u + lid.x; // 0..255
+
+    if (tid < 64u) {
+        atomicStore(&cg_flag_packed[tid], 0u);
+    }
+    workgroupBarrier();
 
     for (var i = tid; i < 1000u; i = i + 256u) {
         let lx = i % 10u;
@@ -1898,7 +2134,9 @@ fn cs_flip_mg_coarse_rb_fused(
             f_val = CELL_AIR;
         }
         cg_p[i] = p_val;
-        cg_flag[i] = f_val;
+        if (f_val != 0u) {
+            atomicOr(&cg_flag_packed[i >> 4u], (f_val & 3u) << ((i & 15u) * 2u));
+        }
     }
 
     for (var j = tid; j < 512u; j = j + 256u) {
@@ -1933,27 +2171,27 @@ fn cs_flip_mg_coarse_rb_fused(
 
     let r_in = r_gx < cnx && gy < cny && gz < cnz;
     let b_in = b_gx < cnx && gy < cny && gz < cnz;
-    let r_fluid = r_in && (cg_flag[r_tile] == CELL_FLUID);
-    let b_fluid = b_in && (cg_flag[b_tile] == CELL_FLUID);
+    let r_fluid = r_in && (cg_get_flag(r_tile) == CELL_FLUID);
+    let b_fluid = b_in && (cg_get_flag(b_tile) == CELL_FLUID);
 
     var r_inv_faces = 0.0;
     if (r_fluid) {
-        let nf = f32(cg_flag[r_tile - 1u] != CELL_SOLID)
-               + f32(cg_flag[r_tile + 1u] != CELL_SOLID)
-               + f32(cg_flag[r_tile - 10u] != CELL_SOLID)
-               + f32(cg_flag[r_tile + 10u] != CELL_SOLID)
-               + f32(cg_flag[r_tile - 100u] != CELL_SOLID)
-               + f32(cg_flag[r_tile + 100u] != CELL_SOLID);
+        let nf = f32(cg_get_flag(r_tile - 1u) != CELL_SOLID)
+               + f32(cg_get_flag(r_tile + 1u) != CELL_SOLID)
+               + f32(cg_get_flag(r_tile - 10u) != CELL_SOLID)
+               + f32(cg_get_flag(r_tile + 10u) != CELL_SOLID)
+               + f32(cg_get_flag(r_tile - 100u) != CELL_SOLID)
+               + f32(cg_get_flag(r_tile + 100u) != CELL_SOLID);
         if (nf > 0.5) { r_inv_faces = 1.0 / nf; }
     }
     var b_inv_faces = 0.0;
     if (b_fluid) {
-        let nf = f32(cg_flag[b_tile - 1u] != CELL_SOLID)
-               + f32(cg_flag[b_tile + 1u] != CELL_SOLID)
-               + f32(cg_flag[b_tile - 10u] != CELL_SOLID)
-               + f32(cg_flag[b_tile + 10u] != CELL_SOLID)
-               + f32(cg_flag[b_tile - 100u] != CELL_SOLID)
-               + f32(cg_flag[b_tile + 100u] != CELL_SOLID);
+        let nf = f32(cg_get_flag(b_tile - 1u) != CELL_SOLID)
+               + f32(cg_get_flag(b_tile + 1u) != CELL_SOLID)
+               + f32(cg_get_flag(b_tile - 10u) != CELL_SOLID)
+               + f32(cg_get_flag(b_tile + 10u) != CELL_SOLID)
+               + f32(cg_get_flag(b_tile - 100u) != CELL_SOLID)
+               + f32(cg_get_flag(b_tile + 100u) != CELL_SOLID);
         if (nf > 0.5) { b_inv_faces = 1.0 / nf; }
     }
 
@@ -2199,14 +2437,14 @@ fn sample_bed_sdf(pos_world: vec3<f32>) -> vec4<f32> {
     let k1 = min(k0 + 1u, nz - 1u);
     let f = c - vec3<f32>(f32(i0), f32(j0), f32(k0));
 
-    let s000 = bed_sdf_ro[voxel_idx(i0, j0, k0)];
-    let s100 = bed_sdf_ro[voxel_idx(i1, j0, k0)];
-    let s010 = bed_sdf_ro[voxel_idx(i0, j1, k0)];
-    let s110 = bed_sdf_ro[voxel_idx(i1, j1, k0)];
-    let s001 = bed_sdf_ro[voxel_idx(i0, j0, k1)];
-    let s101 = bed_sdf_ro[voxel_idx(i1, j0, k1)];
-    let s011 = bed_sdf_ro[voxel_idx(i0, j1, k1)];
-    let s111 = bed_sdf_ro[voxel_idx(i1, j1, k1)];
+    let s000 = unpack_sdf_vec4(bed_sdf_ro[voxel_idx(i0, j0, k0)]);
+    let s100 = unpack_sdf_vec4(bed_sdf_ro[voxel_idx(i1, j0, k0)]);
+    let s010 = unpack_sdf_vec4(bed_sdf_ro[voxel_idx(i0, j1, k0)]);
+    let s110 = unpack_sdf_vec4(bed_sdf_ro[voxel_idx(i1, j1, k0)]);
+    let s001 = unpack_sdf_vec4(bed_sdf_ro[voxel_idx(i0, j0, k1)]);
+    let s101 = unpack_sdf_vec4(bed_sdf_ro[voxel_idx(i1, j0, k1)]);
+    let s011 = unpack_sdf_vec4(bed_sdf_ro[voxel_idx(i0, j1, k1)]);
+    let s111 = unpack_sdf_vec4(bed_sdf_ro[voxel_idx(i1, j1, k1)]);
 
     let z0 = mix(mix(s000, s100, f.x), mix(s010, s110, f.x), f.y);
     let z1 = mix(mix(s001, s101, f.x), mix(s011, s111, f.x), f.y);
@@ -2262,16 +2500,10 @@ fn sample_bed_height_and_normal(world_x: f32, world_z: f32) -> vec4<f32> {
     return vec4<f32>(n.x, n.y, n.z, h);
 }
 
-@compute @workgroup_size(64, 1, 1)
-fn cs_flip_g2p(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let pid = gid.x;
-    if (pid >= u_flip.dims.w) {
-        return;
-    }
-
-    var p = particles[pid];
+fn run_g2p_particle(p_in: FlipParticle) -> FlipParticle {
+    var p = p_in;
     if ((p.kind_flags.y & FLAG_ACTIVE) == 0u) {
-        return;
+        return p;
     }
 
     let nx = u_flip.dims.x;
@@ -2526,8 +2758,29 @@ fn cs_flip_g2p(@builtin(global_invocation_id) gid: vec3<u32>) {
     p.c_col1_foam = vec4<f32>(clamp(c1, vec3<f32>(-c_clamp), vec3<f32>(c_clamp)), foam_val);
     p.c_col2_size = vec4<f32>(clamp(c2, vec3<f32>(-c_clamp), vec3<f32>(c_clamp)), radius);
     p.kind_flags = vec4<u32>(phase, flags, p.kind_flags.z, p.kind_flags.w);
+    return p;
+}
 
-    particles[pid] = p;
+@compute @workgroup_size(64, 1, 1)
+fn cs_flip_g2p(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let pid = gid.x;
+    if (pid >= u_flip.dims.w) {
+        return;
+    }
+    let p_in = particles[pid];
+    if ((p_in.kind_flags.y & FLAG_ACTIVE) == 0u) {
+        return;
+    }
+    particles[pid] = run_g2p_particle(p_in);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_flip_g2p_sorted(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let pid = gid.x;
+    if (pid >= u_flip.dims.w) {
+        return;
+    }
+    particles[pid] = run_g2p_particle(particles_ro[pid]);
 }
 "#;
 
@@ -2589,6 +2842,9 @@ pub struct FluidFlipGpu {
     config: FlipGridConfig,
     uniform_buf: wgpu::Buffer,
     particle_buf: wgpu::Buffer,
+    particle_scratch_buf: wgpu::Buffer,
+    morton_counts_buf: wgpu::Buffer,
+    morton_tags_buf: wgpu::Buffer,
     mac_accum_buf: wgpu::Buffer,
     mac_vel_curr_buf: wgpu::Buffer,
     mac_vel_prev_buf: wgpu::Buffer,
@@ -2607,7 +2863,13 @@ pub struct FluidFlipGpu {
     #[allow(dead_code)]
     coarse_flags_buf: wgpu::Buffer,
     sdf_dirty: AtomicBool,
+    sort_dirty: AtomicBool,
+    step_counter: u32,
 
+    pipe_morton_clear: wgpu::ComputePipeline,
+    pipe_morton_count: wgpu::ComputePipeline,
+    pipe_morton_prefix: wgpu::ComputePipeline,
+    pipe_morton_scatter: wgpu::ComputePipeline,
     pipe_build_sdf: wgpu::ComputePipeline,
     pipe_build_sdf_grad: wgpu::ComputePipeline,
     pipe_clear_grid: wgpu::ComputePipeline,
@@ -2623,11 +2885,16 @@ pub struct FluidFlipGpu {
     pipe_mg_prolongate: wgpu::ComputePipeline,
     pipe_project_velocity: wgpu::ComputePipeline,
     pipe_g2p: wgpu::ComputePipeline,
+    pipe_g2p_sorted: wgpu::ComputePipeline,
 
+    bg_morton_count: wgpu::BindGroup,
+    bg_morton_prefix: wgpu::BindGroup,
+    bg_morton_scatter: wgpu::BindGroup,
     bg_build_sdf: wgpu::BindGroup,
     bg_build_sdf_grad: wgpu::BindGroup,
     bg_clear_grid: wgpu::BindGroup,
     bg_p2g: wgpu::BindGroup,
+    bg_p2g_sorted: wgpu::BindGroup,
     bg_normalize_and_build_mac: wgpu::BindGroup,
     bg_vorticity: wgpu::BindGroup,
     bg_apply_forces: wgpu::BindGroup,
@@ -2639,6 +2906,7 @@ pub struct FluidFlipGpu {
     bg_mg_prolongate: wgpu::BindGroup,
     bg_project_velocity: [Option<wgpu::BindGroup>; 2],
     bg_g2p: wgpu::BindGroup,
+    bg_g2p_sorted: wgpu::BindGroup,
 }
 
 impl FluidFlipGpu {
@@ -2686,6 +2954,24 @@ impl FluidFlipGpu {
                 | wgpu::BufferUsages::VERTEX
                 | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
+        });
+        let particle_scratch_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fluid_flip_particles_scratch"),
+            size: (p_count * FLIP_PARTICLE_STRIDE_BYTES) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let morton_counts_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fluid_flip_morton_counts"),
+            size: u64::from(FLIP_MORTON_BUCKETS) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let morton_tags_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fluid_flip_morton_tags"),
+            size: (p_count as u64) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
 
         // mac_accum_buf aliases vorticity_buf cleanly (unused after normalize_and_build_mac).
@@ -2756,9 +3042,10 @@ impl FluidFlipGpu {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
+        let zero_u32_2 = vec![[0_u32; 2]; v_count];
         let bed_sdf_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("fluid_flip_bed_sdf"),
-            contents: bytemuck::cast_slice(&zero_vec4),
+            contents: bytemuck::cast_slice(&zero_u32_2),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
@@ -2810,6 +3097,33 @@ impl FluidFlipGpu {
             (bgl, pipe)
         };
 
+        let (bgl_morton_count, pipe_morton_count) = make_pipeline(
+            "cs_flip_morton_count",
+            &[
+                bgl_uniform(0),
+                bgl_storage(23, true),
+                bgl_storage(24, false),
+                bgl_storage(25, false),
+            ],
+        );
+        let (bgl_morton_prefix, pipe_morton_prefix) = make_pipeline(
+            "cs_flip_morton_prefix",
+            &[bgl_storage(24, false)],
+        );
+        let (_, pipe_morton_clear) = make_pipeline(
+            "cs_flip_morton_clear",
+            &[bgl_storage(24, false)],
+        );
+        let (bgl_morton_scatter, pipe_morton_scatter) = make_pipeline(
+            "cs_flip_morton_scatter",
+            &[
+                bgl_uniform(0),
+                bgl_storage(23, true),
+                bgl_storage(24, false),
+                bgl_storage(25, false),
+                bgl_storage(26, false),
+            ],
+        );
         let (bgl_build_sdf, pipe_build_sdf) = make_pipeline(
             "cs_flip_build_sdf",
             &[bgl_uniform(0), bgl_storage(12, true), bgl_storage(17, false)],
@@ -2822,6 +3136,7 @@ impl FluidFlipGpu {
             "cs_flip_clear_grid",
             &[
                 bgl_uniform(0),
+                bgl_storage(2, false),
                 bgl_storage(3, false),
                 bgl_storage(6, false),
                 bgl_storage(8, false),
@@ -2948,6 +3263,49 @@ impl FluidFlipGpu {
                 bgl_storage(18, true),
             ],
         );
+        let (bgl_g2p_sorted, pipe_g2p_sorted) = make_pipeline(
+            "cs_flip_g2p_sorted",
+            &[
+                bgl_uniform(0),
+                bgl_storage(1, false),
+                bgl_storage(4, true),
+                bgl_storage(5, true),
+                bgl_storage(9, true),
+                bgl_storage(11, true),
+                bgl_storage(12, true),
+                bgl_storage(18, true),
+                bgl_storage(23, true),
+            ],
+        );
+
+        let bg_morton_count = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("flip_bg_morton_count"),
+            layout: &bgl_morton_count,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 23, resource: particle_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 24, resource: morton_counts_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 25, resource: morton_tags_buf.as_entire_binding() },
+            ],
+        });
+        let bg_morton_prefix = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("flip_bg_morton_prefix"),
+            layout: &bgl_morton_prefix,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 24, resource: morton_counts_buf.as_entire_binding() },
+            ],
+        });
+        let bg_morton_scatter = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("flip_bg_morton_scatter"),
+            layout: &bgl_morton_scatter,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 23, resource: particle_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 24, resource: morton_counts_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 25, resource: morton_tags_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 26, resource: particle_scratch_buf.as_entire_binding() },
+            ],
+        });
 
         let bg_build_sdf = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("flip_bg_build_sdf"),
@@ -2973,6 +3331,7 @@ impl FluidFlipGpu {
             layout: &bgl_clear,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: mac_accum_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: mac_vel_curr_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 6, resource: pressure_0.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: cell_density_buf.as_entire_binding() },
@@ -2988,6 +3347,16 @@ impl FluidFlipGpu {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: particle_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: mac_accum_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 11, resource: cell_flags_buf.as_entire_binding() },
+            ],
+        });
+        let bg_p2g_sorted = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("flip_bg_p2g_sorted"),
+            layout: &bgl_p2g,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: particle_scratch_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: mac_accum_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 11, resource: cell_flags_buf.as_entire_binding() },
             ],
@@ -3137,11 +3506,29 @@ impl FluidFlipGpu {
                 wgpu::BindGroupEntry { binding: 18, resource: bed_sdf_buf.as_entire_binding() },
             ],
         });
+        let bg_g2p_sorted = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("flip_bg_g2p_sorted"),
+            layout: &bgl_g2p_sorted,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: particle_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: mac_vel_curr_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: mac_vel_prev_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 9, resource: cell_density_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 11, resource: cell_flags_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 12, resource: bed_height_mask_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 18, resource: bed_sdf_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 23, resource: particle_scratch_buf.as_entire_binding() },
+            ],
+        });
 
         Self {
             config,
             uniform_buf,
             particle_buf,
+            particle_scratch_buf,
+            morton_counts_buf,
+            morton_tags_buf,
             mac_accum_buf,
             mac_vel_curr_buf,
             mac_vel_prev_buf,
@@ -3155,6 +3542,12 @@ impl FluidFlipGpu {
             coarse_rhs_buf,
             coarse_flags_buf,
             sdf_dirty: AtomicBool::new(true),
+            sort_dirty: AtomicBool::new(true),
+            step_counter: 0,
+            pipe_morton_clear,
+            pipe_morton_count,
+            pipe_morton_prefix,
+            pipe_morton_scatter,
             pipe_build_sdf,
             pipe_build_sdf_grad,
             pipe_clear_grid,
@@ -3170,10 +3563,15 @@ impl FluidFlipGpu {
             pipe_mg_prolongate,
             pipe_project_velocity,
             pipe_g2p,
+            pipe_g2p_sorted,
+            bg_morton_count,
+            bg_morton_prefix,
+            bg_morton_scatter,
             bg_build_sdf,
             bg_build_sdf_grad,
             bg_clear_grid,
             bg_p2g,
+            bg_p2g_sorted,
             bg_normalize_and_build_mac,
             bg_vorticity,
             bg_apply_forces,
@@ -3185,6 +3583,7 @@ impl FluidFlipGpu {
             bg_mg_prolongate,
             bg_project_velocity,
             bg_g2p,
+            bg_g2p_sorted,
         }
     }
 
@@ -3248,6 +3647,9 @@ impl FluidFlipGpu {
         let p1 = self.pressure_1.as_ref().map_or(0, wgpu::Buffer::size);
         (self.uniform_buf.size()
             + self.particle_buf.size()
+            + self.particle_scratch_buf.size()
+            + self.morton_counts_buf.size()
+            + self.morton_tags_buf.size()
             + self.mac_accum_buf.size()
             + self.mac_vel_curr_buf.size()
             + self.mac_vel_prev_buf.size()
@@ -3272,6 +3674,7 @@ impl FluidFlipGpu {
             particles.len()
         );
         queue.write_buffer(&self.particle_buf, 0, bytemuck::cast_slice(particles));
+        self.sort_dirty.store(true, Ordering::Release);
     }
 
     /// Upload `[terrain_height, obstacle_mask]` per XZ column (`dims[0] * dims[2]`) to the GPU bed buffer.
@@ -3359,6 +3762,19 @@ impl FluidFlipGpu {
     /// Encode one complete 3D APIC/FLIP step (`P2G -> MAC -> Forces -> Pressure -> Project -> G2P`)
     /// into an existing `wgpu::CommandEncoder` with zero allocations inside a single `ComputePass`.
     pub fn encode_step(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if let Some(ref p1) = self.pressure_1 {
+            encoder.clear_buffer(p1, 0, None);
+        }
+        let step_idx = self.step_counter;
+        self.step_counter = step_idx.wrapping_add(1);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("fluid_flip_step_fused"),
+            timestamp_writes: None,
+        });
+        self.encode_step_into_pass(&mut pass, step_idx);
+    }
+
+    fn encode_step_into_pass(&self, pass: &mut wgpu::ComputePass<'_>, step_idx: u32) {
         let [nx, ny, nz] = self.config.sanitized_dims();
         let [cnx, cny, cnz] = self.config.coarse_dims();
         let (wg_x, wg_y, wg_z) = (
@@ -3376,17 +3792,28 @@ impl FluidFlipGpu {
         let wg_p = self.config.sanitized_particle_count().div_ceil(PARTICLE_WG_SIZE);
         let jacobi_iters = self.config.jacobi_iterations.clamp(2, 64);
         let sdf_dirty = self.sdf_dirty.swap(false, Ordering::AcqRel);
+        let interval = self.config.morton_sort_interval;
+        let sort_dirty = self.sort_dirty.swap(false, Ordering::AcqRel);
+        let do_morton_sort = interval > 0 && (sort_dirty || step_idx % interval == 0);
 
-        // Zero mac_accum (and pressure_1 in Jacobi mode) via hardware DMA clear prior to the single ComputePass.
-        encoder.clear_buffer(&self.mac_accum_buf, 0, None);
-        if let Some(ref p1) = self.pressure_1 {
-            encoder.clear_buffer(p1, 0, None);
+        // 3D Morton Z-order spatial bucket sort inside the single ComputePass
+        if do_morton_sort {
+            pass.set_pipeline(&self.pipe_morton_clear);
+            pass.set_bind_group(0, &self.bg_morton_prefix, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+
+            pass.set_pipeline(&self.pipe_morton_count);
+            pass.set_bind_group(0, &self.bg_morton_count, &[]);
+            pass.dispatch_workgroups(wg_p, 1, 1);
+
+            pass.set_pipeline(&self.pipe_morton_prefix);
+            pass.set_bind_group(0, &self.bg_morton_prefix, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+
+            pass.set_pipeline(&self.pipe_morton_scatter);
+            pass.set_bind_group(0, &self.bg_morton_scatter, &[]);
+            pass.dispatch_workgroups(wg_p, 1, 1);
         }
-
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("fluid_flip_step_fused"),
-            timestamp_writes: None,
-        });
 
         // Rebuild smooth 2.5D rock/bed SDF & gradient whenever bed heights changed
         if sdf_dirty {
@@ -3404,7 +3831,11 @@ impl FluidFlipGpu {
         pass.dispatch_workgroups(wg_x, wg_y, wg_z);
 
         pass.set_pipeline(&self.pipe_p2g);
-        pass.set_bind_group(0, &self.bg_p2g, &[]);
+        pass.set_bind_group(
+            0,
+            if do_morton_sort { &self.bg_p2g_sorted } else { &self.bg_p2g },
+            &[],
+        );
         pass.dispatch_workgroups(wg_p, 1, 1);
 
         pass.set_pipeline(&self.pipe_normalize_and_build_mac);
@@ -3477,8 +3908,13 @@ impl FluidFlipGpu {
             pass.dispatch_workgroups(wg_x, wg_y, wg_z);
         }
 
-        pass.set_pipeline(&self.pipe_g2p);
-        pass.set_bind_group(0, &self.bg_g2p, &[]);
+        if do_morton_sort {
+            pass.set_pipeline(&self.pipe_g2p_sorted);
+            pass.set_bind_group(0, &self.bg_g2p_sorted, &[]);
+        } else {
+            pass.set_pipeline(&self.pipe_g2p);
+            pass.set_bind_group(0, &self.bg_g2p, &[]);
+        }
         pass.dispatch_workgroups(wg_p, 1, 1);
     }
 
@@ -3502,8 +3938,20 @@ impl FluidFlipGpu {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("fluid_flip_step_encoder"),
         });
-        for _ in 0..substeps {
-            self.encode_step(&mut encoder);
+        if self.pressure_1.is_some() {
+            for _ in 0..substeps {
+                self.encode_step(&mut encoder);
+            }
+        } else {
+            let base_step = self.step_counter;
+            self.step_counter = base_step.wrapping_add(substeps);
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("fluid_flip_substeps_fused"),
+                timestamp_writes: None,
+            });
+            for s in 0..substeps {
+                self.encode_step_into_pass(&mut pass, base_step.wrapping_add(s));
+            }
         }
         queue.submit(Some(encoder.finish()));
     }
@@ -3676,6 +4124,10 @@ mod tests {
         });
 
         for entry in [
+            "cs_flip_morton_clear",
+            "cs_flip_morton_count",
+            "cs_flip_morton_prefix",
+            "cs_flip_morton_scatter",
             "cs_flip_clear_grid",
             "cs_flip_p2g",
             "cs_flip_grid_normalize",
@@ -3688,13 +4140,17 @@ mod tests {
             "cs_flip_mg_coarse_rb_fused",
             "cs_flip_project_velocity",
             "cs_flip_g2p",
+            "cs_flip_g2p_sorted",
         ] {
             let _pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: None,
                 module: &sm,
                 entry_point: Some(entry),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    zero_initialize_workgroup_memory: false,
+                    ..Default::default()
+                },
                 cache: None,
             });
         }
@@ -3920,6 +4376,100 @@ mod tests {
             stats.splashed_count > 100 && center_elevated > 5 && max_radial_deflect > 1.5,
             "Falling waterfall particles must collide with and deflect off the baked rock pyramid (splashed={}, elevated={center_elevated}, radial={max_radial_deflect})",
             stats.splashed_count
+        );
+    }
+
+    #[test]
+    fn live_metal_fluid_flip_morton_sort_preserves_mass_energy_and_improves_locality() {
+        let _gpu_guard = METAL_GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let device_wrap = WgpuRenderDevice::new_or_fallback();
+        let Some((device, queue)) = device_wrap.device().zip(device_wrap.queue()) else {
+            if cfg!(target_os = "macos") {
+                panic!("macOS Metal adapter must execute FluidFlip Morton sort test");
+            }
+            return;
+        };
+
+        let config = FlipGridConfig {
+            dims: [64, 48, 64],
+            voxel_size: 0.25,
+            grid_origin: [-8.0, 0.0, -8.0],
+            particle_count: DEFAULT_FLIP_PARTICLE_COUNT,
+            bed_floor_y: 0.25,
+            jacobi_iterations: 16,
+            morton_sort_interval: 1,
+            ..FlipGridConfig::default()
+        };
+
+        let mut init_particles = Vec::with_capacity(config.particle_count as usize);
+        let mut initial_total_mass = 0.0_f64;
+        let mut initial_seeds = Vec::with_capacity(config.particle_count as usize);
+        for i in 0..config.particle_count {
+            // Deliberately scrambled pseudo-random positions across the 16x12x16m domain
+            let h0 = ((i.wrapping_mul(1664525).wrapping_add(1013904223)) as f32) / u32::MAX as f32;
+            let h1 = ((i.wrapping_mul(22695477).wrapping_add(1)) as f32) / u32::MAX as f32;
+            let h2 = ((i.wrapping_mul(1103515245).wrapping_add(12345)) as f32) / u32::MAX as f32;
+            let mut p = GpuFlipParticle::new_liquid(
+                [-6.5 + h0 * 13.0, 0.75 + h1 * 9.0, -6.5 + h2 * 13.0],
+                [(h0 - 0.5) * 2.0, -1.5, (h2 - 0.5) * 2.0],
+                0.09,
+                i + 1,
+            );
+            p.vel_mass[3] = 0.8 + h0 * 0.4;
+            initial_total_mass += f64::from(p.vel_mass[3]);
+            initial_seeds.push(p.meta[2]);
+            init_particles.push(p);
+        }
+
+        let avg_consecutive_dist = |parts: &[GpuFlipParticle]| -> f64 {
+            let mut sum = 0.0_f64;
+            for w in parts.windows(2) {
+                let dx = w[1].pos_age[0] - w[0].pos_age[0];
+                let dy = w[1].pos_age[1] - w[0].pos_age[1];
+                let dz = w[1].pos_age[2] - w[0].pos_age[2];
+                sum += f64::from((dx * dx + dy * dy + dz * dz).sqrt());
+            }
+            sum / ((parts.len().saturating_sub(1)).max(1) as f64)
+        };
+        let dist_before = avg_consecutive_dist(&init_particles);
+
+        let mut flip = FluidFlipGpu::new(device, config, Some(&init_particles));
+        flip.step_gpu(device, queue, 1.0 / 60.0);
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+
+        let sorted = flip.readback_particles(device, queue).expect("readback");
+        let dist_after = avg_consecutive_dist(&sorted);
+        let final_total_mass: f64 = sorted.iter().map(|p| f64::from(p.vel_mass[3])).sum();
+        let mut final_seeds: Vec<u32> = sorted.iter().map(|p| p.meta[2]).collect();
+        initial_seeds.sort_unstable();
+        final_seeds.sort_unstable();
+
+        let total_ke: f64 = sorted
+            .iter()
+            .map(|p| {
+                let v2 = p.vel_mass[0] * p.vel_mass[0]
+                    + p.vel_mass[1] * p.vel_mass[1]
+                    + p.vel_mass[2] * p.vel_mass[2];
+                0.5 * f64::from(p.vel_mass[3]) * f64::from(v2)
+            })
+            .sum();
+
+        println!(
+            "FluidFlip Morton Z-order sort (8192 particles): consecutive_dist {dist_before:.3}m -> {dist_after:.3}m ({:.1}x tighter) | mass_err={:.2e} | total_ke={total_ke:.1} J",
+            dist_before / dist_after.max(1e-6),
+            (final_total_mass - initial_total_mass).abs(),
+        );
+
+        assert_eq!(sorted.len(), init_particles.len());
+        assert_eq!(final_seeds, initial_seeds, "Morton scatter must be an exact bijection");
+        assert!(
+            (final_total_mass - initial_total_mass).abs() < 1e-2,
+            "Morton sort must preserve exact total mass: before={initial_total_mass}, after={final_total_mass}"
+        );
+        assert!(total_ke.is_finite() && total_ke > 0.0, "total kinetic energy must remain finite and positive");
+        assert!(
+            dist_after < dist_before * 0.25,
+            "Morton Z-order sorting must dramatically tighten consecutive particle spatial locality: {dist_before:.3} -> {dist_after:.3}"
         );
     }
 }

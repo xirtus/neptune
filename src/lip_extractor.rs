@@ -37,6 +37,11 @@ const LIP_WORKGROUP_DIM: u32 = 8;
 const PARABOLA_DT_S: f32 = 0.04;
 const PARABOLA_MAX_STEPS: u32 = 100;
 
+/// Steep rock-ledge downhill slope threshold (`tan(48°) ≈ 1.1106`) for secondary nappe relaunch.
+const LEDGE_RELAUNCH_SLOPE_TAN: f32 = 1.11;
+/// Minimum secondary cliff drop in meters below a rock-ledge impact to relaunch a Hop-1 cascade.
+const LEDGE_RELAUNCH_MIN_DROP_M: f32 = 1.5;
+
 /// Configuration for CPU and GPU cliff-lip waterfall extraction.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FluidLipExtractorConfig {
@@ -138,6 +143,108 @@ fn bed_grad_cpu(cells: &[GpuFluxCell], x: i32, z: i32, w: u32, h: u32, dx: f32) 
     let bb = cells[cell_index_clamped(x, z + 1, w, h)].terrain_height;
     let inv_2dx = 0.5 / dx;
     ((br - bl) * inv_2dx, (bb - bt) * inv_2dx)
+}
+
+#[inline]
+fn sample_bed_grad_world_cpu(
+    cells: &[GpuFluxCell],
+    wx: f32,
+    wz: f32,
+    origin_xz: [f32; 2],
+    w: u32,
+    h: u32,
+    dx: f32,
+) -> (f32, f32) {
+    let eps = 0.5 * dx;
+    let bl = sample_bed_bilinear_cpu(cells, wx - eps, wz, origin_xz, w, h, dx);
+    let br = sample_bed_bilinear_cpu(cells, wx + eps, wz, origin_xz, w, h, dx);
+    let bt = sample_bed_bilinear_cpu(cells, wx, wz - eps, origin_xz, w, h, dx);
+    let bb = sample_bed_bilinear_cpu(cells, wx, wz + eps, origin_xz, w, h, dx);
+    ((br - bl) / dx, (bb - bt) / dx)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn compute_ledge_relaunch_kinematics_cpu(
+    v0_x: f32,
+    v0_z: f32,
+    vy0: f32,
+    tau0: f32,
+    g: f32,
+    q_flux0: f32,
+    grad_x: f32,
+    grad_z: f32,
+    flow_tan_x: f32,
+    flow_tan_z: f32,
+    effective_tan: f32,
+) -> ([f32; 3], [f32; 2], f32, f32) {
+    let grad_len = grad_x.hypot(grad_z);
+    let (mut out_x, mut out_z) = if grad_len > 0.20 {
+        (-grad_x / grad_len, -grad_z / grad_len)
+    } else {
+        (flow_tan_x, flow_tan_z)
+    };
+    if out_x * flow_tan_x + out_z * flow_tan_z < 0.0 {
+        out_x = flow_tan_x;
+        out_z = flow_tan_z;
+    }
+
+    let slope_mag = grad_len.max(effective_tan);
+    let (nx_raw, ny_raw, nz_raw) = if grad_len > 0.35 {
+        (-grad_x, 1.0_f32, -grad_z)
+    } else {
+        (-out_x * slope_mag, 1.0_f32, -out_z * slope_mag)
+    };
+    let n_len = (nx_raw * nx_raw + ny_raw * ny_raw + nz_raw * nz_raw)
+        .sqrt()
+        .max(1e-5);
+    let (nx, ny, nz) = (nx_raw / n_len, ny_raw / n_len, nz_raw / n_len);
+
+    let v_in_x = v0_x;
+    let v_in_y = vy0 - g * tau0;
+    let v_in_z = v0_z;
+    let speed_in = (v_in_x * v_in_x + v_in_y * v_in_y + v_in_z * v_in_z).sqrt();
+    let v_n_dot = v_in_x * nx + v_in_y * ny + v_in_z * nz;
+
+    let (mut def_x, mut def_y, mut def_z) = if v_n_dot < 0.0 {
+        let vt_x = v_in_x - nx * v_n_dot;
+        let vt_y = v_in_y - ny * v_n_dot;
+        let vt_z = v_in_z - nz * v_n_dot;
+        let bounce = -v_n_dot * 0.16;
+        (
+            vt_x * 0.72 + nx * bounce,
+            vt_y * 0.72 + ny * bounce,
+            vt_z * 0.72 + nz * bounce,
+        )
+    } else {
+        (v_in_x * 0.72, v_in_y * 0.72, v_in_z * 0.72)
+    };
+
+    let v_out_proj = def_x * out_x + def_z * out_z;
+    let min_horiz = v0_x.hypot(v0_z).mul_add(0.75, 0.0).max(0.28 * speed_in);
+    if v_out_proj < min_horiz {
+        let boost = min_horiz - v_out_proj;
+        def_x += out_x * boost;
+        def_z += out_z * boost;
+    }
+
+    let horiz_speed = def_x.hypot(def_z).max(0.25);
+    let max_down = effective_tan.max(1.11) * 0.85 * horiz_speed;
+    def_y = def_y.clamp(-max_down.max(4.0), -0.15 * horiz_speed);
+
+    let max_speed = 0.85 * speed_in;
+    let cur_speed = (def_x * def_x + def_y * def_y + def_z * def_z).sqrt();
+    if cur_speed > max_speed && cur_speed > 1e-5 {
+        let s = max_speed / cur_speed;
+        def_x *= s;
+        def_y *= s;
+        def_z *= s;
+    }
+
+    let speed_xz_1 = def_x.hypot(def_z).max(0.25);
+    let q_flux_1 = q_flux0;
+    let depth_1 = (q_flux_1 / speed_xz_1).max(0.002);
+    ([def_x, def_y, def_z], [out_x, out_z], depth_1, q_flux_1)
 }
 
 #[inline]
@@ -301,6 +408,8 @@ pub fn extract_lip_segments_cpu(
             let mut impact_tau = PARABOLA_DT_S * (PARABOLA_MAX_STEPS as f32);
             let mut prev_t = 0.0_f32;
             let mut prev_clear = lip_y - bed_y.max(cfg.water_level_y);
+            let mut hit_rock = false;
+            let mut hit_bed = cfg.water_level_y;
 
             for step in 1..=PARABOLA_MAX_STEPS {
                 let t = (step as f32) * PARABOLA_DT_S;
@@ -330,6 +439,11 @@ pub fn extract_lip_segments_cpu(
                         0.0
                     };
                     impact_tau = prev_t + frac * PARABOLA_DT_S;
+                    let hx = wx + vx0 * impact_tau;
+                    let hz = wz + vz0 * impact_tau;
+                    hit_bed =
+                        sample_bed_bilinear_cpu(cells, hx, hz, cfg.domain_origin_xz, w, h, dx);
+                    hit_rock = hit_bed > cfg.water_level_y + 0.15;
                     break;
                 }
                 prev_t = t;
@@ -346,6 +460,152 @@ pub fn extract_lip_segments_cpu(
                     outward_meta: [out_x, out_z, seg_width_m, depth],
                 },
             ));
+
+            // Hop 1: secondary deflected ledge cascade if impact hits a protruding rock ledge
+            // whose local downhill slope > tan(48°) or drops > 1.5 m ahead into a deeper tier.
+            if hit_rock
+                && (hit_bed - cfg.water_level_y) > cfg.min_drop_m.max(LEDGE_RELAUNCH_MIN_DROP_M)
+            {
+                let imp_x = wx + vx0 * impact_tau;
+                let imp_z = wz + vz0 * impact_tau;
+                let flow_len = speed_xz.max(1e-5);
+                let flow_tan_x = vx0 / flow_len;
+                let flow_tan_z = vz0 / flow_len;
+                let (lg_x, lg_z) = sample_bed_grad_world_cpu(
+                    cells,
+                    imp_x,
+                    imp_z,
+                    cfg.domain_origin_xz,
+                    w,
+                    h,
+                    dx,
+                );
+                let local_slope_tan = lg_x.hypot(lg_z);
+                let local_down_tan = -(lg_x * flow_tan_x + lg_z * flow_tan_z);
+
+                let look_max = (4.5 * dx).min(2.5);
+                let mut max_ahead_tan = 0.0_f32;
+                let mut max_ahead_drop = 0.0_f32;
+                let mut shoulder_found = false;
+                let mut shoulder_x = imp_x;
+                let mut shoulder_z = imp_z;
+                let mut shoulder_bed = hit_bed;
+                for k in 1..=5_u32 {
+                    let dk = (k as f32) * 0.2 * look_max;
+                    let ax = imp_x + flow_tan_x * dk;
+                    let az = imp_z + flow_tan_z * dk;
+                    let abed =
+                        sample_bed_bilinear_cpu(cells, ax, az, cfg.domain_origin_xz, w, h, dx);
+                    let drop_k = hit_bed - abed;
+                    let tan_k = drop_k / dk.max(1e-4);
+                    max_ahead_tan = max_ahead_tan.max(tan_k);
+                    max_ahead_drop = max_ahead_drop.max(drop_k);
+                    if !shoulder_found
+                        && (tan_k > LEDGE_RELAUNCH_SLOPE_TAN || drop_k > 0.35 * dx)
+                    {
+                        shoulder_found = true;
+                        shoulder_x = ax;
+                        shoulder_z = az;
+                        shoulder_bed = abed;
+                    }
+                }
+
+                let steep_slope =
+                    local_down_tan.max(local_slope_tan).max(max_ahead_tan) > LEDGE_RELAUNCH_SLOPE_TAN;
+                let deep_drop = max_ahead_drop > LEDGE_RELAUNCH_MIN_DROP_M;
+                let active_drop = max_ahead_drop > 0.35 * dx;
+                if active_drop && (steep_slope || deep_drop) {
+                    let use_imp = local_down_tan > LEDGE_RELAUNCH_SLOPE_TAN;
+                    let base_x = if use_imp { imp_x } else { shoulder_x };
+                    let base_z = if use_imp { imp_z } else { shoulder_z };
+                    let base_bed = if use_imp { hit_bed } else { shoulder_bed };
+                    let (eg_x, eg_z) = sample_bed_grad_world_cpu(
+                        cells,
+                        base_x,
+                        base_z,
+                        cfg.domain_origin_xz,
+                        w,
+                        h,
+                        dx,
+                    );
+                    let eff_tan = local_down_tan.max(max_ahead_tan);
+                    let (v1, out1, depth1, q1) = compute_ledge_relaunch_kinematics_cpu(
+                        vx0,
+                        vz0,
+                        vy0,
+                        impact_tau,
+                        g,
+                        q_flux,
+                        eg_x,
+                        eg_z,
+                        flow_tan_x,
+                        flow_tan_z,
+                        eff_tan,
+                    );
+                    let launch_x = base_x + out1[0] * (0.35 * dx);
+                    let launch_z = base_z + out1[1] * (0.35 * dx);
+                    let launch_bed = sample_bed_bilinear_cpu(
+                        cells,
+                        launch_x,
+                        launch_z,
+                        cfg.domain_origin_xz,
+                        w,
+                        h,
+                        dx,
+                    )
+                    .min(base_bed);
+                    let lip_y_1 = launch_bed.max(cfg.water_level_y + 0.1) + 0.5 * depth1;
+                    if lip_y_1 > cfg.water_level_y + 0.5 {
+                        let mut tau1 = PARABOLA_DT_S * (PARABOLA_MAX_STEPS as f32);
+                        let mut prev_t1 = 0.0_f32;
+                        let mut prev_clear1 = lip_y_1 - launch_bed.max(cfg.water_level_y);
+                        for step1 in 1..=PARABOLA_MAX_STEPS {
+                            let t1 = (step1 as f32) * PARABOLA_DT_S;
+                            let px1 = launch_x + v1[0] * t1;
+                            let pz1 = launch_z + v1[2] * t1;
+                            let py1 = lip_y_1 + v1[1] * t1 - 0.5 * g * t1 * t1;
+                            let hdist1 = (px1 - launch_x).hypot(pz1 - launch_z);
+                            let surf1 = if t1 >= 0.08 || hdist1 >= 0.45 * dx {
+                                sample_bed_bilinear_cpu(
+                                    cells,
+                                    px1,
+                                    pz1,
+                                    cfg.domain_origin_xz,
+                                    w,
+                                    h,
+                                    dx,
+                                )
+                                .max(cfg.water_level_y)
+                            } else {
+                                cfg.water_level_y
+                            };
+                            let clear1 = py1 - surf1;
+                            if clear1 <= 0.0 {
+                                let frac1 = if prev_clear1 > 0.0 {
+                                    (prev_clear1 / (prev_clear1 - clear1).max(1e-5)).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                tau1 = prev_t1 + frac1 * PARABOLA_DT_S;
+                                break;
+                            }
+                            prev_t1 = t1;
+                            prev_clear1 = clear1;
+                        }
+                        if tau1 > 0.02 {
+                            candidates.push((
+                                z,
+                                x,
+                                GpuLipSegment {
+                                    pos_q: [launch_x, lip_y_1, launch_z, q1],
+                                    vel_tau: [v1[0], v1[1], v1[2], tau1],
+                                    outward_meta: [out1[0], out1[1], seg_width_m, depth1],
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -369,7 +629,7 @@ struct LipExtractorUniforms {
     domain_water: [f32; 4],
     /// `[min_depth_m, min_slope_tan, min_flux_q, min_drop_m]`
     thresholds: [f32; 4],
-    /// `[gravity, top_y_m, vel_scale_mps, 0.0]`
+    /// `[gravity, top_y_m, vel_scale_mps, max_hops]`
     physics: [f32; 4],
 }
 
@@ -381,6 +641,7 @@ impl LipExtractorUniforms {
         top_y_m: f32,
         vel_scale_mps: f32,
         u_along_neg_z: bool,
+        max_hops: u32,
     ) -> Self {
         Self {
             dims_flags: [
@@ -401,7 +662,12 @@ impl LipExtractorUniforms {
                 cfg.min_flux_q.max(0.0),
                 cfg.min_drop_m.max(0.0),
             ],
-            physics: [cfg.gravity.max(0.1), top_y_m, vel_scale_mps, 0.0],
+            physics: [
+                cfg.gravity.max(0.1),
+                top_y_m,
+                vel_scale_mps,
+                max_hops.clamp(1, 2) as f32,
+            ],
         }
     }
 }
@@ -412,7 +678,7 @@ struct LipExtractorUniforms {
     dims_flags: vec4<u32>,   // [grid_w, grid_h, max_segments, u_along_neg_z]
     domain_water: vec4<f32>, // [origin_x, origin_z, cell_size_m, water_level_y]
     thresholds: vec4<f32>,   // [min_depth_m, min_slope_tan, min_flux_q, min_drop_m]
-    physics: vec4<f32>,      // [gravity, top_y_m, vel_scale_mps, 0.0]
+    physics: vec4<f32>,      // [gravity, top_y_m, vel_scale_mps, max_hops]
 };
 
 struct GpuLipSegment {
@@ -426,6 +692,13 @@ struct LipCounter {
     raw_count: atomic<u32>,
     pad0: u32,
     pad1: u32,
+};
+
+struct LedgeRelaunchKinematics {
+    v_relaunch: vec3<f32>,
+    out_xz: vec2<f32>,
+    depth_1: f32,
+    q_flux_1: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: LipExtractorUniforms;
@@ -445,6 +718,61 @@ fn emit_lip_segment(seg: GpuLipSegment) {
         segments[raw_idx] = seg;
         atomicMax(&counter.count, raw_idx + 1u);
     }
+}
+
+fn compute_ledge_relaunch_kinematics(
+    v0_xz: vec2<f32>,
+    vy0: f32,
+    tau0: f32,
+    g: f32,
+    q_flux0: f32,
+    grad_edge: vec2<f32>,
+    flow_tan: vec2<f32>,
+    effective_tan: f32,
+) -> LedgeRelaunchKinematics {
+    let grad_len = length(grad_edge);
+    var out_1 = select(flow_tan, -grad_edge / max(grad_len, 1e-5), grad_len > 0.20);
+    if (dot(out_1, flow_tan) < 0.0) {
+        out_1 = flow_tan;
+    }
+
+    let slope_mag = max(grad_len, effective_tan);
+    let n_vec = select(
+        normalize(vec3<f32>(-out_1.x * slope_mag, 1.0, -out_1.y * slope_mag)),
+        normalize(vec3<f32>(-grad_edge.x, 1.0, -grad_edge.y)),
+        grad_len > 0.35
+    );
+
+    let v_in = vec3<f32>(v0_xz.x, vy0 - g * tau0, v0_xz.y);
+    let speed_in = length(v_in);
+    let v_n_dot = dot(v_in, n_vec);
+    var v_deflect = v_in * 0.72;
+    if (v_n_dot < 0.0) {
+        let v_t = v_in - n_vec * v_n_dot;
+        v_deflect = v_t * 0.72 + n_vec * (-v_n_dot * 0.16);
+    }
+
+    var vh = vec2<f32>(v_deflect.x, v_deflect.z);
+    let v_out_proj = dot(vh, out_1);
+    let min_horiz = max(length(v0_xz) * 0.75, 0.28 * speed_in);
+    if (v_out_proj < min_horiz) {
+        vh = vh + out_1 * (min_horiz - v_out_proj);
+    }
+    let horiz_speed = max(length(vh), 0.25);
+    let max_down = max(max(effective_tan, 1.11) * 0.85 * horiz_speed, 4.0);
+    let vy1 = clamp(v_deflect.y, -max_down, -0.15 * horiz_speed);
+    var v_relaunch = vec3<f32>(vh.x, vy1, vh.y);
+
+    let max_speed = 0.85 * speed_in;
+    let cur_speed = length(v_relaunch);
+    if (cur_speed > max_speed && cur_speed > 1e-5) {
+        v_relaunch = v_relaunch * (max_speed / cur_speed);
+    }
+
+    let speed_xz_1 = max(length(vec2<f32>(v_relaunch.x, v_relaunch.z)), 0.25);
+    let q_flux_1 = q_flux0;
+    let depth_1 = max(q_flux_1 / speed_xz_1, 0.002);
+    return LedgeRelaunchKinematics(v_relaunch, out_1, depth_1, q_flux_1);
 }
 "#;
 
@@ -492,6 +820,15 @@ fn exact_sample_bed_bilinear(wx: f32, wz: f32, w: u32, h: u32, dx: f32, u_neg_z:
     let b01 = exact_bed_at(x0, y0 + 1, w, h);
     let b11 = exact_bed_at(x0 + 1, y0 + 1, w, h);
     return mix(mix(b00, b10, tx), mix(b01, b11, tx), ty);
+}
+
+fn exact_sample_bed_grad_world(wx: f32, wz: f32, w: u32, h: u32, dx: f32, u_neg_z: bool) -> vec2<f32> {
+    let eps = 0.5 * dx;
+    let bl = exact_sample_bed_bilinear(wx - eps, wz, w, h, dx, u_neg_z);
+    let br = exact_sample_bed_bilinear(wx + eps, wz, w, h, dx, u_neg_z);
+    let bt = exact_sample_bed_bilinear(wx, wz - eps, w, h, dx, u_neg_z);
+    let bb = exact_sample_bed_bilinear(wx, wz + eps, w, h, dx, u_neg_z);
+    return vec2<f32>((br - bl) / dx, (bb - bt) / dx);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -605,6 +942,8 @@ fn cs_extract_lips_exact(@builtin(global_invocation_id) gid: vec3<u32>) {
     var impact_tau = 4.0;
     var prev_t = 0.0;
     var prev_clear = lip_y - max(bed_y, water_y);
+    var hit_rock = false;
+    var hit_bed = water_y;
     for (var s = 1u; s <= 100u; s = s + 1u) {
         let t = f32(s) * 0.04;
         let px = wx + v_xz.x * t;
@@ -619,6 +958,10 @@ fn cs_extract_lips_exact(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (clear <= 0.0) {
             let frac = select(0.0, clamp(prev_clear / max(prev_clear - clear, 1e-5), 0.0, 1.0), prev_clear > 0.0);
             impact_tau = prev_t + frac * 0.04;
+            let hx = wx + v_xz.x * impact_tau;
+            let hz = wz + v_xz.y * impact_tau;
+            hit_bed = exact_sample_bed_bilinear(hx, hz, w, h, dx, u_neg_z);
+            hit_rock = hit_bed > water_y + 0.15;
             break;
         }
         prev_t = t;
@@ -631,6 +974,96 @@ fn cs_extract_lips_exact(@builtin(global_invocation_id) gid: vec3<u32>) {
         vec4<f32>(v_xz.x, vy0, v_xz.y, impact_tau),
         vec4<f32>(out_xz.x, out_xz.y, seg_width, depth),
     ));
+
+    if (u.physics.w >= 1.5 && hit_rock && (hit_bed - water_y) > max(min_drop, 1.5)) {
+        let imp_x = wx + v_xz.x * impact_tau;
+        let imp_z = wz + v_xz.y * impact_tau;
+        let flow_tan = v_xz / max(length(v_xz), 1e-5);
+        let local_grad = exact_sample_bed_grad_world(imp_x, imp_z, w, h, dx, u_neg_z);
+        let local_slope_tan = length(local_grad);
+        let local_down_tan = -dot(local_grad, flow_tan);
+
+        let look_max = min(4.5 * dx, 2.5);
+        var max_ahead_tan = 0.0;
+        var max_ahead_drop = 0.0;
+        var shoulder_found = false;
+        var shoulder_x = imp_x;
+        var shoulder_z = imp_z;
+        var shoulder_bed = hit_bed;
+        for (var k = 1u; k <= 5u; k = k + 1u) {
+            let dk = f32(k) * 0.2 * look_max;
+            let ax = imp_x + flow_tan.x * dk;
+            let az = imp_z + flow_tan.y * dk;
+            let abed = exact_sample_bed_bilinear(ax, az, w, h, dx, u_neg_z);
+            let drop_k = hit_bed - abed;
+            let tan_k = drop_k / max(dk, 1e-4);
+            max_ahead_tan = max(max_ahead_tan, tan_k);
+            max_ahead_drop = max(max_ahead_drop, drop_k);
+            if (!shoulder_found && (tan_k > 1.11 || drop_k > 0.35 * dx)) {
+                shoulder_found = true;
+                shoulder_x = ax;
+                shoulder_z = az;
+                shoulder_bed = abed;
+            }
+        }
+
+        let steep_slope = max(max(local_down_tan, local_slope_tan), max_ahead_tan) > 1.11;
+        let deep_drop = max_ahead_drop > 1.5;
+        let active_drop = max_ahead_drop > 0.35 * dx;
+        if (active_drop && (steep_slope || deep_drop)) {
+            let use_imp = local_down_tan > 1.11;
+            let base_x = select(shoulder_x, imp_x, use_imp);
+            let base_z = select(shoulder_z, imp_z, use_imp);
+            let base_bed = select(shoulder_bed, hit_bed, use_imp);
+            let grad_edge = exact_sample_bed_grad_world(base_x, base_z, w, h, dx, u_neg_z);
+            let eff_tan = max(local_down_tan, max_ahead_tan);
+            let kin = compute_ledge_relaunch_kinematics(
+                v_xz,
+                vy0,
+                impact_tau,
+                g,
+                q_flux,
+                grad_edge,
+                flow_tan,
+                eff_tan,
+            );
+            let launch_x = base_x + kin.out_xz.x * (0.35 * dx);
+            let launch_z = base_z + kin.out_xz.y * (0.35 * dx);
+            let launch_bed = min(exact_sample_bed_bilinear(launch_x, launch_z, w, h, dx, u_neg_z), base_bed);
+            let lip_y_1 = max(launch_bed, water_y + 0.1) + 0.5 * kin.depth_1;
+            if (lip_y_1 > water_y + 0.5) {
+                var tau1 = 4.0;
+                var prev_t1 = 0.0;
+                var prev_clear1 = lip_y_1 - max(launch_bed, water_y);
+                for (var s1 = 1u; s1 <= 100u; s1 = s1 + 1u) {
+                    let t1 = f32(s1) * 0.04;
+                    let px1 = launch_x + kin.v_relaunch.x * t1;
+                    let pz1 = launch_z + kin.v_relaunch.z * t1;
+                    let py1 = lip_y_1 + kin.v_relaunch.y * t1 - 0.5 * g * t1 * t1;
+                    let hdist1 = length(vec2<f32>(px1 - launch_x, pz1 - launch_z));
+                    var surf1 = water_y;
+                    if (t1 >= 0.08 || hdist1 >= 0.45 * dx) {
+                        surf1 = max(exact_sample_bed_bilinear(px1, pz1, w, h, dx, u_neg_z), water_y);
+                    }
+                    let clear1 = py1 - surf1;
+                    if (clear1 <= 0.0) {
+                        let frac1 = select(0.0, clamp(prev_clear1 / max(prev_clear1 - clear1, 1e-5), 0.0, 1.0), prev_clear1 > 0.0);
+                        tau1 = prev_t1 + frac1 * 0.04;
+                        break;
+                    }
+                    prev_t1 = t1;
+                    prev_clear1 = clear1;
+                }
+                if (tau1 > 0.02) {
+                    emit_lip_segment(GpuLipSegment(
+                        vec4<f32>(launch_x, lip_y_1, launch_z, kin.q_flux_1),
+                        vec4<f32>(kin.v_relaunch.x, kin.v_relaunch.y, kin.v_relaunch.z, tau1),
+                        vec4<f32>(kin.out_xz.x, kin.out_xz.y, seg_width, kin.depth_1),
+                    ));
+                }
+            }
+        }
+    }
 }
 "#;
 
@@ -675,6 +1108,15 @@ fn flux_sample_bed_bilinear(wx: f32, wz: f32, w: u32, h: u32, dx: f32) -> f32 {
     let b01 = flux_bed_at(x0, z0 + 1, w, h);
     let b11 = flux_bed_at(x0 + 1, z0 + 1, w, h);
     return mix(mix(b00, b10, tx), mix(b01, b11, tx), tz);
+}
+
+fn flux_sample_bed_grad_world(wx: f32, wz: f32, w: u32, h: u32, dx: f32) -> vec2<f32> {
+    let eps = 0.5 * dx;
+    let bl = flux_sample_bed_bilinear(wx - eps, wz, w, h, dx);
+    let br = flux_sample_bed_bilinear(wx + eps, wz, w, h, dx);
+    let bt = flux_sample_bed_bilinear(wx, wz - eps, w, h, dx);
+    let bb = flux_sample_bed_bilinear(wx, wz + eps, w, h, dx);
+    return vec2<f32>((br - bl) / dx, (bb - bt) / dx);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -768,6 +1210,8 @@ fn cs_extract_lips_flux_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
     var impact_tau = 4.0;
     var prev_t = 0.0;
     var prev_clear = lip_y - max(bed_y, water_y);
+    var hit_rock = false;
+    var hit_bed = water_y;
     for (var s = 1u; s <= 100u; s = s + 1u) {
         let t = f32(s) * 0.04;
         let px = wx + v_xz.x * t;
@@ -782,6 +1226,10 @@ fn cs_extract_lips_flux_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (clear <= 0.0) {
             let frac = select(0.0, clamp(prev_clear / max(prev_clear - clear, 1e-5), 0.0, 1.0), prev_clear > 0.0);
             impact_tau = prev_t + frac * 0.04;
+            let hx = wx + v_xz.x * impact_tau;
+            let hz = wz + v_xz.y * impact_tau;
+            hit_bed = flux_sample_bed_bilinear(hx, hz, w, h, dx);
+            hit_rock = hit_bed > water_y + 0.15;
             break;
         }
         prev_t = t;
@@ -794,6 +1242,96 @@ fn cs_extract_lips_flux_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
         vec4<f32>(v_xz.x, vy0, v_xz.y, impact_tau),
         vec4<f32>(out_xz.x, out_xz.y, seg_width, depth),
     ));
+
+    if (u.physics.w >= 1.5 && hit_rock && (hit_bed - water_y) > max(min_drop, 1.5)) {
+        let imp_x = wx + v_xz.x * impact_tau;
+        let imp_z = wz + v_xz.y * impact_tau;
+        let flow_tan = v_xz / max(length(v_xz), 1e-5);
+        let local_grad = flux_sample_bed_grad_world(imp_x, imp_z, w, h, dx);
+        let local_slope_tan = length(local_grad);
+        let local_down_tan = -dot(local_grad, flow_tan);
+
+        let look_max = min(4.5 * dx, 2.5);
+        var max_ahead_tan = 0.0;
+        var max_ahead_drop = 0.0;
+        var shoulder_found = false;
+        var shoulder_x = imp_x;
+        var shoulder_z = imp_z;
+        var shoulder_bed = hit_bed;
+        for (var k = 1u; k <= 5u; k = k + 1u) {
+            let dk = f32(k) * 0.2 * look_max;
+            let ax = imp_x + flow_tan.x * dk;
+            let az = imp_z + flow_tan.y * dk;
+            let abed = flux_sample_bed_bilinear(ax, az, w, h, dx);
+            let drop_k = hit_bed - abed;
+            let tan_k = drop_k / max(dk, 1e-4);
+            max_ahead_tan = max(max_ahead_tan, tan_k);
+            max_ahead_drop = max(max_ahead_drop, drop_k);
+            if (!shoulder_found && (tan_k > 1.11 || drop_k > 0.35 * dx)) {
+                shoulder_found = true;
+                shoulder_x = ax;
+                shoulder_z = az;
+                shoulder_bed = abed;
+            }
+        }
+
+        let steep_slope = max(max(local_down_tan, local_slope_tan), max_ahead_tan) > 1.11;
+        let deep_drop = max_ahead_drop > 1.5;
+        let active_drop = max_ahead_drop > 0.35 * dx;
+        if (active_drop && (steep_slope || deep_drop)) {
+            let use_imp = local_down_tan > 1.11;
+            let base_x = select(shoulder_x, imp_x, use_imp);
+            let base_z = select(shoulder_z, imp_z, use_imp);
+            let base_bed = select(shoulder_bed, hit_bed, use_imp);
+            let grad_edge = flux_sample_bed_grad_world(base_x, base_z, w, h, dx);
+            let eff_tan = max(local_down_tan, max_ahead_tan);
+            let kin = compute_ledge_relaunch_kinematics(
+                v_xz,
+                vy0,
+                impact_tau,
+                g,
+                q_flux,
+                grad_edge,
+                flow_tan,
+                eff_tan,
+            );
+            let launch_x = base_x + kin.out_xz.x * (0.35 * dx);
+            let launch_z = base_z + kin.out_xz.y * (0.35 * dx);
+            let launch_bed = min(flux_sample_bed_bilinear(launch_x, launch_z, w, h, dx), base_bed);
+            let lip_y_1 = max(launch_bed, water_y + 0.1) + 0.5 * kin.depth_1;
+            if (lip_y_1 > water_y + 0.5) {
+                var tau1 = 4.0;
+                var prev_t1 = 0.0;
+                var prev_clear1 = lip_y_1 - max(launch_bed, water_y);
+                for (var s1 = 1u; s1 <= 100u; s1 = s1 + 1u) {
+                    let t1 = f32(s1) * 0.04;
+                    let px1 = launch_x + kin.v_relaunch.x * t1;
+                    let pz1 = launch_z + kin.v_relaunch.z * t1;
+                    let py1 = lip_y_1 + kin.v_relaunch.y * t1 - 0.5 * g * t1 * t1;
+                    let hdist1 = length(vec2<f32>(px1 - launch_x, pz1 - launch_z));
+                    var surf1 = water_y;
+                    if (t1 >= 0.08 || hdist1 >= 0.45 * dx) {
+                        surf1 = max(flux_sample_bed_bilinear(px1, pz1, w, h, dx), water_y);
+                    }
+                    let clear1 = py1 - surf1;
+                    if (clear1 <= 0.0) {
+                        let frac1 = select(0.0, clamp(prev_clear1 / max(prev_clear1 - clear1, 1e-5), 0.0, 1.0), prev_clear1 > 0.0);
+                        tau1 = prev_t1 + frac1 * 0.04;
+                        break;
+                    }
+                    prev_t1 = t1;
+                    prev_clear1 = clear1;
+                }
+                if (tau1 > 0.02) {
+                    emit_lip_segment(GpuLipSegment(
+                        vec4<f32>(launch_x, lip_y_1, launch_z, kin.q_flux_1),
+                        vec4<f32>(kin.v_relaunch.x, kin.v_relaunch.y, kin.v_relaunch.z, tau1),
+                        vec4<f32>(kin.out_xz.x, kin.out_xz.y, seg_width, kin.depth_1),
+                    ));
+                }
+            }
+        }
+    }
 }
 "#;
 
@@ -861,6 +1399,7 @@ pub struct FluidLipExtractorGpu {
     bound_exact_bg: Option<wgpu::BindGroup>,
     bound_flux_bg: Option<wgpu::BindGroup>,
     segment_count_hint: u32,
+    max_hops: u32,
 }
 
 impl FluidLipExtractorGpu {
@@ -868,7 +1407,8 @@ impl FluidLipExtractorGpu {
     #[must_use]
     pub fn new(device: &wgpu::Device, config: FluidLipExtractorConfig) -> Self {
         let max_segs = config.max_segments.max(1);
-        let init_u = LipExtractorUniforms::from_config(&config, 0.0, 1.0, false);
+        let max_hops = 2_u32;
+        let init_u = LipExtractorUniforms::from_config(&config, 0.0, 1.0, false, max_hops);
 
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("fluid_lip_extractor_uniforms"),
@@ -945,12 +1485,16 @@ impl FluidLipExtractorGpu {
             bind_group_layouts: &[Some(&out_bgl), Some(&exact_bgl)],
             immediate_size: 0,
         });
+        let no_wg_zero = wgpu::PipelineCompilationOptions {
+            zero_initialize_workgroup_memory: false,
+            ..Default::default()
+        };
         let exact_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("cs_extract_lips_exact"),
             layout: Some(&exact_pl),
             module: &exact_sm,
             entry_point: Some("cs_extract_lips_exact"),
-            compilation_options: Default::default(),
+            compilation_options: no_wg_zero.clone(),
             cache: None,
         });
 
@@ -969,7 +1513,7 @@ impl FluidLipExtractorGpu {
             layout: Some(&flux_pl),
             module: &flux_sm,
             entry_point: Some("cs_extract_lips_flux_cells"),
-            compilation_options: Default::default(),
+            compilation_options: no_wg_zero,
             cache: None,
         });
 
@@ -990,7 +1534,38 @@ impl FluidLipExtractorGpu {
             bound_exact_bg: None,
             bound_flux_bg: None,
             segment_count_hint: 0,
+            max_hops,
         }
+    }
+
+    /// Total GPU buffer memory currently allocated by this extractor in bytes.
+    #[must_use]
+    pub fn allocated_vram_bytes(&self) -> usize {
+        (self.uniform_buf.size()
+            + self.segments_buf.size()
+            + self.count_buf.size()
+            + self.count_clear_buf.size()) as usize
+    }
+
+    /// Maximum waterfall nappe hop count (`1` = primary lip only, `2` = primary + rock-ledge relaunch).
+    #[inline]
+    #[must_use]
+    pub const fn max_hops(&self) -> u32 {
+        self.max_hops
+    }
+
+    /// Builder-style override for maximum nappe hop count (clamped to `1..=2`, default `2`).
+    #[inline]
+    #[must_use]
+    pub fn with_max_hops(mut self, max_hops: u32) -> Self {
+        self.max_hops = max_hops.clamp(1, 2);
+        self
+    }
+
+    /// Update maximum nappe hop count (clamped to `1..=2`, default `2`).
+    #[inline]
+    pub fn set_max_hops(&mut self, max_hops: u32) {
+        self.max_hops = max_hops.clamp(1, 2);
     }
 
     /// Active extractor configuration.
@@ -1078,8 +1653,15 @@ impl FluidLipExtractorGpu {
         let Some(exact_bg) = &self.bound_exact_bg else {
             return;
         };
-        let u = LipExtractorUniforms::from_config(&self.config, top_y_m, vel_scale_mps, u_along_neg_z);
+        let u = LipExtractorUniforms::from_config(
+            &self.config,
+            top_y_m,
+            vel_scale_mps,
+            u_along_neg_z,
+            self.max_hops,
+        );
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
+        encoder.clear_buffer(&self.segments_buf, 0, None);
         encoder.copy_buffer_to_buffer(&self.count_clear_buf, 0, &self.count_buf, 0, 16);
 
         let wg_x = self.config.grid_w.max(1).div_ceil(LIP_WORKGROUP_DIM);
@@ -1159,8 +1741,9 @@ impl FluidLipExtractorGpu {
         let Some(flux_bg) = &self.bound_flux_bg else {
             return;
         };
-        let u = LipExtractorUniforms::from_config(&self.config, 0.0, 1.0, false);
+        let u = LipExtractorUniforms::from_config(&self.config, 0.0, 1.0, false, self.max_hops);
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
+        encoder.clear_buffer(&self.segments_buf, 0, None);
         encoder.copy_buffer_to_buffer(&self.count_clear_buf, 0, &self.count_buf, 0, 16);
 
         let wg_x = self.config.grid_w.max(1).div_ceil(LIP_WORKGROUP_DIM);
@@ -1568,6 +2151,180 @@ mod tests {
             "FluidLipExtractorGpu 128x128 Metal: {ms_per_dispatch:.4} ms/dispatch | lips={}/{} | flux_sum={gpu_flux_sum:.2} m^2/s | tau={mean_tau_gpu:.3}s (analytical {tau_analytical:.3}s)",
             gpu_lips.len(),
             cpu_lips.len()
+        );
+    }
+
+    #[test]
+    fn live_metal_two_tier_stepped_cliff_relaunches_secondary_ledge_cascade() {
+        let _gpu_guard = METAL_GPU_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let device_wrap = WgpuRenderDevice::new_or_fallback();
+        let Some((device, queue)) = device_wrap.device().zip(device_wrap.queue()) else {
+            if cfg!(target_os = "macos") {
+                panic!("macOS Metal adapter must execute multi-hop stepped-cliff test");
+            }
+            return;
+        };
+
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let w = 96_u32;
+        let h = 48_u32;
+        let cell_size = 0.5_f32;
+        let water_level_y = 0.0_f32;
+
+        // 2-tier stepped cliff:
+        // - Upper plateau (x <= 18): bed = 20.0 m, wet flowing channel (z in 16..32, vx = 3.2 m/s)
+        // - Upper cliff face (19..=22): drops steeply from 20.0 m -> 11.0 m
+        // - Protruding mid-ledge terrace (23..=29): 11.0 -> 10.0 m, ending in steep secondary drop (>48°)
+        //   down to -2.0 m plunge pool across x = 30..=33!
+        let mut cells = vec![GpuFluxCell::default(); (w * h) as usize];
+        for z in 0..h {
+            for x in 0..w {
+                let idx = (z * w + x) as usize;
+                let bed = if x <= 18 {
+                    20.0
+                } else if x <= 22 {
+                    let t = (x - 18) as f32 / 4.0;
+                    20.0 * (1.0 - t) + 11.0 * t
+                } else if x <= 29 {
+                    // Gently sloped protruding rock ledge terrace (11.0 -> 10.0 m)
+                    let t = (x - 22) as f32 / 7.0;
+                    11.0 * (1.0 - t) + 10.0 * t
+                } else if x <= 33 {
+                    // Steep secondary cliff drop (> 48 deg: 12.0 m over 2.0 m -> tan = 6.0 >> 1.11)
+                    let t = (x - 29) as f32 / 4.0;
+                    10.0 * (1.0 - t) - 2.0 * t
+                } else {
+                    -2.0
+                };
+                let in_chan = (16..32).contains(&z);
+                let (depth, vx) = if in_chan && x <= 20 {
+                    (0.36, 3.2)
+                } else if x > 33 {
+                    ((water_level_y - bed).max(0.0), 0.0)
+                } else {
+                    (0.0, 0.0)
+                };
+                cells[idx] = GpuFluxCell {
+                    terrain_height: bed,
+                    water_depth: depth,
+                    vel_x: vx,
+                    ..GpuFluxCell::default()
+                };
+            }
+        }
+
+        let cfg = FluidLipExtractorConfig {
+            grid_w: w,
+            grid_h: h,
+            domain_origin_xz: [0.0, 0.0],
+            cell_size_m: cell_size,
+            water_level_y,
+            ..FluidLipExtractorConfig::default()
+        };
+        let cpu_lips = extract_lip_segments_cpu(&cells, &cfg);
+
+        let cells_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("test_two_tier_flux_cells"),
+            contents: bytemuck::cast_slice(&cells),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let mut extractor = FluidLipExtractorGpu::new(device, cfg);
+        assert!(extractor.allocated_vram_bytes() >= 48 * 1024);
+        extractor.bind_flux_cells_buffer(device, &cells_buf);
+        {
+            let mut enc = device.create_command_encoder(&Default::default());
+            extractor.extract_bound_flux_cells(&mut enc, queue);
+            queue.submit(Some(enc.finish()));
+        }
+        let gpu_lips = extractor
+            .readback_segments(device, queue)
+            .expect("2-tier GPU lip readback must succeed");
+
+        let err = pollster::block_on(scope.pop());
+        assert!(err.is_none(), "Metal validation error: {err:?}");
+
+        // Primary lips sit on upper plateau brink (~20 m); secondary relaunched lips sit on mid-ledge (~7..9.5 m).
+        let primary_lips: Vec<&GpuLipSegment> =
+            gpu_lips.iter().filter(|s| s.pos_q[1] > 15.0).collect();
+        let secondary_lips: Vec<&GpuLipSegment> = gpu_lips
+            .iter()
+            .filter(|s| s.pos_q[1] > 4.0 && s.pos_q[1] <= 12.0)
+            .collect();
+        let expected_chan_count = 16_usize;
+        assert_eq!(
+            primary_lips.len(),
+            expected_chan_count,
+            "expected {expected_chan_count} upper cliff primary lips, got {}",
+            primary_lips.len()
+        );
+        assert_eq!(
+            secondary_lips.len(),
+            expected_chan_count,
+            "expected {expected_chan_count} mid-ledge relaunched secondary lips, got {}",
+            secondary_lips.len()
+        );
+        assert_eq!(gpu_lips.len(), cpu_lips.len());
+
+        // Verify discharge/mass conservation (`h_lip * v_lip * width`), energy restitution, and valid impact_tau.
+        for s0 in &primary_lips {
+            let z0 = s0.pos_q[2];
+            let s1 = secondary_lips
+                .iter()
+                .min_by(|a, b| (a.pos_q[2] - z0).abs().total_cmp(&(b.pos_q[2] - z0).abs()))
+                .expect("matching secondary lip");
+
+            let q0_total = s0.outward_meta[3] * s0.vel_tau[0].hypot(s0.vel_tau[2]) * s0.outward_meta[2];
+            let q1_total = s1.outward_meta[3] * s1.vel_tau[0].hypot(s1.vel_tau[2]) * s1.outward_meta[2];
+            assert!(
+                s1.pos_q[3] > 0.0 && (q1_total - q0_total).abs() < 1e-3,
+                "secondary relaunched lip must conserve discharge h*v*w: q0={q0_total:.4}, q1={q1_total:.4}"
+            );
+            assert!(
+                s1.vel_tau[3] > 0.15 && s1.vel_tau[3] < 3.5,
+                "secondary lip impact_tau must be physically valid free-fall to plunge pool, got {}",
+                s1.vel_tau[3]
+            );
+            assert!(
+                s1.pos_q[0] > s0.pos_q[0] + 1.5 && s1.vel_tau[0] > 1.0 && s1.vel_tau[1] < 0.0,
+                "secondary lip must launch downstream off ledge with outward+downward velocity: {:?}",
+                s1
+            );
+
+            // Verify strict energy restitution (|v_relaunch| < |v_impact_0|)
+            let v_imp_0_sq = s0.vel_tau[0].powi(2)
+                + (s0.vel_tau[1] - cfg.gravity * s0.vel_tau[3]).powi(2)
+                + s0.vel_tau[2].powi(2);
+            let v_rel_1_sq =
+                s1.vel_tau[0].powi(2) + s1.vel_tau[1].powi(2) + s1.vel_tau[2].powi(2);
+            assert!(
+                v_rel_1_sq < v_imp_0_sq,
+                "energy restitution violated: v_relaunch^2 ({v_rel_1_sq:.2}) >= v_impact_0^2 ({v_imp_0_sq:.2})"
+            );
+        }
+
+        // Also verify max_hops(1) cleanly disables secondary relaunch.
+        extractor.set_max_hops(1);
+        {
+            let mut enc = device.create_command_encoder(&Default::default());
+            extractor.extract_bound_flux_cells(&mut enc, queue);
+            queue.submit(Some(enc.finish()));
+        }
+        let one_hop_lips = extractor
+            .readback_segments(device, queue)
+            .expect("1-hop readback");
+        assert_eq!(one_hop_lips.len(), expected_chan_count);
+
+        println!(
+            "2-tier stepped cliff Metal: primary={} (y={:.1}m, tau={:.3}s) + secondary={} (y={:.1}m, tau={:.3}s) | vram={} KB",
+            primary_lips.len(),
+            primary_lips[0].pos_q[1],
+            primary_lips[0].vel_tau[3],
+            secondary_lips.len(),
+            secondary_lips[0].pos_q[1],
+            secondary_lips[0].vel_tau[3],
+            extractor.allocated_vram_bytes() / 1024
         );
     }
 }

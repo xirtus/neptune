@@ -28,15 +28,20 @@
 //!      forward scattering (`HG(g = +0.85)`), premultiplied alpha blending, and hardware `DepthCompare::Less`
 //!      testing (`depth_write_enabled: false`).
 
+use std::sync::Mutex;
+
 use bevy_math::Mat4;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-use crate::lip_extractor::GpuLipSegment;
 use crate::error::NeptuneError as RenderHardwareError;
+use crate::lip_extractor::GpuLipSegment;
 
 /// Default HDR render target format (`Rgba16Float`).
 pub const WATERFALL_STREAKS_HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// Default TAA/TSR motion-vector render target format (`Rg16Float`).
+pub const WATERFALL_MOTION_VECTOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
 
 /// Default hardware depth buffer format (`Depth32Float`).
 pub const WATERFALL_STREAKS_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -64,6 +69,15 @@ pub const WATERFALL_GRAVITY_MPS2: f32 = 9.81;
 
 /// Default `1/120 s` camera shutter exposure for micro-droplet motion-blur streaks.
 pub const DEFAULT_SHUTTER_DT_S: f32 = 1.0 / 120.0;
+
+/// Header u32 count in `visible_lips_buf` (`[vis_lip_count, lod_streak_count, min_dist_mm, reserved]`).
+const VISIBLE_LIPS_HEADER_U32S: usize = 4;
+
+/// Byte offset in `indirect_args_buf` for the nappe `DrawIndexedIndirectArgs` (20 bytes).
+pub const WATERFALL_NAPPE_INDIRECT_OFFSET: u64 = 0;
+
+/// Byte offset in `indirect_args_buf` for the streaks `DrawIndexedIndirectArgs` (20 bytes).
+pub const WATERFALL_STREAKS_INDIRECT_OFFSET: u64 = 32;
 
 const _: () = assert!(std::mem::size_of::<GpuLipSegment>() == 48);
 
@@ -213,7 +227,7 @@ impl FluidWaterfallStreaksCamera {
 }
 
 // ============================================================================
-// 2. GPU Uniform Layout (288 bytes, 16-byte aligned)
+// 2. GPU Uniform Layout (368 bytes, 16-byte aligned)
 // ============================================================================
 
 #[repr(C)]
@@ -221,6 +235,7 @@ impl FluidWaterfallStreaksCamera {
 struct GpuWaterfallStreaksUniforms {
     view_proj: [[f32; 4]; 4],
     inv_view_proj: [[f32; 4]; 4],
+    prev_view_proj: [[f32; 4]; 4],
     /// `[cam_x, cam_y, cam_z, time_s]`
     camera_time: [f32; 4],
     /// `[sun_x, sun_y, sun_z, water_level_y]`
@@ -239,21 +254,180 @@ struct GpuWaterfallStreaksUniforms {
     sky_horizon_near: [f32; 4],
     /// `[sigma_r, sigma_g, sigma_b, far_plane]`
     absorption_far: [f32; 4],
+    /// `[dt_s, 0.0, 0.0, 0.0]`
+    motion_params: [f32; 4],
     /// `[lip_count, droplet_count, u_seg, v_seg]`
     counts: [u32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<GpuWaterfallStreaksUniforms>() == 288);
+const _: () = assert!(std::mem::size_of::<GpuWaterfallStreaksUniforms>() == 368);
 
 // ============================================================================
 // 3. WGSL Shaders (wgpu 30 Validated, Zero Reserved Keywords)
 // ============================================================================
 
-/// Sub-pass A WGSL: Detached Analytic Free-Fall Glassy Nappe Ribbons (`vs_nappe` / `fs_nappe`).
+/// Compute pre-pass WGSL: frustum culling + distance-adaptive streak LOD + indirect draw args.
+pub const FLUID_WATERFALL_CULL_WGSL: &str = r#"
+struct WaterfallUniforms {
+    view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    prev_view_proj: mat4x4<f32>,
+    camera_time: vec4<f32>,
+    sun_water: vec4<f32>,
+    viewport: vec4<f32>,
+    sim_params: vec4<f32>,
+    streak_clamp: vec4<f32>,
+    sun_fresnel: vec4<f32>,
+    sky_zenith_refract: vec4<f32>,
+    sky_horizon_near: vec4<f32>,
+    absorption_far: vec4<f32>,
+    motion_params: vec4<f32>,
+    counts: vec4<u32>,
+};
+
+struct GpuLipSegment {
+    pos_q: vec4<f32>,
+    vel_tau: vec4<f32>,
+    outward_meta: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: WaterfallUniforms;
+@group(0) @binding(1) var<storage, read> lips: array<GpuLipSegment>;
+@group(0) @binding(2) var<storage, read_write> visible_lips: array<u32>;
+@group(0) @binding(3) var<storage, read_write> indirect_args: array<u32>;
+
+const GRAVITY_Y: f32 = -9.81;
+
+var<workgroup> wg_vis_count: atomic<u32>;
+var<workgroup> wg_min_dist_mm: atomic<u32>;
+
+fn norm_plane(p: vec4<f32>) -> vec4<f32> {
+    let l2 = dot(p.xyz, p.xyz);
+    if (l2 > 1e-12) {
+        return p * inverseSqrt(l2);
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+
+fn aabb_in_frustum(bmin: vec3<f32>, bmax: vec3<f32>, planes: array<vec4<f32>, 6>) -> bool {
+    for (var i = 0u; i < 6u; i = i + 1u) {
+        let pl = planes[i];
+        let pv = select(bmin, bmax, pl.xyz >= vec3<f32>(0.0));
+        if (dot(pl.xyz, pv) + pl.w < 0.0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn cs_waterfall_cull_and_lod(@builtin(local_invocation_index) lid: u32) {
+    if (lid == 0u) {
+        atomicStore(&wg_vis_count, 0u);
+        atomicStore(&wg_min_dist_mm, 0xFFFFFFFFu);
+    }
+    workgroupBarrier();
+
+    let m = u.view_proj;
+    let row0 = vec4<f32>(m[0].x, m[1].x, m[2].x, m[3].x);
+    let row1 = vec4<f32>(m[0].y, m[1].y, m[2].y, m[3].y);
+    let row2 = vec4<f32>(m[0].z, m[1].z, m[2].z, m[3].z);
+    let row3 = vec4<f32>(m[0].w, m[1].w, m[2].w, m[3].w);
+    let planes = array<vec4<f32>, 6>(
+        norm_plane(row3 + row0),
+        norm_plane(row3 - row0),
+        norm_plane(row3 + row1),
+        norm_plane(row3 - row1),
+        norm_plane(row2),
+        norm_plane(row3 - row2),
+    );
+
+    let lip_count = min(u.counts.x, arrayLength(&lips));
+    let buf_u32_len = arrayLength(&visible_lips);
+    let max_vis = select(0u, buf_u32_len - 4u, buf_u32_len > 4u);
+    let g_vec = vec3<f32>(0.0, GRAVITY_Y, 0.0);
+
+    for (var i = lid; i < lip_count; i = i + 256u) {
+        let seg = lips[i];
+        let p0 = seg.pos_q.xyz;
+        let v0 = seg.vel_tau.xyz;
+        let impact_tau = max(seg.vel_tau.w, 0.05);
+        let tau_nappe = clamp(min(impact_tau, u.sim_params.y), 0.05, 3.0);
+        let seg_width = max(seg.outward_meta.z, 0.08);
+
+        let p_mid = p0 + v0 * (0.5 * tau_nappe) + 0.5 * g_vec * (0.25 * tau_nappe * tau_nappe);
+        let p_end = p0 + v0 * tau_nappe + 0.5 * g_vec * (tau_nappe * tau_nappe);
+        let p_hit = p0 + v0 * impact_tau + 0.5 * g_vec * (impact_tau * impact_tau);
+
+        let raw_min = min(min(p0, p_mid), min(p_end, p_hit));
+        let raw_max = max(max(p0, p_mid), max(p_end, p_hit));
+        let pad_xz = seg_width * (0.85 + 0.25 * tau_nappe) + 3.8;
+        let pad = vec3<f32>(pad_xz, 2.8, pad_xz);
+        let bmin = raw_min - pad;
+        let bmax = raw_max + pad;
+
+        if (aabb_in_frustum(bmin, bmax, planes)) {
+            let slot = atomicAdd(&wg_vis_count, 1u);
+            if (slot < max_vis) {
+                visible_lips[4u + slot] = i;
+            }
+            let closest = clamp(u.camera_time.xyz, bmin, bmax);
+            let dist_m = distance(u.camera_time.xyz, closest);
+            let dist_mm = u32(clamp(dist_m, 0.0, 4000000.0) * 1000.0);
+            atomicMin(&wg_min_dist_mm, dist_mm);
+        }
+    }
+
+    workgroupBarrier();
+
+    if (lid == 0u) {
+        let vis = min(atomicLoad(&wg_vis_count), max_vis);
+        let min_dist_mm = atomicLoad(&wg_min_dist_mm);
+        let min_dist_m = f32(min_dist_mm) * 0.001;
+        let max_droplets = u.counts.y;
+        var lod_streaks = 0u;
+        if (vis > 0u && max_droplets > 0u) {
+            let ref_dist = 24.0;
+            let lod_scale = select(
+                1.0,
+                clamp(pow(ref_dist / max(min_dist_m, ref_dist), 1.35), 0.02, 1.0),
+                min_dist_m > ref_dist,
+            );
+            lod_streaks = clamp(u32(round(f32(max_droplets) * lod_scale)), 1u, max_droplets);
+        }
+
+        if (buf_u32_len >= 4u) {
+            visible_lips[0u] = vis;
+            visible_lips[1u] = lod_streaks;
+            visible_lips[2u] = min_dist_mm;
+            visible_lips[3u] = lip_count;
+        }
+
+        if (arrayLength(&indirect_args) >= 13u) {
+            let nappe_idx_count = max(u.counts.z, 1u) * max(u.counts.w, 1u) * 6u;
+            // Offset 0 bytes: Nappe DrawIndexedIndirectArgs
+            indirect_args[0u] = nappe_idx_count;
+            indirect_args[1u] = vis;
+            indirect_args[2u] = 0u;
+            indirect_args[3u] = 0u;
+            indirect_args[4u] = 0u;
+            // Offset 32 bytes (u32 index 8): Streaks DrawIndexedIndirectArgs
+            indirect_args[8u] = 6u;
+            indirect_args[9u] = lod_streaks;
+            indirect_args[10u] = 0u;
+            indirect_args[11u] = 0u;
+            indirect_args[12u] = 0u;
+        }
+    }
+}
+"#;
+
+/// Sub-pass A WGSL: Detached Analytic Free-Fall Glassy Nappe Ribbons (`vs_nappe` / `fs_nappe` / `fs_nappe_mv`).
 pub const FLUID_WATERFALL_NAPPE_WGSL: &str = r#"
 struct WaterfallUniforms {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
+    prev_view_proj: mat4x4<f32>,
     camera_time: vec4<f32>,        // [cam_x, cam_y, cam_z, time_s]
     sun_water: vec4<f32>,          // [sun_x, sun_y, sun_z, water_level_y]
     viewport: vec4<f32>,           // [w, h, inv_w, inv_h]
@@ -263,6 +437,7 @@ struct WaterfallUniforms {
     sky_zenith_refract: vec4<f32>, // [zenith_r, zenith_g, zenith_b, refraction_strength]
     sky_horizon_near: vec4<f32>,   // [horizon_r, horizon_g, horizon_b, near_plane]
     absorption_far: vec4<f32>,     // [sigma_r, sigma_g, sigma_b, far_plane]
+    motion_params: vec4<f32>,      // [dt_s, 0.0, 0.0, 0.0]
     counts: vec4<u32>,             // [lip_count, droplet_count, u_seg, v_seg]
 };
 
@@ -277,6 +452,7 @@ struct GpuLipSegment {
 @group(0) @binding(2) var scene_color_tex: texture_2d<f32>;
 @group(0) @binding(3) var scene_depth_tex: texture_depth_2d;
 @group(0) @binding(4) var linear_sampler: sampler;
+@group(0) @binding(5) var<storage, read> visible_lips: array<u32>;
 
 struct NappeVertexOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -286,6 +462,23 @@ struct NappeVertexOut {
     @location(3) flow_dir: vec3<f32>,
     @location(4) ribbon_meta: vec4<f32>, // [tau, tau_max, h_tau, q_flux]
     @location(5) lip_coord: vec2<f32>,   // [world_lateral_m, u_frac]
+};
+
+struct NappeMvVertexOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) tangent_dir: vec3<f32>,
+    @location(3) flow_dir: vec3<f32>,
+    @location(4) ribbon_meta: vec4<f32>,
+    @location(5) lip_coord: vec2<f32>,
+    @location(6) curr_clip_mv: vec4<f32>,
+    @location(7) prev_clip_mv: vec4<f32>,
+};
+
+struct NappeMvOut {
+    @location(0) hdr: vec4<f32>,
+    @location(1) mv: vec4<f32>,
 };
 
 const PI: f32 = 3.14159265359;
@@ -299,22 +492,31 @@ fn safe_norm3(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
     return fallback;
 }
 
-@vertex
-fn vs_nappe(
-    @builtin(vertex_index) vid: u32,
-    @builtin(instance_index) iid: u32,
-) -> NappeVertexOut {
-    var vout: NappeVertexOut;
-    vout.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
-    vout.world_pos = vec3<f32>(0.0);
-    vout.world_normal = vec3<f32>(0.0, 0.0, 1.0);
-    vout.tangent_dir = vec3<f32>(1.0, 0.0, 0.0);
-    vout.flow_dir = vec3<f32>(0.0, -1.0, 0.0);
-    vout.ribbon_meta = vec4<f32>(0.0, 1.0, 0.1, 0.5);
-    vout.lip_coord = vec2<f32>(0.0, 0.5);
+struct NappeCore {
+    base: NappeVertexOut,
+    vel_tau: vec3<f32>,
+    valid: bool,
+};
 
-    if (iid >= u.counts.x || iid >= arrayLength(&lips)) {
-        return vout;
+fn eval_nappe_core(vid: u32, iid: u32) -> NappeCore {
+    var res: NappeCore;
+    res.valid = false;
+    res.vel_tau = vec3<f32>(0.0);
+    res.base.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    res.base.world_pos = vec3<f32>(0.0);
+    res.base.world_normal = vec3<f32>(0.0, 0.0, 1.0);
+    res.base.tangent_dir = vec3<f32>(1.0, 0.0, 0.0);
+    res.base.flow_dir = vec3<f32>(0.0, -1.0, 0.0);
+    res.base.ribbon_meta = vec4<f32>(0.0, 1.0, 0.1, 0.5);
+    res.base.lip_coord = vec2<f32>(0.0, 0.5);
+
+    let vis_count = visible_lips[0u];
+    if (iid >= vis_count || (4u + iid) >= arrayLength(&visible_lips)) {
+        return res;
+    }
+    let lip_idx = visible_lips[4u + iid];
+    if (lip_idx >= u.counts.x || lip_idx >= arrayLength(&lips)) {
+        return res;
     }
 
     let u_seg = max(u.counts.z, 1u);
@@ -323,13 +525,13 @@ fn vs_nappe(
     let iu = vid % u_verts;
     let iv = vid / u_verts;
     if (iv > v_seg) {
-        return vout;
+        return res;
     }
 
     let u_frac = f32(iu) / f32(u_seg);
     let v_frac = f32(iv) / f32(v_seg);
 
-    let seg = lips[iid];
+    let seg = lips[lip_idx];
     let p_lip = seg.pos_q.xyz;
     let q_flux = max(seg.pos_q.w, 0.02);
     let v0 = seg.vel_tau.xyz;
@@ -382,13 +584,48 @@ fn vs_nappe(
         n_base,
     );
 
-    vout.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);
-    vout.world_pos = world_pos;
-    vout.world_normal = n_perturbed;
-    vout.tangent_dir = tangent;
-    vout.flow_dir = flow_unit;
-    vout.ribbon_meta = vec4<f32>(tau, tau_max, h_tau, q_flux);
-    vout.lip_coord = vec2<f32>(lat_coord, u_frac);
+    res.base.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);
+    res.base.world_pos = world_pos;
+    res.base.world_normal = n_perturbed;
+    res.base.tangent_dir = tangent;
+    res.base.flow_dir = flow_unit;
+    res.base.ribbon_meta = vec4<f32>(tau, tau_max, h_tau, q_flux);
+    res.base.lip_coord = vec2<f32>(lat_coord, u_frac);
+    res.vel_tau = vel_tau;
+    res.valid = true;
+    return res;
+}
+
+@vertex
+fn vs_nappe(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> NappeVertexOut {
+    return eval_nappe_core(vid, iid).base;
+}
+
+@vertex
+fn vs_nappe_mv(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> NappeMvVertexOut {
+    let core = eval_nappe_core(vid, iid);
+    var vout: NappeMvVertexOut;
+    vout.clip_pos = core.base.clip_pos;
+    vout.world_pos = core.base.world_pos;
+    vout.world_normal = core.base.world_normal;
+    vout.tangent_dir = core.base.tangent_dir;
+    vout.flow_dir = core.base.flow_dir;
+    vout.ribbon_meta = core.base.ribbon_meta;
+    vout.lip_coord = core.base.lip_coord;
+    vout.curr_clip_mv = core.base.clip_pos;
+    if (core.valid) {
+        let dt_s = max(u.motion_params.x, 0.0);
+        let prev_world_pos = core.base.world_pos - core.vel_tau * dt_s;
+        vout.prev_clip_mv = u.prev_view_proj * vec4<f32>(prev_world_pos, 1.0);
+    } else {
+        vout.prev_clip_mv = core.base.clip_pos;
+    }
     return vout;
 }
 
@@ -435,8 +672,7 @@ fn ggx_ndf(ndh: f32, roughness: f32) -> f32 {
     return a2 / max(PI * d * d, 1e-5);
 }
 
-@fragment
-fn fs_nappe(fin: NappeVertexOut) -> @location(0) vec4<f32> {
+fn eval_nappe_hdr(fin: NappeVertexOut) -> vec4<f32> {
     let tau = fin.ribbon_meta.x;
     let tau_max = fin.ribbon_meta.y;
     let h_tau = fin.ribbon_meta.z;
@@ -626,13 +862,44 @@ fn fs_nappe(fin: NappeVertexOut) -> @location(0) vec4<f32> {
 
     return vec4<f32>(final_rgb, alpha);
 }
+
+@fragment
+fn fs_nappe(fin: NappeVertexOut) -> @location(0) vec4<f32> {
+    return eval_nappe_hdr(fin);
+}
+
+@fragment
+fn fs_nappe_mv(fin: NappeMvVertexOut) -> NappeMvOut {
+    var base: NappeVertexOut;
+    base.clip_pos = fin.clip_pos;
+    base.world_pos = fin.world_pos;
+    base.world_normal = fin.world_normal;
+    base.tangent_dir = fin.tangent_dir;
+    base.flow_dir = fin.flow_dir;
+    base.ribbon_meta = fin.ribbon_meta;
+    base.lip_coord = fin.lip_coord;
+    let hdr = eval_nappe_hdr(base);
+    var mv = vec2<f32>(0.0);
+    if (fin.curr_clip_mv.w > 1e-4 && fin.prev_clip_mv.w > 1e-4) {
+        let curr_ndc = fin.curr_clip_mv.xy / fin.curr_clip_mv.w;
+        let prev_ndc = fin.prev_clip_mv.xy / fin.prev_clip_mv.w;
+        let curr_uv = vec2<f32>(curr_ndc.x * 0.5 + 0.5, 0.5 - curr_ndc.y * 0.5);
+        let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+        mv = clamp(curr_uv - prev_uv, vec2<f32>(-2.0), vec2<f32>(2.0));
+    }
+    var mout: NappeMvOut;
+    mout.hdr = hdr;
+    mout.mv = vec4<f32>(mv, 0.0, smoothstep(0.04, 0.32, hdr.a));
+    return mout;
+}
 "#;
 
-/// Sub-pass B WGSL: Stateless 262k `1/120 s` Motion-Blurred Sparkling Micro-Droplet Streaks (`vs_streak` / `fs_streak`).
+/// Sub-pass B WGSL: Stateless 262k `1/120 s` Motion-Blurred Sparkling Micro-Droplet Streaks (`vs_streak` / `fs_streak` / `fs_streak_mv`).
 pub const FLUID_WATERFALL_STREAKS_WGSL: &str = r#"
 struct WaterfallUniforms {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
+    prev_view_proj: mat4x4<f32>,
     camera_time: vec4<f32>,        // [cam_x, cam_y, cam_z, time_s]
     sun_water: vec4<f32>,          // [sun_x, sun_y, sun_z, water_level_y]
     viewport: vec4<f32>,           // [w, h, inv_w, inv_h]
@@ -642,6 +909,7 @@ struct WaterfallUniforms {
     sky_zenith_refract: vec4<f32>, // [zenith_r, zenith_g, zenith_b, refraction_strength]
     sky_horizon_near: vec4<f32>,   // [horizon_r, horizon_g, horizon_b, near_plane]
     absorption_far: vec4<f32>,     // [sigma_r, sigma_g, sigma_b, far_plane]
+    motion_params: vec4<f32>,      // [dt_s, 0.0, 0.0, 0.0]
     counts: vec4<u32>,             // [lip_count, droplet_count, u_seg, v_seg]
 };
 
@@ -653,11 +921,24 @@ struct GpuLipSegment {
 
 @group(0) @binding(0) var<uniform> u: WaterfallUniforms;
 @group(0) @binding(1) var<storage, read> lips: array<GpuLipSegment>;
+@group(0) @binding(2) var<storage, read> visible_lips: array<u32>;
 
 struct StreakVertexOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) local_dims: vec4<f32>,  // [along_px, perp_px, half_seg_px, radius_px]
     @location(1) premul_rgba: vec4<f32>, // [premul_r, premul_g, premul_b, base_alpha]
+};
+
+struct StreakMvVertexOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) local_dims: vec4<f32>,
+    @location(1) premul_rgba: vec4<f32>,
+    @location(2) motion_uv: vec2<f32>,
+};
+
+struct StreakMvOut {
+    @location(0) hdr: vec4<f32>,
+    @location(1) mv: vec4<f32>,
 };
 
 const PI: f32 = 3.14159265359;
@@ -692,19 +973,29 @@ fn hg_fwd(cos_theta: f32) -> f32 {
     return 0.0220827 / (denom * denom);
 }
 
-@vertex
-fn vs_streak(
-    @builtin(vertex_index) vid: u32,
-    @builtin(instance_index) iid: u32,
-) -> StreakVertexOut {
-    var vout: StreakVertexOut;
-    vout.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
-    vout.local_dims = vec4<f32>(0.0, 0.0, 1.0, 0.6);
-    vout.premul_rgba = vec4<f32>(0.0);
+struct StreakCore {
+    base: StreakVertexOut,
+    world_p: vec3<f32>,
+    world_v: vec3<f32>,
+    ndc0_xy: vec2<f32>,
+    valid: bool,
+};
 
-    let lip_count = min(u.counts.x, arrayLength(&lips));
-    if (lip_count == 0u || iid >= u.counts.y) {
-        return vout;
+fn eval_streak_core(vid: u32, iid: u32) -> StreakCore {
+    var res: StreakCore;
+    res.valid = false;
+    res.world_p = vec3<f32>(0.0);
+    res.world_v = vec3<f32>(0.0);
+    res.ndc0_xy = vec2<f32>(0.0);
+    res.base.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    res.base.local_dims = vec4<f32>(0.0, 0.0, 1.0, 0.6);
+    res.base.premul_rgba = vec4<f32>(0.0);
+
+    let lip_cap = min(u.counts.x, arrayLength(&lips));
+    let vis_count = visible_lips[0u];
+    let lod_count = visible_lips[1u];
+    if (lip_cap == 0u || vis_count == 0u || iid >= lod_count || (4u + vis_count) > arrayLength(&visible_lips)) {
+        return res;
     }
 
     // 4 fast hashes provide 12 independent [0, 1] random numbers via 10-bit slices.
@@ -713,10 +1004,10 @@ fn vs_streak(
     let h2 = pcg_hash(h1 ^ 0x85EBCA6Bu);
     let h3 = pcg_hash(h2 ^ 0xC2B2AE35u);
 
-    // O(1) flux-weighted + uniform-coverage segment selection across active GpuLipSegments (branchless).
-    let seg_a = iid % lip_count;
-    let seg_b = h0 % lip_count;
-    let seg_c = h1 % lip_count;
+    // Division-free Lemire fast-range selection across visible compacted GpuLipSegments.
+    let seg_a = min(visible_lips[4u + (((iid & 0xFFFu) * vis_count) >> 12u)], lip_cap - 1u);
+    let seg_b = min(visible_lips[4u + (((h0 & 0xFFFu) * vis_count) >> 12u)], lip_cap - 1u);
+    let seg_c = min(visible_lips[4u + (((h1 & 0xFFFu) * vis_count) >> 12u)], lip_cap - 1u);
     let pick_weighted = select(seg_b, seg_c, lips[seg_c].pos_q.w > lips[seg_b].pos_q.w);
     let seg_idx = select(seg_a, pick_weighted, rand_bits(h0, 20u) >= 0.30);
     let seg = lips[seg_idx];
@@ -781,10 +1072,8 @@ fn vs_streak(
         let impact_prox = smoothstep(impact_tau - 0.22, impact_tau, tau);
         let pool_prox = 1.0 - smoothstep(u.sun_water.w + 0.4, u.sun_water.w + 4.8, p.y);
         is_collision = clamp(max(impact_prox, pool_prox), 0.0, 1.0);
-        // Keep open free-fall transparent so the poured-glass nappe lens shines through;
-        // retain silky shimmering free-fall water filaments (~52%) while unleashing 100% frothy spray at collisions!
         if (is_collision < 0.05 && r_core < 0.48) {
-            return vout;
+            return res;
         }
         life_fade = smoothstep(0.0, 0.08, tau) * (0.85 + 0.15 * clamp(q_flux * 0.4, 0.0, 1.0));
     } else {
@@ -814,22 +1103,22 @@ fn vs_streak(
     }
 
     if (life_fade <= 0.015) {
-        return vout;
+        return res;
     }
 
     let clip0 = u.view_proj * vec4<f32>(p, 1.0);
     if (clip0.w <= 0.05) {
-        return vout;
+        return res;
     }
     let ndc0 = clip0.xyz / clip0.w;
     if (ndc0.z < 0.0 || ndc0.z > 1.0 || abs(ndc0.x) > 1.02 || abs(ndc0.y) > 1.02) {
-        return vout;
+        return res;
     }
 
     let shutter_dt = u.sim_params.z * (0.24 + 0.52 * r_seed);
     let clip1 = clip0 + u.view_proj * vec4<f32>(v * shutter_dt, 0.0);
     if (clip1.w <= 0.05) {
-        return vout;
+        return res;
     }
     let ndc1 = clip1.xyz / clip1.w;
 
@@ -841,8 +1130,6 @@ fn vs_streak(
     let dir_px = select(vec2<f32>(0.0, 1.0), delta_px / max(raw_len, 1e-4), raw_len > 1e-4);
     let perp_px = vec2<f32>(-dir_px.y, dir_px.x);
 
-    // Perspective sub-pixel softening (Claude's fluid_fall_nappe insight): distant droplets dim smoothly
-    // instead of staying razor-sharp 2px pins; tumbling droplets vary in dash length (never uniform rain!).
     let len_px = clamp(raw_len, u.streak_clamp.x * 0.85, u.streak_clamp.y * 0.85);
     let w_t = r_core * r_core;
     let world_diam_m = mix(0.018, 0.055, w_t) * mix(0.85, 1.25, is_collision);
@@ -900,31 +1187,87 @@ fn vs_streak(
     let glint_boost = mix(1.30, 0.95, is_collision) * sub_pixel_fade;
     let premul_rgb = (watery_core_rgb * alpha_base + glint_hdr * glint_boost * life_fade) * exp_scale;
 
-    vout.clip_pos = vec4<f32>(out_ndc_x * out_w, out_ndc_y * out_w, out_ndc_z * out_w, out_w);
-    vout.local_dims = vec4<f32>(local_px.x, local_px.y, half_seg, radius_px);
-    vout.premul_rgba = vec4<f32>(premul_rgb, alpha_base * 0.72);
+    res.base.clip_pos = vec4<f32>(out_ndc_x * out_w, out_ndc_y * out_w, out_ndc_z * out_w, out_w);
+    res.base.local_dims = vec4<f32>(local_px.x, local_px.y, half_seg, radius_px);
+    res.base.premul_rgba = vec4<f32>(premul_rgb, alpha_base * 0.72);
+    res.world_p = p;
+    res.world_v = v;
+    res.ndc0_xy = ndc0.xy;
+    res.valid = true;
+    return res;
+}
+
+@vertex
+fn vs_streak(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> StreakVertexOut {
+    return eval_streak_core(vid, iid).base;
+}
+
+@vertex
+fn vs_streak_mv(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> StreakMvVertexOut {
+    let core = eval_streak_core(vid, iid);
+    var vout: StreakMvVertexOut;
+    vout.clip_pos = core.base.clip_pos;
+    vout.local_dims = core.base.local_dims;
+    vout.premul_rgba = core.base.premul_rgba;
+    vout.motion_uv = vec2<f32>(0.0);
+    if (core.valid) {
+        let dt_mv = max(u.motion_params.x, 0.0);
+        let prev_p = core.world_p - core.world_v * dt_mv;
+        let prev_clip = u.prev_view_proj * vec4<f32>(prev_p, 1.0);
+        if (prev_clip.w > 1e-4) {
+            let curr_uv = vec2<f32>(core.ndc0_xy.x * 0.5 + 0.5, 0.5 - core.ndc0_xy.y * 0.5);
+            let prev_ndc = prev_clip.xy / prev_clip.w;
+            let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+            vout.motion_uv = clamp(curr_uv - prev_uv, vec2<f32>(-2.0), vec2<f32>(2.0));
+        }
+    }
     return vout;
 }
 
-@fragment
-fn fs_streak(fin: StreakVertexOut) -> @location(0) vec4<f32> {
-    let q_along = abs(fin.local_dims.x) - fin.local_dims.z;
-    let sdf = length(vec2<f32>(max(q_along, 0.0), fin.local_dims.y)) - fin.local_dims.w;
-    // Silky motion-blurred droplet feathering + bright head fading smoothly into soft tail (no sharp rain pins).
+fn eval_streak_hdr(local_dims: vec4<f32>, premul_rgba: vec4<f32>) -> vec4<f32> {
+    let q_along = abs(local_dims.x) - local_dims.z;
+    let sdf = length(vec2<f32>(max(q_along, 0.0), local_dims.y)) - local_dims.w;
     let radial_soft = 1.0 - smoothstep(-0.65, 0.95, sdf);
-    let along_signed = clamp(fin.local_dims.x / max(fin.local_dims.z + fin.local_dims.w + 0.95, 1.0), -1.0, 1.0);
+    let along_signed = clamp(local_dims.x / max(local_dims.z + local_dims.w + 0.95, 1.0), -1.0, 1.0);
     let head_to_tail = mix(0.28, 1.0, smoothstep(-1.0, 0.55, along_signed)) * (1.0 - smoothstep(0.65, 1.0, along_signed));
     let aa = radial_soft * radial_soft * head_to_tail;
     if (aa <= 0.002) {
         discard;
     }
-    return fin.premul_rgba * aa;
+    return premul_rgba * aa;
+}
+
+@fragment
+fn fs_streak(fin: StreakVertexOut) -> @location(0) vec4<f32> {
+    return eval_streak_hdr(fin.local_dims, fin.premul_rgba);
+}
+
+@fragment
+fn fs_streak_mv(fin: StreakMvVertexOut) -> StreakMvOut {
+    let hdr = eval_streak_hdr(fin.local_dims, fin.premul_rgba);
+    var mout: StreakMvOut;
+    mout.hdr = hdr;
+    mout.mv = vec4<f32>(fin.motion_uv, 0.0, smoothstep(0.015, 0.14, hdr.a));
+    return mout;
 }
 "#;
 
 // ============================================================================
 // 4. Hardware `wgpu 30` Host Renderer (`FluidWaterfallStreaksGpu`)
 // ============================================================================
+
+#[derive(Debug, Default)]
+struct WaterfallBindGroupCache {
+    cull: Vec<(wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup)>,
+    nappe: Vec<(wgpu::Buffer, wgpu::Buffer, wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup)>,
+    streaks: Vec<(wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup)>,
+}
 
 /// Hardware `wgpu 30` detached analytic glassy nappe & stateless `262k` micro-droplet streak renderer.
 #[derive(Debug)]
@@ -935,19 +1278,27 @@ pub struct FluidWaterfallStreaksGpu {
     nappe_index_buf: wgpu::Buffer,
     quad_index_buf: wgpu::Buffer,
     lip_buffer: wgpu::Buffer,
+    visible_lips_buf: wgpu::Buffer,
+    indirect_args_buf: wgpu::Buffer,
     lip_capacity: u32,
     uploaded_lip_count: u32,
 
+    cull_bgl: wgpu::BindGroupLayout,
     nappe_bgl: wgpu::BindGroupLayout,
     streaks_bgl: wgpu::BindGroupLayout,
-    streaks_internal_bg: wgpu::BindGroup,
+    cull_pipeline: wgpu::ComputePipeline,
     nappe_pipeline: wgpu::RenderPipeline,
+    nappe_tbdr_pipeline: wgpu::RenderPipeline,
+    nappe_mv_pipeline: wgpu::RenderPipeline,
     streaks_pipeline: wgpu::RenderPipeline,
+    streaks_mv_pipeline: wgpu::RenderPipeline,
     linear_sampler: wgpu::Sampler,
+    bg_cache: Mutex<WaterfallBindGroupCache>,
+    prev_view_proj: Mutex<Option<[[f32; 4]; 4]>>,
 }
 
 impl FluidWaterfallStreaksGpu {
-    /// Compile both nappe and streak pipelines and allocate the internal `GpuLipSegment` storage buffer.
+    /// Compile compute culling, nappe, streak, and MRT motion-vector pipelines and allocate GPU buffers.
     pub fn new(
         device: &wgpu::Device,
         config: FluidWaterfallStreaksConfig,
@@ -1002,7 +1353,26 @@ impl FluidWaterfallStreaksGpu {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let visible_lips_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fluid_waterfall_visible_lips_buf"),
+            size: (VISIBLE_LIPS_HEADER_U32S as u64 + u64::from(lip_capacity)) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        // 64 bytes: [0..20] nappe DrawIndexedIndirectArgs, [32..52] streaks DrawIndexedIndirectArgs.
+        let indirect_args_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fluid_waterfall_indirect_args_buf"),
+            contents: &[0u8; 64],
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+        });
 
+        let cull_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fluid_waterfall_cull_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(FLUID_WATERFALL_CULL_WGSL.into()),
+        });
         let nappe_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("fluid_waterfall_nappe_wgsl"),
             source: wgpu::ShaderSource::Wgsl(FLUID_WATERFALL_NAPPE_WGSL.into()),
@@ -1012,30 +1382,72 @@ impl FluidWaterfallStreaksGpu {
             source: wgpu::ShaderSource::Wgsl(FLUID_WATERFALL_STREAKS_WGSL.into()),
         });
 
-        // Nappe BGL: uniform + GpuLipSegment storage + scene color + scene depth + linear sampler
+        let buf_entry = |binding: u32, vis: wgpu::ShaderStages, ty: wgpu::BufferBindingType| {
+            wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: vis,
+                ty: wgpu::BindingType::Buffer {
+                    ty,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }
+        };
+
+        // Cull BGL: uniform + lips (RO) + visible_lips (RW) + indirect_args (RW)
+        let cull_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fluid_waterfall_cull_bgl"),
+            entries: &[
+                buf_entry(0, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Uniform),
+                buf_entry(
+                    1,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                ),
+                buf_entry(
+                    2,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: false },
+                ),
+                buf_entry(
+                    3,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: false },
+                ),
+            ],
+        });
+        let cull_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("fluid_waterfall_cull_pl"),
+            bind_group_layouts: &[Some(&cull_bgl)],
+            immediate_size: 0,
+        });
+        let cull_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("fluid_waterfall_cull_and_lod_pipeline"),
+            layout: Some(&cull_pl),
+            module: &cull_shader,
+            entry_point: Some("cs_waterfall_cull_and_lod"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
+            },
+            cache: None,
+        });
+
+        // Nappe BGL: uniform + GpuLipSegment storage + scene color + scene depth + linear sampler + visible_lips
         let nappe_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("fluid_waterfall_nappe_bgl"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                buf_entry(
+                    0,
+                    wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    wgpu::BufferBindingType::Uniform,
+                ),
+                buf_entry(
+                    1,
+                    wgpu::ShaderStages::VERTEX,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                ),
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -1062,6 +1474,11 @@ impl FluidWaterfallStreaksGpu {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                buf_entry(
+                    5,
+                    wgpu::ShaderStages::VERTEX,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                ),
             ],
         });
         let nappe_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1069,60 +1486,110 @@ impl FluidWaterfallStreaksGpu {
             bind_group_layouts: &[Some(&nappe_bgl)],
             immediate_size: 0,
         });
-        let nappe_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("fluid_waterfall_nappe_pipeline"),
-            layout: Some(&nappe_pl),
-            vertex: wgpu::VertexState {
-                module: &nappe_shader,
-                entry_point: Some("vs_nappe"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &nappe_shader,
-                entry_point: Some("fs_nappe"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: config.color_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
 
-        // Streaks BGL: uniform + GpuLipSegment storage
+        let mv_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let nappe_hdr_target = wgpu::ColorTargetState {
+            format: config.color_format,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        };
+        let mv_target = wgpu::ColorTargetState {
+            format: WATERFALL_MOTION_VECTOR_FORMAT,
+            blend: Some(mv_blend),
+            write_mask: wgpu::ColorWrites::ALL,
+        };
+        let ro_depth_nappe = wgpu::DepthStencilState {
+            format: config.depth_format,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        };
+
+        let make_nappe_pipe = |label: &str,
+                               vs_entry: &str,
+                               fs_entry: &str,
+                               targets: &[Option<wgpu::ColorTargetState>],
+                               depth_stencil: Option<wgpu::DepthStencilState>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&nappe_pl),
+                vertex: wgpu::VertexState {
+                    module: &nappe_shader,
+                    entry_point: Some(vs_entry),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &nappe_shader,
+                    entry_point: Some(fs_entry),
+                    targets,
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+
+        let nappe_pipeline = make_nappe_pipe(
+            "fluid_waterfall_nappe_pipeline",
+            "vs_nappe",
+            "fs_nappe",
+            &[Some(nappe_hdr_target.clone())],
+            None,
+        );
+        let nappe_tbdr_pipeline = make_nappe_pipe(
+            "fluid_waterfall_nappe_tbdr_pipeline",
+            "vs_nappe",
+            "fs_nappe",
+            &[Some(nappe_hdr_target.clone())],
+            Some(ro_depth_nappe.clone()),
+        );
+        let nappe_mv_pipeline = make_nappe_pipe(
+            "fluid_waterfall_nappe_mv_pipeline",
+            "vs_nappe_mv",
+            "fs_nappe_mv",
+            &[Some(nappe_hdr_target), Some(mv_target.clone())],
+            Some(ro_depth_nappe),
+        );
+
+        // Streaks BGL: uniform + GpuLipSegment storage + visible_lips storage
         let streaks_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("fluid_waterfall_streaks_bgl"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                buf_entry(
+                    0,
+                    wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    wgpu::BufferBindingType::Uniform,
+                ),
+                buf_entry(
+                    1,
+                    wgpu::ShaderStages::VERTEX,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                ),
+                buf_entry(
+                    2,
+                    wgpu::ShaderStages::VERTEX,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                ),
             ],
         });
         let streaks_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1130,56 +1597,61 @@ impl FluidWaterfallStreaksGpu {
             bind_group_layouts: &[Some(&streaks_bgl)],
             immediate_size: 0,
         });
-        let streaks_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("fluid_waterfall_streaks_pipeline"),
-            layout: Some(&streaks_pl),
-            vertex: wgpu::VertexState {
-                module: &streaks_shader,
-                entry_point: Some("vs_streak"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &streaks_shader,
-                entry_point: Some("fs_streak"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: config.color_format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: config.depth_format,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let streaks_hdr_target = wgpu::ColorTargetState {
+            format: config.color_format,
+            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        };
+        let ro_depth_streaks = wgpu::DepthStencilState {
+            format: config.depth_format,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        };
+        let make_streaks_pipe = |label: &str,
+                                 vs_entry: &str,
+                                 fs_entry: &str,
+                                 targets: &[Option<wgpu::ColorTargetState>]| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&streaks_pl),
+                vertex: wgpu::VertexState {
+                    module: &streaks_shader,
+                    entry_point: Some(vs_entry),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &streaks_shader,
+                    entry_point: Some(fs_entry),
+                    targets,
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(ro_depth_streaks.clone()),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
 
-        let streaks_internal_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("fluid_waterfall_streaks_internal_bg"),
-            layout: &streaks_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: streaks_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: lip_buffer.as_entire_binding(),
-                },
-            ],
-        });
+        let streaks_pipeline = make_streaks_pipe(
+            "fluid_waterfall_streaks_pipeline",
+            "vs_streak",
+            "fs_streak",
+            &[Some(streaks_hdr_target.clone())],
+        );
+        let streaks_mv_pipeline = make_streaks_pipe(
+            "fluid_waterfall_streaks_mv_pipeline",
+            "vs_streak_mv",
+            "fs_streak_mv",
+            &[Some(streaks_hdr_target), Some(mv_target)],
+        );
 
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("fluid_waterfall_streaks_linear_sampler"),
@@ -1198,14 +1670,22 @@ impl FluidWaterfallStreaksGpu {
             nappe_index_buf,
             quad_index_buf,
             lip_buffer,
+            visible_lips_buf,
+            indirect_args_buf,
             lip_capacity,
             uploaded_lip_count: 0,
+            cull_bgl,
             nappe_bgl,
             streaks_bgl,
-            streaks_internal_bg,
+            cull_pipeline,
             nappe_pipeline,
+            nappe_tbdr_pipeline,
+            nappe_mv_pipeline,
             streaks_pipeline,
+            streaks_mv_pipeline,
             linear_sampler,
+            bg_cache: Mutex::new(WaterfallBindGroupCache::default()),
+            prev_view_proj: Mutex::new(None),
         })
     }
 
@@ -1236,6 +1716,40 @@ impl FluidWaterfallStreaksGpu {
         &self.lip_buffer
     }
 
+    /// Compacted visible lip index buffer populated by `cs_waterfall_cull_and_lod`.
+    #[inline]
+    #[must_use]
+    pub fn visible_lips_buffer(&self) -> &wgpu::Buffer {
+        &self.visible_lips_buf
+    }
+
+    /// Indirect draw argument buffer populated by `cs_waterfall_cull_and_lod`
+    /// (`offset 0`: nappe `DrawIndexedIndirectArgs`; `offset 32`: streaks `DrawIndexedIndirectArgs`).
+    #[inline]
+    #[must_use]
+    pub fn indirect_args_buffer(&self) -> &wgpu::Buffer {
+        &self.indirect_args_buf
+    }
+
+    /// Exact total GPU VRAM allocated by this [`FluidWaterfallStreaksGpu`] instance in bytes.
+    #[must_use]
+    pub fn allocated_vram_bytes(&self) -> usize {
+        (self.nappe_uniform_buf.size()
+            + self.streaks_uniform_buf.size()
+            + self.nappe_index_buf.size()
+            + self.quad_index_buf.size()
+            + self.lip_buffer.size()
+            + self.visible_lips_buf.size()
+            + self.indirect_args_buf.size()) as usize
+    }
+
+    /// Explicitly override the previous frame's `view_proj` used for TAA/TSR motion vectors.
+    pub fn set_prev_view_proj(&self, prev_view_proj: Option<[[f32; 4]; 4]>) {
+        if let Ok(mut guard) = self.prev_view_proj.lock() {
+            *guard = prev_view_proj;
+        }
+    }
+
     /// Upload CPU-side [`GpuLipSegment`] records into the internal GPU buffer (clamped to capacity).
     pub fn upload_lip_segments(&mut self, queue: &wgpu::Queue, segments: &[GpuLipSegment]) -> u32 {
         let count = segments.len().min(self.lip_capacity as usize);
@@ -1250,6 +1764,8 @@ impl FluidWaterfallStreaksGpu {
         &self,
         camera: &FluidWaterfallStreaksCamera,
         lip_count: u32,
+        prev_view_proj: [[f32; 4]; 4],
+        dt_s: f32,
     ) -> GpuWaterfallStreaksUniforms {
         let w = camera.viewport_w.max(1) as f32;
         let h = camera.viewport_h.max(1) as f32;
@@ -1260,6 +1776,7 @@ impl FluidWaterfallStreaksGpu {
         GpuWaterfallStreaksUniforms {
             view_proj: camera.view_proj,
             inv_view_proj: camera.inv_view_proj,
+            prev_view_proj,
             camera_time: [
                 camera.camera_pos[0],
                 camera.camera_pos[1],
@@ -1311,6 +1828,7 @@ impl FluidWaterfallStreaksGpu {
                 self.config.absorption_rgb[2].max(0.0),
                 camera.far_plane.max(camera.near_plane + 1.0),
             ],
+            motion_params: [dt_s.max(0.0), 0.0, 0.0, 0.0],
             counts: [
                 lip_count,
                 self.config.droplet_count.clamp(1, MAX_DROPLET_COUNT),
@@ -1318,6 +1836,330 @@ impl FluidWaterfallStreaksGpu {
                 NAPPE_V_SEGMENTS,
             ],
         }
+    }
+
+    fn resolve_prev_view_proj(
+        &self,
+        camera: &FluidWaterfallStreaksCamera,
+        explicit: Option<[[f32; 4]; 4]>,
+    ) -> [[f32; 4]; 4] {
+        let mut guard = self.prev_view_proj.lock().unwrap_or_else(|e| e.into_inner());
+        let resolved = explicit.or(*guard).unwrap_or(camera.view_proj);
+        *guard = Some(camera.view_proj);
+        resolved
+    }
+
+    fn cached_cull_bind_group(
+        &self,
+        device: &wgpu::Device,
+        uniform_buf: &wgpu::Buffer,
+        lip_buf: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        const MAX_CACHED: usize = 8;
+        let mut cache = self.bg_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, bg)) = cache
+            .cull
+            .iter()
+            .find(|(ub, lb, _)| ub == uniform_buf && lb == lip_buf)
+        {
+            return bg.clone();
+        }
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fluid_waterfall_cull_bg"),
+            layout: &self.cull_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: lip_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.visible_lips_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.indirect_args_buf.as_entire_binding(),
+                },
+            ],
+        });
+        if cache.cull.len() >= MAX_CACHED {
+            cache.cull.remove(0);
+        }
+        cache
+            .cull
+            .push((uniform_buf.clone(), lip_buf.clone(), bg.clone()));
+        bg
+    }
+
+    fn cached_nappe_bind_group(
+        &self,
+        device: &wgpu::Device,
+        uniform_buf: &wgpu::Buffer,
+        lip_buf: &wgpu::Buffer,
+        scene_color_view: &wgpu::TextureView,
+        scene_depth_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        const MAX_CACHED: usize = 8;
+        let mut cache = self.bg_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, _, _, bg)) = cache.nappe.iter().find(|(ub, lb, cv, dv, _)| {
+            ub == uniform_buf && lb == lip_buf && cv == scene_color_view && dv == scene_depth_view
+        }) {
+            return bg.clone();
+        }
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fluid_waterfall_nappe_bg"),
+            layout: &self.nappe_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: lip_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(scene_color_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(scene_depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: self.visible_lips_buf.as_entire_binding(),
+                },
+            ],
+        });
+        if cache.nappe.len() >= MAX_CACHED {
+            cache.nappe.remove(0);
+        }
+        cache.nappe.push((
+            uniform_buf.clone(),
+            lip_buf.clone(),
+            scene_color_view.clone(),
+            scene_depth_view.clone(),
+            bg.clone(),
+        ));
+        bg
+    }
+
+    fn cached_streaks_bind_group(
+        &self,
+        device: &wgpu::Device,
+        uniform_buf: &wgpu::Buffer,
+        lip_buf: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        const MAX_CACHED: usize = 8;
+        let mut cache = self.bg_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, bg)) = cache
+            .streaks
+            .iter()
+            .find(|(ub, lb, _)| ub == uniform_buf && lb == lip_buf)
+        {
+            return bg.clone();
+        }
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fluid_waterfall_streaks_bg"),
+            layout: &self.streaks_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: lip_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.visible_lips_buf.as_entire_binding(),
+                },
+            ],
+        });
+        if cache.streaks.len() >= MAX_CACHED {
+            cache.streaks.remove(0);
+        }
+        cache
+            .streaks
+            .push((uniform_buf.clone(), lip_buf.clone(), bg.clone()));
+        bg
+    }
+
+    fn encode_cull_and_lod(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        uniform_buf: &wgpu::Buffer,
+        lip_buf: &wgpu::Buffer,
+    ) {
+        let cull_bg = self.cached_cull_bind_group(device, uniform_buf, lip_buf);
+        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("fluid_waterfall_cull_and_lod"),
+            timestamp_writes: None,
+        });
+        cpass.set_pipeline(&self.cull_pipeline);
+        cpass.set_bind_group(0, &cull_bg, &[]);
+        cpass.dispatch_workgroups(1, 1, 1);
+    }
+
+    /// Unified single-pass Apple Silicon TBDR encoder: runs GPU frustum culling & distance-adaptive
+    /// streak LOD once, then draws visible nappe ribbons + streaks inside one read-only-depth pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_pass(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        camera: &FluidWaterfallStreaksCamera,
+        scene_color_view: &wgpu::TextureView,
+        scene_depth_view: &wgpu::TextureView,
+        target_hdr_view: &wgpu::TextureView,
+        external_lips: Option<(&wgpu::Buffer, u32)>,
+    ) {
+        let (lip_buf, lip_count) = match external_lips {
+            Some((buf, count)) => (buf, count),
+            None => (&self.lip_buffer, self.uploaded_lip_count),
+        };
+        if lip_count == 0 {
+            return;
+        }
+
+        let prev_vp = self.resolve_prev_view_proj(camera, None);
+        let uniforms = self.build_uniforms(camera, lip_count, prev_vp, 1.0 / 60.0);
+        queue.write_buffer(&self.nappe_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        self.encode_cull_and_lod(device, encoder, &self.nappe_uniform_buf, lip_buf);
+
+        let nappe_bg = self.cached_nappe_bind_group(
+            device,
+            &self.nappe_uniform_buf,
+            lip_buf,
+            scene_color_view,
+            scene_depth_view,
+        );
+        let streaks_bg = self.cached_streaks_bind_group(device, &self.nappe_uniform_buf, lip_buf);
+
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("fluid_waterfall_unified_tbdr_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_hdr_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: scene_depth_view,
+                depth_ops: None,
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+
+        rpass.set_pipeline(&self.nappe_tbdr_pipeline);
+        rpass.set_bind_group(0, &nappe_bg, &[]);
+        rpass.set_index_buffer(self.nappe_index_buf.slice(..), wgpu::IndexFormat::Uint16);
+        rpass.draw_indexed_indirect(&self.indirect_args_buf, WATERFALL_NAPPE_INDIRECT_OFFSET);
+
+        rpass.set_pipeline(&self.streaks_pipeline);
+        rpass.set_bind_group(0, &streaks_bg, &[]);
+        rpass.set_index_buffer(self.quad_index_buf.slice(..), wgpu::IndexFormat::Uint16);
+        rpass.draw_indexed_indirect(&self.indirect_args_buf, WATERFALL_STREAKS_INDIRECT_OFFSET);
+    }
+
+    /// Unified single-pass Apple Silicon TBDR encoder with 2nd MRT `Rg16Float` TAA/TSR motion-vector output.
+    ///
+    /// Pass `prev_view_proj = None` to automatically reuse the previous call's `view_proj` (or fall
+    /// back to `camera.view_proj` on the first frame so ballistic water velocity still outputs MVs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_pass_with_motion_vectors(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        camera: &FluidWaterfallStreaksCamera,
+        prev_view_proj: Option<[[f32; 4]; 4]>,
+        dt_s: f32,
+        scene_color_view: &wgpu::TextureView,
+        scene_depth_view: &wgpu::TextureView,
+        target_hdr_view: &wgpu::TextureView,
+        motion_vectors_view: &wgpu::TextureView,
+        external_lips: Option<(&wgpu::Buffer, u32)>,
+    ) {
+        let (lip_buf, lip_count) = match external_lips {
+            Some((buf, count)) => (buf, count),
+            None => (&self.lip_buffer, self.uploaded_lip_count),
+        };
+        if lip_count == 0 {
+            return;
+        }
+
+        let prev_vp = self.resolve_prev_view_proj(camera, prev_view_proj);
+        let uniforms = self.build_uniforms(camera, lip_count, prev_vp, dt_s);
+        queue.write_buffer(&self.nappe_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        self.encode_cull_and_lod(device, encoder, &self.nappe_uniform_buf, lip_buf);
+
+        let nappe_bg = self.cached_nappe_bind_group(
+            device,
+            &self.nappe_uniform_buf,
+            lip_buf,
+            scene_color_view,
+            scene_depth_view,
+        );
+        let streaks_bg = self.cached_streaks_bind_group(device, &self.nappe_uniform_buf, lip_buf);
+
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("fluid_waterfall_unified_tbdr_mv_pass"),
+            color_attachments: &[
+                Some(wgpu::RenderPassColorAttachment {
+                    view: target_hdr_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: motion_vectors_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+            ],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: scene_depth_view,
+                depth_ops: None,
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+
+        rpass.set_pipeline(&self.nappe_mv_pipeline);
+        rpass.set_bind_group(0, &nappe_bg, &[]);
+        rpass.set_index_buffer(self.nappe_index_buf.slice(..), wgpu::IndexFormat::Uint16);
+        rpass.draw_indexed_indirect(&self.indirect_args_buf, WATERFALL_NAPPE_INDIRECT_OFFSET);
+
+        rpass.set_pipeline(&self.streaks_mv_pipeline);
+        rpass.set_bind_group(0, &streaks_bg, &[]);
+        rpass.set_index_buffer(self.quad_index_buf.slice(..), wgpu::IndexFormat::Uint16);
+        rpass.draw_indexed_indirect(&self.indirect_args_buf, WATERFALL_STREAKS_INDIRECT_OFFSET);
     }
 
     /// Sub-pass A: Render detached analytic free-fall glassy nappe ribbons onto `target_hdr_view`.
@@ -1344,35 +2186,19 @@ impl FluidWaterfallStreaksGpu {
             return;
         }
 
-        let uniforms = self.build_uniforms(camera, lip_count);
+        let prev_vp = self.resolve_prev_view_proj(camera, None);
+        let uniforms = self.build_uniforms(camera, lip_count, prev_vp, 1.0 / 60.0);
         queue.write_buffer(&self.nappe_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("fluid_waterfall_nappe_bg"),
-            layout: &self.nappe_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.nappe_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: lip_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(scene_color_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(scene_depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                },
-            ],
-        });
+        self.encode_cull_and_lod(device, encoder, &self.nappe_uniform_buf, lip_buf);
+
+        let bind_group = self.cached_nappe_bind_group(
+            device,
+            &self.nappe_uniform_buf,
+            lip_buf,
+            scene_color_view,
+            scene_depth_view,
+        );
 
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("fluid_waterfall_pass_a_nappe"),
@@ -1391,11 +2217,11 @@ impl FluidWaterfallStreaksGpu {
         rpass.set_pipeline(&self.nappe_pipeline);
         rpass.set_bind_group(0, &bind_group, &[]);
         rpass.set_index_buffer(self.nappe_index_buf.slice(..), wgpu::IndexFormat::Uint16);
-        rpass.draw_indexed(0..NAPPE_VERTEX_COUNT, 0, 0..lip_count);
+        rpass.draw_indexed_indirect(&self.indirect_args_buf, WATERFALL_NAPPE_INDIRECT_OFFSET);
     }
 
     /// Sub-pass B: Render stateless `262,144` `1/120 s` motion-blurred sparkling micro-droplet
-    /// streaks onto `target_hdr_view` with hardware `DepthCompare::Less` testing (`depth_write_enabled: false`).
+    /// streaks onto `target_hdr_view` with hardware read-only depth (`depth_ops: None`).
     ///
     /// Pass `external_lips = Some((buffer, count))` to read GPU-extracted `GpuLipSegment` records
     /// directly, or `None` to draw segments previously uploaded via [`Self::upload_lip_segments`].
@@ -1418,29 +2244,13 @@ impl FluidWaterfallStreaksGpu {
             return;
         }
 
-        let droplet_count = self.config.droplet_count.clamp(1, MAX_DROPLET_COUNT);
-        let uniforms = self.build_uniforms(camera, lip_count);
+        let prev_vp = self.resolve_prev_view_proj(camera, None);
+        let uniforms = self.build_uniforms(camera, lip_count, prev_vp, 1.0 / 60.0);
         queue.write_buffer(&self.streaks_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
-        let temp_bg = if external_lips.is_some() {
-            Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("fluid_waterfall_streaks_bg"),
-                layout: &self.streaks_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.streaks_uniform_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: lip_buf.as_entire_binding(),
-                    },
-                ],
-            }))
-        } else {
-            None
-        };
-        let bg = temp_bg.as_ref().unwrap_or(&self.streaks_internal_bg);
+        self.encode_cull_and_lod(device, encoder, &self.streaks_uniform_buf, lip_buf);
+
+        let bg = self.cached_streaks_bind_group(device, &self.streaks_uniform_buf, lip_buf);
 
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("fluid_waterfall_pass_b_streaks"),
@@ -1455,18 +2265,15 @@ impl FluidWaterfallStreaksGpu {
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: scene_depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                }),
+                depth_ops: None,
                 stencil_ops: None,
             }),
             ..Default::default()
         });
         rpass.set_pipeline(&self.streaks_pipeline);
-        rpass.set_bind_group(0, bg, &[]);
+        rpass.set_bind_group(0, &bg, &[]);
         rpass.set_index_buffer(self.quad_index_buf.slice(..), wgpu::IndexFormat::Uint16);
-        rpass.draw_indexed(0..6, 0, 0..droplet_count);
+        rpass.draw_indexed_indirect(&self.indirect_args_buf, WATERFALL_STREAKS_INDIRECT_OFFSET);
     }
 }
 
@@ -2057,5 +2864,452 @@ mod tests {
             .filter(|px| px[0] > 1e-4 || px[1] > 1e-4 || px[2] > 1e-4 || px[3] > 1e-4)
             .count();
         assert_eq!(leaked, 0, "foreground depth=0.05 must completely occlude nappe & streaks");
+    }
+
+    fn make_rg16f_tex(
+        device: &wgpu::Device,
+        label: &str,
+        w: u32,
+        h: u32,
+    ) -> (wgpu::Texture, wgpu::TextureView) {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: WATERFALL_MOTION_VECTOR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        (tex, view)
+    }
+
+    fn readback_rg16f(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tex: &wgpu::Texture,
+        width: u32,
+        height: u32,
+    ) -> Vec<[f32; 2]> {
+        let unpadded_bpr = width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("waterfall_mv_readback"),
+            size: u64::from(padded_bpr) * u64::from(height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([enc.finish()]);
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let view = slice.get_mapped_range().unwrap();
+        let mut out = vec![[0.0f32; 2]; (width * height) as usize];
+        for y in 0..height as usize {
+            let row_start = y * padded_bpr as usize;
+            let row_bytes = &view[row_start..row_start + unpadded_bpr as usize];
+            let row_u16: &[u16] = bytemuck::cast_slice(row_bytes);
+            for x in 0..width as usize {
+                out[y * width as usize + x] = [
+                    f16_bits_to_f32(row_u16[x * 2]),
+                    f16_bits_to_f32(row_u16[x * 2 + 1]),
+                ];
+            }
+        }
+        drop(view);
+        staging.unmap();
+        out
+    }
+
+    fn readback_indirect_u32(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        buf: &wgpu::Buffer,
+    ) -> [u32; 16] {
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("waterfall_indirect_readback"),
+            size: 64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc.copy_buffer_to_buffer(buf, 0, &staging, 0, 64);
+        queue.submit([enc.finish()]);
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let view = slice.get_mapped_range().unwrap();
+        let words: &[u32] = bytemuck::cast_slice(&view);
+        let mut out = [0u32; 16];
+        out.copy_from_slice(&words[..16]);
+        drop(view);
+        staging.unmap();
+        out
+    }
+
+    fn camera_at(eye: Vec3, target: Vec3, w: u32, h: u32, time_s: f32) -> FluidWaterfallStreaksCamera {
+        let view = look_at_rh_mat4(eye, target, Vec3::Y);
+        let proj = perspective_rh_wgpu(55.0_f32.to_radians(), w as f32 / h as f32, 0.2, 400.0);
+        let mut cam = FluidWaterfallStreaksCamera::from_view_proj(
+            view,
+            proj,
+            eye.to_array(),
+            [0.35, 0.68, -0.64],
+            w,
+            h,
+            time_s,
+            0.0,
+        );
+        cam.near_plane = 0.2;
+        cam.far_plane = 400.0;
+        cam
+    }
+
+    #[test]
+    fn waterfall_wave2b_frustum_cull_and_distance_lod() {
+        let (device, queue) = create_test_device();
+        let (w, h) = (320u32, 180u32);
+        let mut renderer =
+            FluidWaterfallStreaksGpu::new(&device, FluidWaterfallStreaksConfig::default())
+                .expect("init cull/lod renderer");
+        let lips = build_horseshoe_lip_segments(64);
+        renderer.upload_lip_segments(&queue, &lips);
+        assert!(renderer.allocated_vram_bytes() > 0);
+
+        let (_scene_tex, scene_view) = make_hdr_tex(&device, "cull_scene", w, h);
+        let (_target_tex, target_view) = make_hdr_tex(&device, "cull_target", w, h);
+        let (_depth_tex, depth_view) = make_depth_tex(&device, "cull_depth", w, h);
+
+        let run_cam = |cam: &FluidWaterfallStreaksCamera| -> (u32, u32) {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            {
+                let _c = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("cull_clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+            }
+            renderer.encode_pass(
+                &device,
+                &queue,
+                &mut enc,
+                cam,
+                &scene_view,
+                &depth_view,
+                &target_view,
+                None,
+            );
+            queue.submit([enc.finish()]);
+            let args = readback_indirect_u32(&device, &queue, renderer.indirect_args_buffer());
+            (args[1], args[9]) // (nappe_instance_count, streaks_instance_count)
+        };
+
+        // 1. Close-up: all 64 lips visible, full 262,144 streaks.
+        let cam_close = camera_at(Vec3::new(0.0, 6.8, 5.5), Vec3::new(0.0, 6.2, -9.5), w, h, 1.0);
+        let (vis_close, streaks_close) = run_cam(&cam_close);
+        assert_eq!(vis_close, 64);
+        assert_eq!(streaks_close, DEFAULT_DROPLET_COUNT);
+
+        // 2. Mid-distance (~65 m): streaks scale down smoothly.
+        let cam_mid = camera_at(Vec3::new(0.0, 8.0, 58.0), Vec3::new(0.0, 6.2, -9.5), w, h, 1.0);
+        let (vis_mid, streaks_mid) = run_cam(&cam_mid);
+        assert_eq!(vis_mid, 64);
+        assert!(
+            streaks_mid < streaks_close && streaks_mid > 10_000,
+            "mid-distance LOD should scale down smoothly: close={streaks_close}, mid={streaks_mid}"
+        );
+
+        // 3. Far-distance (~160 m): further smooth LOD reduction.
+        let cam_far = camera_at(Vec3::new(0.0, 10.0, 152.0), Vec3::new(0.0, 6.2, -9.5), w, h, 1.0);
+        let (vis_far, streaks_far) = run_cam(&cam_far);
+        assert_eq!(vis_far, 64);
+        assert!(
+            streaks_far < streaks_mid && streaks_far > 0,
+            "far-distance LOD should reduce below mid: mid={streaks_mid}, far={streaks_far}"
+        );
+
+        // 4. Turn camera 180 degrees away (+Z): frustum culling drops BOTH nappe & streak instances to 0!
+        let cam_away = camera_at(Vec3::new(0.0, 6.8, 5.5), Vec3::new(0.0, 6.2, 20.5), w, h, 1.0);
+        let (vis_away, streaks_away) = run_cam(&cam_away);
+        eprintln!(
+            "[WAVE2B CULL/LOD] close=({vis_close},{streaks_close}) mid=({vis_mid},{streaks_mid}) far=({vis_far},{streaks_far}) away180=({vis_away},{streaks_away})"
+        );
+        assert_eq!(vis_away, 0, "180° away camera must cull all nappe lips");
+        assert_eq!(streaks_away, 0, "180° away camera must drop streak count to 0");
+    }
+
+    #[test]
+    fn waterfall_wave2b_motion_vectors_rg16f_and_tbdr_timing() {
+        let (device, queue) = create_test_device();
+        let (w, h) = (1280u32, 720u32);
+        let mut renderer =
+            FluidWaterfallStreaksGpu::new(&device, FluidWaterfallStreaksConfig::default())
+                .expect("init Wave 2B 1280x720 renderer");
+        let lips = build_horseshoe_lip_segments(64);
+        renderer.upload_lip_segments(&queue, &lips);
+
+        let (_scene_tex, scene_view) = make_hdr_tex(&device, "mv_scene", w, h);
+        let (target_tex, target_view) = make_hdr_tex(&device, "mv_target", w, h);
+        let (mv_tex, mv_view) = make_rg16f_tex(&device, "mv_rg16f", w, h);
+        let (_depth_tex, depth_view) = make_depth_tex(&device, "mv_depth", w, h);
+
+        let cam = waterfall_test_camera(w, h, 1.35);
+        {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            {
+                let _c1 = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("mv_clear_scene"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &scene_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.04,
+                                g: 0.04,
+                                b: 0.05,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+            }
+            {
+                let _c2 = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("mv_clear_targets"),
+                    color_attachments: &[
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &target_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &mv_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                    ],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+            }
+            renderer.encode_pass_with_motion_vectors(
+                &device,
+                &queue,
+                &mut enc,
+                &cam,
+                Some(cam.view_proj),
+                1.0 / 60.0,
+                &scene_view,
+                &depth_view,
+                &target_view,
+                &mv_view,
+                None,
+            );
+            queue.submit([enc.finish()]);
+        }
+
+        let hdr_px = readback_rgba16f(&device, &queue, &target_tex, w, h);
+        let mv_px = readback_rg16f(&device, &queue, &mv_tex, w, h);
+        let mut falling_mv_count = 0usize;
+        let mut bg_zero_count = 0usize;
+        let mut max_mv_mag = 0.0f32;
+        for (hdr, mv) in hdr_px.iter().zip(mv_px.iter()) {
+            assert!(
+                mv[0].is_finite() && mv[1].is_finite(),
+                "non-finite motion vector: {mv:?}"
+            );
+            let mag = (mv[0] * mv[0] + mv[1] * mv[1]).sqrt();
+            let lum = 0.2126 * hdr[0] + 0.7152 * hdr[1] + 0.0722 * hdr[2];
+            if hdr[3] > 0.20 && lum > 0.02 {
+                if mag > 1e-4 {
+                    falling_mv_count += 1;
+                    max_mv_mag = max_mv_mag.max(mag);
+                }
+            } else if hdr[3] == 0.0 && lum == 0.0 {
+                assert_eq!(*mv, [0.0, 0.0], "background pixel must keep zero MV");
+                bg_zero_count += 1;
+            }
+        }
+        eprintln!(
+            "[WAVE2B WATERFALL MV] falling_mv_px={falling_mv_count} bg_zero_px={bg_zero_count} max_mv={max_mv_mag:.5} vram={}B",
+            renderer.allocated_vram_bytes()
+        );
+        assert!(
+            falling_mv_count > 10_000,
+            "expected finite non-zero ballistic MVs on falling water, got {falling_mv_count}"
+        );
+        assert!(bg_zero_count > 50_000, "expected untouched zero-MV background");
+
+        // Warmup & benchmark unified TBDR encode_pass at 1280x720 (separate submits to reflect real frame cadence).
+        for i in 0..8u32 {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            let c = waterfall_test_camera(w, h, 1.0 + i as f32 * 0.016);
+            renderer.encode_pass(&device, &queue, &mut enc, &c, &scene_view, &depth_view, &target_view, None);
+            queue.submit([enc.finish()]);
+        }
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+
+        let frames = 24u32;
+        let t0 = Instant::now();
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("wf_wave2b_tbdr_bench"),
+        });
+        for i in 0..frames {
+            let c = waterfall_test_camera(w, h, 2.0 + i as f32 * 0.016);
+            renderer.encode_pass(&device, &queue, &mut enc, &c, &scene_view, &depth_view, &target_view, None);
+        }
+        queue.submit([enc.finish()]);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let ms_per_frame = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(frames);
+
+        // Sub-pass breakdown on live Metal
+        let t_cull = Instant::now();
+        {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            for _ in 0..frames {
+                renderer.encode_cull_and_lod(&device, &mut enc, &renderer.nappe_uniform_buf, &renderer.lip_buffer);
+            }
+            queue.submit([enc.finish()]);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        let cull_ms = t_cull.elapsed().as_secs_f64() * 1000.0 / f64::from(frames);
+
+        let t_nappe = Instant::now();
+        {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            for _ in 0..frames {
+                let nbg = renderer.cached_nappe_bind_group(&device, &renderer.nappe_uniform_buf, &renderer.lip_buffer, &scene_view, &depth_view);
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("bench_nappe_only"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+                rp.set_pipeline(&renderer.nappe_pipeline);
+                rp.set_bind_group(0, &nbg, &[]);
+                rp.set_index_buffer(renderer.nappe_index_buf.slice(..), wgpu::IndexFormat::Uint16);
+                rp.draw_indexed_indirect(&renderer.indirect_args_buf, WATERFALL_NAPPE_INDIRECT_OFFSET);
+            }
+            queue.submit([enc.finish()]);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        let nappe_ms = t_nappe.elapsed().as_secs_f64() * 1000.0 / f64::from(frames);
+
+        let t_streaks = Instant::now();
+        {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            for _ in 0..frames {
+                let sbg = renderer.cached_streaks_bind_group(&device, &renderer.nappe_uniform_buf, &renderer.lip_buffer);
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("bench_streaks_only"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: None,
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                rp.set_pipeline(&renderer.streaks_pipeline);
+                rp.set_bind_group(0, &sbg, &[]);
+                rp.set_index_buffer(renderer.quad_index_buf.slice(..), wgpu::IndexFormat::Uint16);
+                rp.draw_indexed_indirect(&renderer.indirect_args_buf, WATERFALL_STREAKS_INDIRECT_OFFSET);
+            }
+            queue.submit([enc.finish()]);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        let streaks_ms = t_streaks.elapsed().as_secs_f64() * 1000.0 / f64::from(frames);
+
+        eprintln!(
+            "[PERF WAVE2B] FluidWaterfallStreaksGpu::encode_pass 1280×720 (TBDR + RO depth + Cull/LOD + Cached BG): {ms_per_frame:.3} ms/frame (cull={cull_ms:.3}, nappe={nappe_ms:.3}, streaks={streaks_ms:.3}, VRAM={} bytes)",
+            renderer.allocated_vram_bytes()
+        );
+        assert!(
+            ms_per_frame < 3.5,
+            "Wave 2B encode_pass exceeded 3.5 ms ceiling: {ms_per_frame:.3} ms/frame"
+        );
     }
 }

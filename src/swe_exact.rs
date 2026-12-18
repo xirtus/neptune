@@ -45,8 +45,9 @@ use crate::error::NeptuneError as RenderHardwareError;
 
 /// Compute workgroup dimension (`8×8 = 64` threads).
 const WORKGROUP_DIM: u32 = 8;
-/// Tiled shallow-water compute workgroup dimension (`16×16 = 256` threads with `18×18` shared halo).
-const TILE_WORKGROUP_DIM: u32 = 16;
+/// Coalesced shallow-water simulation compute workgroup dimensions (`16×4 = 64` threads = 2 Apple M5 SIMD warps with 4-row L1 vertical sharing).
+const SIM_WORKGROUP_X: u32 = 16;
+const SIM_WORKGROUP_Y: u32 = 4;
 
 /// Maximum number of active parametric modifiers dispatched in one `cs_apply_modifiers` pass.
 pub const MAX_EXACT_MODIFIERS: usize = 16;
@@ -611,9 +612,6 @@ struct FluxExactModifier {
 @group(0) @binding(5) var<storage, read> stamp_rgba: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read> stamp_alpha: array<f32>;
 
-var<workgroup> wg_state: array<vec4<f32>, 324>;
-var<workgroup> wg_ground: array<f32, 324>;
-
 fn idx_clamped(x: i32, y: i32) -> u32 {
     let w = i32(u.dims.x);
     let h = i32(u.dims.y);
@@ -623,7 +621,7 @@ fn idx_clamped(x: i32, y: i32) -> u32 {
 }
 
 // Exact clamp-to-edge bilinear lookup matching UE 5.9 Metal Texture2DSample on RTF_RGBA32F.
-fn sample_state_bilinear_tiled(uv: vec2<f32>, tile_origin_x: i32, tile_origin_y: i32) -> vec4<f32> {
+fn sample_state_bilinear(uv: vec2<f32>) -> vec4<f32> {
     let w = f32(u.dims.x);
     let h = f32(u.dims.y);
     let fx = clamp(uv.x, 0.0, 1.0) * w - 0.5;
@@ -632,85 +630,54 @@ fn sample_state_bilinear_tiled(uv: vec2<f32>, tile_origin_x: i32, tile_origin_y:
     let y0 = i32(floor(fy));
     let tx = fx - f32(x0);
     let ty = fy - f32(y0);
-    let sx0 = x0 - tile_origin_x;
-    let sy0 = y0 - tile_origin_y;
-    var c00: vec4<f32>;
-    var c10: vec4<f32>;
-    var c01: vec4<f32>;
-    var c11: vec4<f32>;
-    if (sx0 >= 0 && sx0 + 1 < 18 && sy0 >= 0 && sy0 + 1 < 18) {
-        let base = u32(sy0) * 18u + u32(sx0);
-        c00 = wg_state[base];
-        c10 = wg_state[base + 1u];
-        c01 = wg_state[base + 18u];
-        c11 = wg_state[base + 19u];
-    } else {
-        c00 = state_in[idx_clamped(x0, y0)];
-        c10 = state_in[idx_clamped(x0 + 1, y0)];
-        c01 = state_in[idx_clamped(x0, y0 + 1)];
-        c11 = state_in[idx_clamped(x0 + 1, y0 + 1)];
-    }
+    let c00 = state_in[idx_clamped(x0, y0)];
+    let c10 = state_in[idx_clamped(x0 + 1, y0)];
+    let c01 = state_in[idx_clamped(x0, y0 + 1)];
+    let c11 = state_in[idx_clamped(x0 + 1, y0 + 1)];
     return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
 }
 
 // ============================================================================
-// Pass 1: M_ShallowIntegrateHeight.hlsl (verbatim, 18x18 shared halo tiled)
+// Pass 1: M_ShallowIntegrateHeight.hlsl (verbatim, coalesced 32x2 direct L1)
 // Reads IntegrateVelocityTarget (state_in) -> writes IntegrateHeightTarget (state_out)
 // ============================================================================
-@compute @workgroup_size(16, 16, 1)
-fn cs_shallow_integrate_height(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-    @builtin(local_invocation_index) lidx: u32,
-    @builtin(workgroup_id) wid: vec3<u32>,
-) {
-    let tile_origin_x = i32(wid.x * 16u) - 1;
-    let tile_origin_y = i32(wid.y * 16u) - 1;
-    // Coalesced interior 16x16 load + 68-thread halo border (18+18+16+16) with zero integer division.
-    let t_c = (lid.y + 1u) * 18u + (lid.x + 1u);
-    wg_state[t_c] = state_in[idx_clamped(i32(gid.x), i32(gid.y))];
-    if (lidx < 68u) {
-        var hx: u32 = 0u;
-        var hy: u32 = 0u;
-        if (lidx < 18u) {
-            hx = lidx;
-            hy = 0u;
-        } else if (lidx < 36u) {
-            hx = lidx - 18u;
-            hy = 17u;
-        } else if (lidx < 52u) {
-            hx = 0u;
-            hy = lidx - 35u;
-        } else {
-            hx = 17u;
-            hy = lidx - 51u;
-        }
-        wg_state[hy * 18u + hx] = state_in[idx_clamped(tile_origin_x + i32(hx), tile_origin_y + i32(hy))];
-    }
-    workgroupBarrier();
-
-    if (gid.x >= u.dims.x || gid.y >= u.dims.y) {
-        return;
-    }
-    let ic = gid.y * u.dims.x + gid.x;
+fn integrate_height_cell(gid: vec3<u32>) -> vec4<f32> {
+    let w = u.dims.x;
+    let h = u.dims.y;
+    let ix = i32(gid.x);
+    let iy = i32(gid.y);
+    let ic = gid.y * w + gid.x;
     let inv_res = u.grid_dt.xy;
     let dt = u.grid_dt.z;
     let uv = (vec2<f32>(f32(gid.x), f32(gid.y)) + vec2<f32>(0.5, 0.5)) * inv_res;
 
+    let il = select(ic, ic - 1u, gid.x > 0u);
+    let ir = select(ic, ic + 1u, gid.x + 1u < w);
+    let it = select(ic, ic - w, gid.y > 0u);
+    let ib = select(ic, ic + w, gid.y + 1u < h);
+
     // Local5 = center, Local21 = right (+1,0), Local25 = bottom (0,+1),
     // Local29 = left (-1,0), Local33 = top (0,-1).
-    let s_c = wg_state[t_c];
-    let s_r = wg_state[t_c + 1u];
-    let s_b = wg_state[t_c + 18u];
-    let s_l = wg_state[t_c - 1u];
-    let s_t = wg_state[t_c - 18u];
+    let s_c = state_in[ic];
+    let s_l = state_in[il];
+    let s_t = state_in[it];
+    let s_r_z = state_in[ir].z;
+    let s_b_z = state_in[ib].z;
+
+    // Fast path for completely dry interior & neighbors with zero velocity
+    if (s_c.z <= 0.0 && s_l.z <= 0.0 && s_t.z <= 0.0 && s_r_z <= 0.0 && s_b_z <= 0.0
+        && all(s_c.xy == vec2<f32>(0.0)) && all(s_l.xy == vec2<f32>(0.0)) && all(s_t.xy == vec2<f32>(0.0))) {
+        let f_adv_dry = clamp(s_c.w, 0.0, 1.0);
+        let foam_dry = clamp(f_adv_dry - u.foam_p0.w * dt, 0.0, 1.0);
+        return vec4<f32>(0.0, 0.0, 0.0, foam_dry);
+    }
 
     // Center semi-Lagrangian velocity self-advection (Local2..Local17)
     let m_c = step(vec2<f32>(0.0), uv);
     let v0 = m_c * s_c.xy;
     var v_c = vec2<f32>(0.0);
     if (any(v0 != vec2<f32>(0.0))) {
-        let adv_c = sample_state_bilinear_tiled(uv - v0 * dt * inv_res, tile_origin_x, tile_origin_y);
+        let adv_c = sample_state_bilinear(uv - v0 * dt * inv_res);
         v_c = adv_c.xy * abs(sign(v0));
     }
 
@@ -720,11 +687,7 @@ fn cs_shallow_integrate_height(
     let v_l0 = m_l * s_l.xy;
     var v_l = vec2<f32>(0.0);
     if (any(v_l0 != vec2<f32>(0.0))) {
-        let adv_l = sample_state_bilinear_tiled(
-            uv + (vec2<f32>(-1.0, 0.0) - v_l0 * dt) * inv_res,
-            tile_origin_x,
-            tile_origin_y,
-        );
+        let adv_l = sample_state_bilinear(uv + (vec2<f32>(-1.0, 0.0) - v_l0 * dt) * inv_res);
         v_l = adv_l.xy * abs(sign(v_l0));
     }
 
@@ -734,11 +697,7 @@ fn cs_shallow_integrate_height(
     let v_t0 = m_t * s_t.xy;
     var v_t = vec2<f32>(0.0);
     if (any(v_t0 != vec2<f32>(0.0))) {
-        let adv_t = sample_state_bilinear_tiled(
-            uv + (vec2<f32>(0.0, -1.0) - v_t0 * dt) * inv_res,
-            tile_origin_x,
-            tile_origin_y,
-        );
+        let adv_t = sample_state_bilinear(uv + (vec2<f32>(0.0, -1.0) - v_t0 * dt) * inv_res);
         v_t = adv_t.xy * abs(sign(v_t0));
     }
 
@@ -748,7 +707,7 @@ fn cs_shallow_integrate_height(
     // CustomExpression0: HLSL step(edge=flux_vels, x=0.0) == (0.0 >= flux_vels) == (flux_vels <= 0.0)
     // In WGSL, step(edge, x) matches HLSL: step(flux_vels, vec4(0.0)) = 1.0 if flux_vels <= 0 else 0.0.
     let upwind_mask = step(flux_vels, vec4<f32>(0.0));
-    let nb_h = vec4<f32>(s_r.z, s_b.z, s_l.z, s_t.z);
+    let nb_h = vec4<f32>(s_r_z, s_b_z, s_l.z, s_t.z);
     let upwind_h = clamp(mix(vec4<f32>(s_c.z), nb_h, upwind_mask), vec4<f32>(0.0), vec4<f32>(u.height_p0.x));
 
     // Conservative height transport (Local64..Local67)
@@ -770,11 +729,7 @@ fn cs_shallow_integrate_height(
 
     var adv_f = s_c;
     if (vx_h != 0.0 || vy_h != 0.0) {
-        adv_f = sample_state_bilinear_tiled(
-            uv - vec2<f32>(vx_h, vy_h) * dt * inv_res,
-            tile_origin_x,
-            tile_origin_y,
-        );
+        adv_f = sample_state_bilinear(uv - vec2<f32>(vx_h, vy_h) * dt * inv_res);
     }
     let f_adv = clamp(adv_f.w, 0.0, 1.0);
     let f_conv = f_adv * (div * u.height_p0.w); // AdvectFoam
@@ -782,36 +737,43 @@ fn cs_shallow_integrate_height(
     let f_next = f_adv + (f_conv + f_shallow - u.foam_p0.w) * dt;
     let foam_out = clamp(max(f_wave, f_next), 0.0, 1.0);
 
-    state_out[ic] = vec4<f32>(v_c.x, v_c.y, h_out, foam_out);
+    return vec4<f32>(v_c.x, v_c.y, h_out, foam_out);
 }
 
-// ============================================================================
-// Pass 1b: Modifier Composite onto IntegrateHeightTarget (in-place on state_out)
-// Mirrors M_FluxModifierSource / Wave / Force / Whirlpool Canvas AlphaComposite
-// ============================================================================
-@compute @workgroup_size(8, 8, 1)
-fn cs_apply_modifiers(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= u.dims.x || gid.y >= u.dims.y) {
-        return;
-    }
-    let ic = gid.y * u.dims.x + gid.x;
-    let inv_res = u.grid_dt.xy;
-    let uv = (vec2<f32>(f32(gid.x), f32(gid.y)) + vec2<f32>(0.5, 0.5)) * inv_res;
-    let ground_world_z = u.wet_p0.x - ground_cm[ic];
+struct ModCompositeResult {
+    val: vec4<f32>,
+    modified: bool,
+};
 
-    var cur = state_out[ic];
+fn apply_modifiers_to_cell(
+    ic: u32,
+    uv: vec2<f32>,
+    init_val: vec4<f32>,
+    init_loaded: bool,
+) -> ModCompositeResult {
+    var cur = init_val;
+    var cur_loaded = init_loaded;
+    var modified = false;
 
     // Optional exact replay stamp (used for 1:1 multi-step UE 5.9 tensor replay)
-    // alpha > 0: AlphaComposite blend (M_FluxModifierSource Fill mode)
-    // alpha < 0: Additive RGB delta without modifying foam (M_FluxModifierSource Add/Drain mode)
     if (u.dims.w != 0u && ic < arrayLength(&stamp_alpha) && ic < arrayLength(&stamp_rgba)) {
         let a = stamp_alpha[ic];
         if (a > 0.0) {
+            if (!cur_loaded) {
+                cur = state_out[ic];
+                cur_loaded = true;
+            }
             let st = stamp_rgba[ic];
             cur = mix(cur, st, clamp(a, 0.0, 1.0));
+            modified = true;
         } else if (a < 0.0) {
+            if (!cur_loaded) {
+                cur = state_out[ic];
+                cur_loaded = true;
+            }
             let st = stamp_rgba[ic];
             cur = vec4<f32>(cur.xyz + st.xyz, cur.w);
+            modified = true;
         }
     }
 
@@ -823,8 +785,12 @@ fn cs_apply_modifiers(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         let kind = u32(m.flags_time.x + 0.5);
         if (kind == 0u) {
-            // M_FluxModifierSource.hlsl (rounded box / circle SDF, Mode=0 Add or Mode=1 Fill)
-            let local_uv = (uv - m.uv_rect.xy) / max(m.uv_rect.zw, vec2<f32>(1e-5));
+            let half_ext = max(m.uv_rect.zw, vec2<f32>(1e-5));
+            let rel_uv = uv - m.uv_rect.xy;
+            if (abs(rel_uv.x) > half_ext.x || abs(rel_uv.y) > half_ext.y) {
+                continue;
+            }
+            let local_uv = rel_uv / half_ext;
             let roundness = clamp(m.params1.z, 0.0, 1.0);
             let box_half = vec2<f32>(1.0 - roundness);
             let q = abs(local_uv) - box_half;
@@ -832,6 +798,11 @@ fn cs_apply_modifiers(@builtin(global_invocation_id) gid: vec3<u32>) {
             let mask = clamp((-sdf) * max(m.params1.x, 1.0), 0.0, 1.0);
             let alpha = clamp(mask * m.params1.y, 0.0, 1.0);
             if (alpha > 0.0) {
+                if (!cur_loaded) {
+                    cur = state_out[ic];
+                    cur_loaded = true;
+                }
+                let ground_world_z = u.wet_p0.x - ground_cm[ic];
                 let target_h = select(
                     max(cur.z + m.params0.z, 0.0),
                     max(m.params0.z - ground_world_z, 0.0),
@@ -839,13 +810,18 @@ fn cs_apply_modifiers(@builtin(global_invocation_id) gid: vec3<u32>) {
                 );
                 let src = vec4<f32>(m.params0.x, m.params0.y, target_h, m.params1.w);
                 cur = mix(cur, src, alpha);
+                modified = true;
             }
         } else if (kind == 1u) {
-            // M_FluxModifierWave.hlsl (4-wave Gerstner border wave forcing)
             let bx = min(uv.x * m.params1.x, (1.0 - uv.x) * m.params1.z);
             let by = min(uv.y * m.params1.y, (1.0 - uv.y) * m.params1.w);
             let edge_mask = clamp(1.0 - clamp(min(bx, by), 0.0, 1.0), 0.0, 1.0);
             if (edge_mask > 0.0) {
+                if (!cur_loaded) {
+                    cur = state_out[ic];
+                    cur_loaded = true;
+                }
+                let ground_world_z = u.wet_p0.x - ground_cm[ic];
                 let t = m.flags_time.z;
                 let world_xy = uv * vec2<f32>(f32(u.dims.x), f32(u.dims.y)) * u.world_p0.x;
                 let k = m.params0.w * 0.00085;
@@ -867,24 +843,32 @@ fn cs_apply_modifiers(@builtin(global_invocation_id) gid: vec3<u32>) {
                     mix(cur.z, target_h, edge_mask),
                     cur.w
                 );
+                modified = true;
             }
         } else if (kind == 2u) {
-            // M_FluxModifierForce.hlsl (radial splash / directional force)
             let d = (uv - m.uv_rect.xy) / max(m.uv_rect.zw, vec2<f32>(1e-5));
             let r = length(d);
             if (r < 1.0) {
+                if (!cur_loaded) {
+                    cur = state_out[ic];
+                    cur_loaded = true;
+                }
                 let w = clamp((1.0 - r) * m.params1.x, 0.0, 1.0) * m.params1.y;
                 let radial_dir = select(vec2<f32>(0.0), d / max(r, 1e-4), r > 1e-4);
                 cur.x = cur.x + (m.params0.x + radial_dir.x * length(m.params0.xy) * 0.5) * w;
                 cur.y = cur.y + (m.params0.y + radial_dir.y * length(m.params0.xy) * 0.5) * w;
                 cur.z = max(cur.z + m.params0.z * w, 0.0);
                 cur.w = clamp(cur.w + m.params0.w * w, 0.0, 1.0);
+                modified = true;
             }
         } else if (kind == 3u) {
-            // M_FluxModifierWhirlpool.hlsl (swirling vortex + central drain)
             let d = (uv - m.uv_rect.xy) / max(m.uv_rect.zw, vec2<f32>(1e-5));
             let r = length(d);
             if (r < 1.0) {
+                if (!cur_loaded) {
+                    cur = state_out[ic];
+                    cur_loaded = true;
+                }
                 let fall = 1.0 - r;
                 let w2 = fall * fall;
                 let tang = vec2<f32>(-d.y, d.x) / max(r, 1e-4);
@@ -897,69 +881,85 @@ fn cs_apply_modifiers(@builtin(global_invocation_id) gid: vec3<u32>) {
                     mix(cur.z, cur.z * drain, alpha),
                     cur.w
                 );
+                modified = true;
             }
         }
     }
 
-    state_out[ic] = cur;
+    return ModCompositeResult(cur, modified);
 }
 
-// ============================================================================
-// Pass 2: M_ShallowIntegrateVelocity.hlsl (verbatim, 18x18 shared halo tiled)
-// Reads IntegrateHeightTarget (state_in) + GroundHeightMap -> writes IntegrateVelocityTarget (state_out)
-// ============================================================================
-@compute @workgroup_size(16, 16, 1)
-fn cs_shallow_integrate_velocity(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-    @builtin(local_invocation_index) lidx: u32,
-    @builtin(workgroup_id) wid: vec3<u32>,
-) {
-    let tile_origin_x = i32(wid.x * 16u) - 1;
-    let tile_origin_y = i32(wid.y * 16u) - 1;
-    let t_c = (lid.y + 1u) * 18u + (lid.x + 1u);
-    let c_idx = idx_clamped(i32(gid.x), i32(gid.y));
-    wg_state[t_c] = state_in[c_idx];
-    wg_ground[t_c] = ground_cm[c_idx];
-    if (lidx < 68u) {
-        var hx: u32 = 0u;
-        var hy: u32 = 0u;
-        if (lidx < 18u) {
-            hx = lidx;
-            hy = 0u;
-        } else if (lidx < 36u) {
-            hx = lidx - 18u;
-            hy = 17u;
-        } else if (lidx < 52u) {
-            hx = 0u;
-            hy = lidx - 35u;
-        } else {
-            hx = 17u;
-            hy = lidx - 51u;
-        }
-        let h_idx = idx_clamped(tile_origin_x + i32(hx), tile_origin_y + i32(hy));
-        let h_slot = hy * 18u + hx;
-        wg_state[h_slot] = state_in[h_idx];
-        wg_ground[h_slot] = ground_cm[h_idx];
-    }
-    workgroupBarrier();
-
+@compute @workgroup_size(16, 4, 1)
+fn cs_shallow_integrate_height(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= u.dims.x || gid.y >= u.dims.y) {
         return;
     }
     let ic = gid.y * u.dims.x + gid.x;
-    let t_r = t_c + 1u;
-    let t_b = t_c + 18u;
-    let t_l = t_c - 1u;
-    let t_t = t_c - 18u;
+    state_out[ic] = integrate_height_cell(gid);
+}
 
-    let s_c = wg_state[t_c];
-    let s_r = wg_state[t_r];
-    let s_b = wg_state[t_b];
-    let s_l = wg_state[t_l];
-    let s_t = wg_state[t_t];
+@compute @workgroup_size(16, 4, 1)
+fn cs_shallow_integrate_height_with_modifiers(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= u.dims.x || gid.y >= u.dims.y) {
+        return;
+    }
+    let ic = gid.y * u.dims.x + gid.x;
+    let base_val = integrate_height_cell(gid);
+    let inv_res = u.grid_dt.xy;
+    let uv = (vec2<f32>(f32(gid.x), f32(gid.y)) + vec2<f32>(0.5, 0.5)) * inv_res;
+    let res = apply_modifiers_to_cell(ic, uv, base_val, true);
+    state_out[ic] = res.val;
+}
+
+// ============================================================================
+// Pass 1b: Modifier Composite onto IntegrateHeightTarget (in-place on state_out)
+// Mirrors M_FluxModifierSource / Wave / Force / Whirlpool Canvas AlphaComposite
+// ============================================================================
+@compute @workgroup_size(16, 4, 1)
+fn cs_apply_modifiers(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= u.dims.x || gid.y >= u.dims.y) {
+        return;
+    }
+    let ic = gid.y * u.dims.x + gid.x;
+    let inv_res = u.grid_dt.xy;
+    let uv = (vec2<f32>(f32(gid.x), f32(gid.y)) + vec2<f32>(0.5, 0.5)) * inv_res;
+    let res = apply_modifiers_to_cell(ic, uv, vec4<f32>(0.0), false);
+    if (res.modified) {
+        state_out[ic] = res.val;
+    }
+}
+
+// ============================================================================
+// Pass 2: M_ShallowIntegrateVelocity.hlsl (verbatim, coalesced 16x4 direct L1)
+// Reads IntegrateHeightTarget (state_in) + GroundHeightMap -> writes IntegrateVelocityTarget (state_out)
+// ============================================================================
+@compute @workgroup_size(16, 4, 1)
+fn cs_shallow_integrate_velocity(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u.dims.x;
+    let h = u.dims.y;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let ic = gid.y * w + gid.x;
+
+    let s_c = state_in[ic];
+    let ir = select(ic, ic + 1u, gid.x + 1u < w);
+    let ib = select(ic, ic + w, gid.y + 1u < h);
+    let s_r = state_in[ir];
+    let s_b = state_in[ib];
 
     let max_h = max(max(s_c.z, s_r.z), s_b.z);
+    let g_c = ground_cm[ic];
+    if (max_h <= 0.0 && g_c >= 0.0) {
+        state_out[ic] = vec4<f32>(0.0, 0.0, s_c.z, s_c.w);
+        return;
+    }
+
+    let il = select(ic, ic - 1u, gid.x > 0u);
+    let it = select(ic, ic - w, gid.y > 0u);
+    let s_l = state_in[il];
+    let s_t = state_in[it];
+
     let h_c = max(s_c.z, 0.0);
     let h_r = max(s_r.z, 0.0);
     let h_b = max(s_b.z, 0.0);
@@ -967,11 +967,11 @@ fn cs_shallow_integrate_velocity(
     let h_t = max(s_t.z, 0.0);
 
     // Ground elevation G = -Ground.r, total surface elevation H = G + max(h, 0)
-    let hc_surf = -wg_ground[t_c] + h_c;
-    let hr_surf = -wg_ground[t_r] + h_r;
-    let hb_surf = -wg_ground[t_b] + h_b;
-    let hl_surf = -wg_ground[t_l] + h_l;
-    let ht_surf = -wg_ground[t_t] + h_t;
+    let hc_surf = -g_c + h_c;
+    let hr_surf = -ground_cm[ir] + h_r;
+    let hb_surf = -ground_cm[ib] + h_b;
+    let hl_surf = -ground_cm[il] + h_l;
+    let ht_surf = -ground_cm[it] + h_t;
 
     let inv_scale_z = u.grid_dt.w;
     let dH = (vec2<f32>(hc_surf) - vec2<f32>(hr_surf, hb_surf)) * inv_scale_z;
@@ -1195,6 +1195,7 @@ pub struct FluidFluxExactGpu {
 
     sim_bgl: wgpu::BindGroupLayout,
     height_pipeline: wgpu::ComputePipeline,
+    height_modifiers_pipeline: wgpu::ComputePipeline,
     modifier_pipeline: wgpu::ComputePipeline,
     velocity_pipeline: wgpu::ComputePipeline,
     wet_pipeline: wgpu::ComputePipeline,
@@ -1216,6 +1217,18 @@ pub struct FluidFluxExactGpu {
 
     /// Strictly opt-in Track X/F two-way erodible sediment bed state (`None` in Track H).
     erosion_state: Option<FluxSedimentErosionState>,
+
+    /// World-space domain min-corner `[origin_x, origin_z]` in meters for lip plunge coupling.
+    domain_origin_xz: [f32; 2],
+
+    /// World-space plunge-pool water surface elevation `Y` in meters for lip plunge coupling.
+    water_level_y: f32,
+
+    /// Axis mapping flag matching `FluidLipExtractorGpu` (`false`: `(u,v)=(+x,+z)`, `true`: `(u,v)=(-z,+x)`).
+    u_along_neg_z: bool,
+
+    /// Lazily initialized GPU waterfall-to-plunge-pool coupling state & cached bind groups.
+    lip_couple_state: Mutex<Option<ExactLipPlungeCoupleState>>,
 }
 
 impl FluidFluxExactGpu {
@@ -1337,6 +1350,14 @@ impl FluidFluxExactGpu {
             compilation_options: no_wg_zero.clone(),
             cache: None,
         });
+        let height_modifiers_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("fluid_flux_exact_cs_height_modifiers"),
+            layout: Some(&sim_pl),
+            module: &sim_shader,
+            entry_point: Some("cs_shallow_integrate_height_with_modifiers"),
+            compilation_options: no_wg_zero.clone(),
+            cache: None,
+        });
         let modifier_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("fluid_flux_exact_cs_modifiers"),
             layout: Some(&sim_pl),
@@ -1455,6 +1476,7 @@ impl FluidFluxExactGpu {
             active_modifiers: Vec::new(),
             sim_bgl,
             height_pipeline,
+            height_modifiers_pipeline,
             modifier_pipeline,
             velocity_pipeline,
             wet_pipeline,
@@ -1465,6 +1487,10 @@ impl FluidFluxExactGpu {
             current_iteration: 0,
             iteration_debt_s: 0.0,
             erosion_state: None,
+            domain_origin_xz: [0.0, 0.0],
+            water_level_y: 0.0,
+            u_along_neg_z: false,
+            lip_couple_state: Mutex::new(None),
         })
     }
 
@@ -1538,7 +1564,57 @@ impl FluidFluxExactGpu {
             .erosion_state
             .as_ref()
             .map_or(0, FluxSedimentErosionState::allocated_vram_bytes);
-        (total as usize) + erosion
+        let lip_couple = self
+            .lip_couple_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, ExactLipPlungeCoupleState::allocated_vram_bytes);
+        (total as usize) + erosion + lip_couple
+    }
+
+    /// Builder-style override for world-space domain min-corner `[x0, z0]` (meters) used by
+    /// [`Self::encode_lip_plunge_couple`].
+    #[inline]
+    #[must_use]
+    pub const fn with_domain_origin_xz(mut self, origin_xz: [f32; 2]) -> Self {
+        self.domain_origin_xz = origin_xz;
+        self
+    }
+
+    /// Set world-space domain min-corner `[x0, z0]` (meters) used by
+    /// [`Self::encode_lip_plunge_couple`].
+    #[inline]
+    pub fn set_domain_origin_xz(&mut self, origin_xz: [f32; 2]) {
+        self.domain_origin_xz = origin_xz;
+    }
+
+    /// Builder-style override for plunge-pool water surface elevation `Y` (meters).
+    #[inline]
+    #[must_use]
+    pub const fn with_water_level_y(mut self, water_level_y: f32) -> Self {
+        self.water_level_y = water_level_y;
+        self
+    }
+
+    /// Set plunge-pool water surface elevation `Y` (meters).
+    #[inline]
+    pub fn set_water_level_y(&mut self, water_level_y: f32) {
+        self.water_level_y = water_level_y;
+    }
+
+    /// Builder-style override matching `FluidLipExtractorGpu` axis mapping (`u_along_neg_z`).
+    #[inline]
+    #[must_use]
+    pub const fn with_u_along_neg_z(mut self, u_along_neg_z: bool) -> Self {
+        self.u_along_neg_z = u_along_neg_z;
+        self
+    }
+
+    /// Set axis mapping (`u_along_neg_z`) matching `FluidLipExtractorGpu::extract_from_exact_solver`.
+    #[inline]
+    pub fn set_u_along_neg_z(&mut self, u_along_neg_z: bool) {
+        self.u_along_neg_z = u_along_neg_z;
     }
 
     /// Access solver configuration.
@@ -1712,16 +1788,16 @@ impl FluidFluxExactGpu {
         )
     }
 
-    fn workgroups_16(&self) -> (u32, u32) {
+    fn workgroups_sim(&self) -> (u32, u32) {
         (
-            self.config.width.div_ceil(TILE_WORKGROUP_DIM),
-            self.config.height.div_ceil(TILE_WORKGROUP_DIM),
+            self.config.width.div_ceil(SIM_WORKGROUP_X),
+            self.config.height.div_ceil(SIM_WORKGROUP_Y),
         )
     }
 
     /// Encode ONLY `cs_shallow_integrate_height` (`vel_state_buf` → `height_state_buf`).
     pub fn encode_integrate_height(&self, encoder: &mut wgpu::CommandEncoder) {
-        let (gx, gy) = self.workgroups_16();
+        let (gx, gy) = self.workgroups_sim();
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("fluid_flux_exact_integrate_height"),
             timestamp_writes: None,
@@ -1731,12 +1807,28 @@ impl FluidFluxExactGpu {
         pass.dispatch_workgroups(gx, gy, 1);
     }
 
+    fn encode_integrate_height_fused(&self, encoder: &mut wgpu::CommandEncoder) {
+        let (gx, gy) = self.workgroups_sim();
+        let pipeline = if self.active_modifiers.is_empty() && !self.has_exact_stamp {
+            &self.height_pipeline
+        } else {
+            &self.height_modifiers_pipeline
+        };
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("fluid_flux_exact_integrate_height_fused"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &self.bg_vel_to_height, &[]);
+        pass.dispatch_workgroups(gx, gy, 1);
+    }
+
     /// Encode ONLY `cs_apply_modifiers` (in-place onto `height_state_buf`).
     pub fn encode_apply_modifiers(&self, encoder: &mut wgpu::CommandEncoder) {
         if self.active_modifiers.is_empty() && !self.has_exact_stamp {
             return;
         }
-        let (gx, gy) = self.workgroups();
+        let (gx, gy) = self.workgroups_sim();
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("fluid_flux_exact_apply_modifiers"),
             timestamp_writes: None,
@@ -1748,7 +1840,7 @@ impl FluidFluxExactGpu {
 
     /// Encode ONLY `cs_shallow_integrate_velocity` (`height_state_buf` → `vel_state_buf`).
     pub fn encode_integrate_velocity(&self, encoder: &mut wgpu::CommandEncoder) {
-        let (gx, gy) = self.workgroups_16();
+        let (gx, gy) = self.workgroups_sim();
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("fluid_flux_exact_integrate_velocity"),
             timestamp_writes: None,
@@ -1797,8 +1889,7 @@ impl FluidFluxExactGpu {
             label: Some("fluid_flux_exact_step"),
         });
         for _ in 0..iterations {
-            self.encode_integrate_height(&mut encoder);
-            self.encode_apply_modifiers(&mut encoder);
+            self.encode_integrate_height_fused(&mut encoder);
             self.encode_integrate_velocity(&mut encoder);
             self.current_iteration += 1;
         }
@@ -1837,8 +1928,7 @@ impl FluidFluxExactGpu {
             },
         );
         for _ in 0..n {
-            self.encode_integrate_height(encoder);
-            self.encode_apply_modifiers(encoder);
+            self.encode_integrate_height_fused(encoder);
             self.encode_integrate_velocity(encoder);
             self.current_iteration += 1;
         }
@@ -2028,6 +2118,446 @@ impl FluidFluxExactGpu {
         });
         self.encode_sediment_erosion(device, queue, &mut encoder, params);
         queue.submit([encoder.finish()]);
+    }
+
+    /// Zero-CPU-readback live GPU waterfall-to-plunge-pool coupling pass.
+    ///
+    /// Reads `GpuLipSegment` records directly from `lip_buffer` (skipping entries with `q_flux <= 0`),
+    /// computes landing impact `(impact_x, impact_z)`, discharge `Q`, and free-fall impact speed
+    /// `v_imp = sqrt(|v0|^2 + 2 * g * drop_h)`, and injects continuous mass (`+dh_cm`), outward
+    /// radial momentum (`+du, +dv`), and kinetic-energy boil foam directly into `velocity_state_buffer()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_lip_plunge_couple(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        lip_buffer: &wgpu::Buffer,
+        lip_count_or_max: u32,
+        dt: f32,
+        strength: f32,
+    ) {
+        self.encode_lip_plunge_couple_with_count(
+            device,
+            queue,
+            encoder,
+            lip_buffer,
+            None,
+            lip_count_or_max,
+            dt,
+            strength,
+        );
+    }
+
+    /// Same as [`Self::encode_lip_plunge_couple`] with an optional live GPU `segment_count_buffer()`
+    /// from [`crate::lip_extractor::FluidLipExtractorGpu`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_lip_plunge_couple_with_count(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        lip_buffer: &wgpu::Buffer,
+        lip_count_buffer: Option<&wgpu::Buffer>,
+        max_lips: u32,
+        dt: f32,
+        strength: f32,
+    ) {
+        if max_lips == 0 || dt <= 0.0 || strength <= 0.0 {
+            return;
+        }
+        let mut guard = self
+            .lip_couple_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let state = guard.get_or_insert_with(|| {
+            ExactLipPlungeCoupleState::new(
+                device,
+                self.config.width,
+                self.config.height,
+                &self.vel_state_buf,
+            )
+        });
+        state.encode(
+            device,
+            queue,
+            encoder,
+            &self.config,
+            self.domain_origin_xz,
+            self.water_level_y,
+            self.u_along_neg_z,
+            lip_buffer,
+            lip_count_buffer,
+            max_lips,
+            dt,
+            strength,
+        );
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct ExactLipPlungeUniforms {
+    dims: [u32; 4],         // [W, H, max_lips, use_count | (u_neg_z << 1)]
+    domain_water: [f32; 4], // [origin_x, origin_z, dx_m, water_level_y]
+    physics: [f32; 4],      // [gravity, dt, strength, vel_scale_inv]
+    bounds_p: [f32; 4],     // [velocity_limit, 0, depth_scale_to_solver, 0]
+}
+
+const _: () = assert!(std::mem::size_of::<ExactLipPlungeUniforms>() == 64);
+
+const EXACT_LIP_PLUNGE_WGSL: &str = r#"
+struct ExactLipPlungeUniforms {
+    dims: vec4<u32>,
+    domain_water: vec4<f32>,
+    physics: vec4<f32>,
+    bounds_p: vec4<f32>,
+};
+
+struct GpuLipSegment {
+    pos_q: vec4<f32>,
+    vel_tau: vec4<f32>,
+    outward_meta: vec4<f32>,
+};
+
+struct PlungeImpact {
+    pos_rad: vec4<f32>,  // [gx_f, gy_f, r_cells, dh_peak_cm]
+    mom_foam: vec4<f32>, // [out_gx, out_gy, dv_peak_solver, dfoam_peak]
+};
+
+@group(0) @binding(0) var<uniform> u: ExactLipPlungeUniforms;
+@group(0) @binding(1) var<storage, read> lips: array<GpuLipSegment>;
+@group(0) @binding(2) var<storage, read> lip_count_buf: array<u32>;
+@group(0) @binding(3) var<storage, read_write> state_rw: array<vec4<f32>>;
+
+var<workgroup> wg_impacts: array<PlungeImpact, 64>;
+var<workgroup> wg_count: atomic<u32>;
+var<workgroup> wg_batch_valid: atomic<u32>;
+
+@compute @workgroup_size(16, 4, 1)
+fn cs_lip_plunge_couple(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let w = u.dims.x;
+    let h = u.dims.y;
+    let use_count = (u.dims.w & 1u) != 0u;
+    let u_neg_z = (u.dims.w & 2u) != 0u;
+    let lip_limit = min(u.dims.z, arrayLength(&lips));
+    let active_limit = select(
+        lip_limit,
+        min(lip_limit, lip_count_buf[0]),
+        use_count && arrayLength(&lip_count_buf) > 0u
+    );
+    let dt = max(u.physics.y, 0.0);
+    let strength = max(u.physics.z, 0.0);
+    if (active_limit == 0u || dt <= 0.0 || strength <= 0.0) {
+        return;
+    }
+
+    let dx_m = max(u.domain_water.z, 1e-4);
+    let g = max(u.physics.x, 0.1);
+    let inv_dx = 1.0 / dx_m;
+    let in_bounds = gid.x < w && gid.y < h;
+    let gx_f_cell = f32(gid.x);
+    let gy_f_cell = f32(gid.y);
+    let tile_x0 = f32(wid.x * 16u);
+    let tile_y0 = f32(wid.y * 4u);
+    let tile_x1 = tile_x0 + 15.0;
+    let tile_y1 = tile_y0 + 3.0;
+
+    var dh_acc = 0.0;
+    var du_acc = 0.0;
+    var dv_acc = 0.0;
+    var dfoam_acc = 0.0;
+
+    var base = 0u;
+    loop {
+        if (base >= active_limit) {
+            break;
+        }
+        if (lidx == 0u) {
+            atomicStore(&wg_count, 0u);
+            atomicStore(&wg_batch_valid, 0u);
+        }
+        workgroupBarrier();
+
+        if (lidx < 64u) {
+            let k = base + lidx;
+            if (k < active_limit) {
+                let seg = lips[k];
+                let q_flux = seg.pos_q.w;
+                let tau = seg.vel_tau.w;
+                if (q_flux > 0.0 && tau > 0.0) {
+                    if (!use_count) {
+                        atomicStore(&wg_batch_valid, 1u);
+                    }
+                    let imp_x = seg.pos_q.x + seg.vel_tau.x * tau;
+                    let imp_z = seg.pos_q.z + seg.vel_tau.z * tau;
+                    let gx_f = select(
+                        (imp_x - u.domain_water.x) * inv_dx - 0.5,
+                        f32(w) - (imp_z - u.domain_water.y) * inv_dx - 0.5,
+                        u_neg_z,
+                    );
+                    let gy_f = select(
+                        (imp_z - u.domain_water.y) * inv_dx - 0.5,
+                        (imp_x - u.domain_water.x) * inv_dx - 0.5,
+                        u_neg_z,
+                    );
+                    if (gx_f >= tile_x0 - 6.0 && gx_f <= tile_x1 + 6.0
+                        && gy_f >= tile_y0 - 6.0 && gy_f <= tile_y1 + 6.0) {
+                        let impact_y = seg.pos_q.y + seg.vel_tau.y * tau - 0.5 * g * tau * tau;
+                        let drop_h = max(seg.pos_q.y - impact_y, 0.0);
+                        let seg_w = max(seg.outward_meta.z, dx_m);
+                        let crest_h = max(seg.outward_meta.w, 0.01);
+                        let radius_m = clamp(
+                            1.5 * dx_m + 0.12 * sqrt(drop_h * crest_h) + 0.5 * seg_w,
+                            1.5 * dx_m,
+                            6.0 * dx_m
+                        );
+                        let r = radius_m * inv_dx;
+                        if (gx_f >= tile_x0 - r && gx_f <= tile_x1 + r
+                            && gy_f >= tile_y0 - r && gy_f <= tile_y1 + r) {
+                            let v0_sq = dot(seg.vel_tau.xyz, seg.vel_tau.xyz);
+                            let v_imp = sqrt(v0_sq + 2.0 * g * drop_h);
+                            let q_total = q_flux * seg_w;
+                            let d_vol = q_total * dt * strength;
+                            let cell_area = dx_m * dx_m;
+                            let eff_area = max((3.14159265 / 6.0) * radius_m * radius_m, cell_area);
+                            let dh_peak_cm = (d_vol / eff_area) * 100.0;
+                            let ke_norm = clamp((v_imp * v_imp) / (2.0 * g * 8.0), 0.15, 2.5);
+                            let dv_peak_mps = min(v_imp, 14.0) * clamp(dt * 2.5 * strength * (1.0 + q_flux * 0.5), 0.01, 0.65);
+                            let dv_peak_solver = dv_peak_mps * u.physics.w;
+                            let dfoam_peak = clamp(ke_norm * (0.35 + 0.65 * clamp(q_flux, 0.0, 2.0)) * dt * 12.0 * strength, 0.0, 1.0);
+                            let out_world = seg.outward_meta.xy;
+                            let out_grid_raw = select(out_world, vec2<f32>(-out_world.y, out_world.x), u_neg_z);
+                            let out_len = length(out_grid_raw);
+                            let out_grid = select(vec2<f32>(1.0, 0.0), out_grid_raw / out_len, out_len > 1e-5);
+                            let slot = atomicAdd(&wg_count, 1u);
+                            wg_impacts[slot] = PlungeImpact(
+                                vec4<f32>(gx_f, gy_f, r, dh_peak_cm),
+                                vec4<f32>(out_grid.x * dv_peak_solver, out_grid.y * dv_peak_solver, dv_peak_solver, dfoam_peak),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        workgroupBarrier();
+
+        let hit_count = atomicLoad(&wg_count);
+        if (in_bounds && hit_count > 0u) {
+            for (var j = 0u; j < hit_count; j = j + 1u) {
+                let imp = wg_impacts[j];
+                let dx_c = gx_f_cell - imp.pos_rad.x;
+                let dy_c = gy_f_cell - imp.pos_rad.y;
+                let r = imp.pos_rad.z;
+                let d2 = dx_c * dx_c + dy_c * dy_c;
+                if (d2 <= r * r) {
+                    let dist = sqrt(d2);
+                    let t = 1.0 - dist / max(r, 1e-4);
+                    let w_k = t * t;
+                    dh_acc = dh_acc + imp.pos_rad.w * w_k;
+                    if (dist > 0.1) {
+                        let dv_w = (imp.mom_foam.z * w_k) / dist;
+                        du_acc = du_acc + dx_c * dv_w;
+                        dv_acc = dv_acc + dy_c * dv_w;
+                    } else {
+                        du_acc = du_acc + imp.mom_foam.x * w_k;
+                        dv_acc = dv_acc + imp.mom_foam.y * w_k;
+                    }
+                    dfoam_acc = dfoam_acc + imp.mom_foam.w * w_k;
+                }
+            }
+        }
+
+        if (!use_count && atomicLoad(&wg_batch_valid) == 0u) {
+            break;
+        }
+        base = base + 64u;
+    }
+
+    if (in_bounds && (dh_acc > 0.0 || dfoam_acc > 0.0 || du_acc != 0.0 || dv_acc != 0.0)) {
+        let ic = gid.y * w + gid.x;
+        var st = state_rw[ic];
+        let new_v = vec2<f32>(st.x + du_acc, st.y + dv_acc);
+        let v_len = length(new_v);
+        let v_lim = u.bounds_p.x;
+        let v_clamped = select(new_v, new_v * (v_lim / v_len), v_lim > 0.0 && v_len > v_lim);
+        st.x = v_clamped.x;
+        st.y = v_clamped.y;
+        st.z = max(st.z + dh_acc, 0.0);
+        st.w = clamp(st.w + dfoam_acc, 0.0, 1.0);
+        state_rw[ic] = st;
+    }
+}
+"#;
+
+#[derive(Debug)]
+struct ExactLipPlungeCoupleState {
+    uniform_buf: wgpu::Buffer,
+    last_uniform_bytes: Option<[u8; 64]>,
+    dummy_count_buf: wgpu::Buffer,
+    bgl: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+    vel_state_buf: wgpu::Buffer,
+    bg_cache: Vec<(wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup)>,
+}
+
+impl ExactLipPlungeCoupleState {
+    fn new(device: &wgpu::Device, _width: u32, _height: u32, vel_state_buf: &wgpu::Buffer) -> Self {
+        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("exact_lip_plunge_uniforms"),
+            contents: bytemuck::bytes_of(&ExactLipPlungeUniforms::zeroed()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let dummy_count = [u32::MAX, 0, 0, 0];
+        let dummy_count_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("exact_lip_plunge_dummy_count"),
+            contents: bytemuck::cast_slice(&dummy_count),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
+        let sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("exact_lip_plunge_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(EXACT_LIP_PLUNGE_WGSL.into()),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("exact_lip_plunge_bgl"),
+            entries: &[
+                bgl_entry(0, wgpu::BufferBindingType::Uniform),
+                bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
+                bgl_entry(2, wgpu::BufferBindingType::Storage { read_only: true }),
+                bgl_entry(3, wgpu::BufferBindingType::Storage { read_only: false }),
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("exact_lip_plunge_pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("exact_cs_lip_plunge_couple"),
+            layout: Some(&pl),
+            module: &sm,
+            entry_point: Some("cs_lip_plunge_couple"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
+            },
+            cache: None,
+        });
+
+        Self {
+            uniform_buf,
+            last_uniform_bytes: None,
+            dummy_count_buf,
+            bgl,
+            pipeline,
+            vel_state_buf: vel_state_buf.clone(),
+            bg_cache: Vec::with_capacity(4),
+        }
+    }
+
+    fn allocated_vram_bytes(&self) -> usize {
+        (self.uniform_buf.size() + self.dummy_count_buf.size()) as usize
+    }
+
+    fn cached_bg<'a>(
+        cache: &'a mut Vec<(wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup)>,
+        bgl: &wgpu::BindGroupLayout,
+        uniform_buf: &wgpu::Buffer,
+        vel_state_buf: &wgpu::Buffer,
+        device: &wgpu::Device,
+        lip_buffer: &wgpu::Buffer,
+        count_buf: &wgpu::Buffer,
+    ) -> &'a wgpu::BindGroup {
+        if let Some(pos) = cache
+            .iter()
+            .position(|(lb, cb, _)| lb == lip_buffer && cb == count_buf)
+        {
+            return &cache[pos].2;
+        }
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("exact_lip_plunge_bg"),
+            layout: bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: lip_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: count_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: vel_state_buf.as_entire_binding(),
+                },
+            ],
+        });
+        if cache.len() >= 8 {
+            cache.remove(0);
+        }
+        cache.push((lip_buffer.clone(), count_buf.clone(), bg));
+        &cache.last().expect("pushed").2
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        cfg: &FluidFluxExactConfig,
+        domain_origin_xz: [f32; 2],
+        water_level_y: f32,
+        u_along_neg_z: bool,
+        lip_buffer: &wgpu::Buffer,
+        lip_count_buffer: Option<&wgpu::Buffer>,
+        max_lips: u32,
+        dt: f32,
+        strength: f32,
+    ) {
+        let dx_m = (cfg.area_world_pixel_size * 0.01).max(0.05);
+        let vel_scale_inv = cfg.simulation_delta_time.max(1e-4) / dx_m;
+        let flags = u32::from(lip_count_buffer.is_some()) | (u32::from(u_along_neg_z) << 1);
+        let u = ExactLipPlungeUniforms {
+            dims: [cfg.width, cfg.height, max_lips, flags],
+            domain_water: [domain_origin_xz[0], domain_origin_xz[1], dx_m, water_level_y],
+            physics: [cfg.gravity.max(0.1), dt, strength, vel_scale_inv],
+            bounds_p: [cfg.velocity_limit, 0.0, 0.0, 0.0],
+        };
+        let u_bytes: [u8; 64] = *bytemuck::from_bytes(bytemuck::bytes_of(&u));
+        if self.last_uniform_bytes.as_ref() != Some(&u_bytes) {
+            queue.write_buffer(&self.uniform_buf, 0, &u_bytes);
+            self.last_uniform_bytes = Some(u_bytes);
+        }
+
+        let count_buf = lip_count_buffer.unwrap_or(&self.dummy_count_buf).clone();
+        let bg = Self::cached_bg(
+            &mut self.bg_cache,
+            &self.bgl,
+            &self.uniform_buf,
+            &self.vel_state_buf,
+            device,
+            lip_buffer,
+            &count_buf,
+        );
+        let gx = cfg.width.max(1).div_ceil(16);
+        let gy = cfg.height.max(1).div_ceil(4);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("exact_lip_plunge_couple_pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, bg, &[]);
+        pass.dispatch_workgroups(gx, gy, 1);
     }
 }
 
@@ -6992,6 +7522,176 @@ mod tests {
         assert!(
             flat_wrap_jump <= max_interior_step * 1.5 + 0.10,
             "shallow flat-bed wrap edge must stay band-free: wrap_jump={flat_wrap_jump}"
+        );
+    }
+
+    #[test]
+    fn exact_gpu_waterfall_lip_plunge_couple_drives_pool_under_50us() {
+        use crate::lip_extractor::{FluidLipExtractorConfig, FluidLipExtractorGpu};
+
+        let (device, queue) = create_test_device();
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let mut cfg = FluidFluxExactConfig::ue59_waterfall();
+        cfg.width = 128;
+        cfg.height = 64;
+        cfg.area_world_pixel_size = 50.0; // 0.5 m per cell
+        cfg.capture_height_cm = 1800.0;
+        let dx_m = cfg.area_world_pixel_size * 0.01;
+        let vel_scale_mps = dx_m / cfg.simulation_delta_time.max(1e-4);
+
+        let n = (cfg.width * cfg.height) as usize;
+        let mut ground = vec![0.0_f32; n];
+        let mut state = vec![[0.0_f32, 0.0, 0.0, 0.0]; n];
+        // Upper river channel (x <= 24, bed = 14 m) dropping steeply into calm plunge pool (x >= 30, bed = -2 m, depth = 200 cm -> water_y = 0 m).
+        for y in 0..cfg.height {
+            for x in 0..cfg.width {
+                let ic = (y * cfg.width + x) as usize;
+                let bed_m = if x <= 24 {
+                    14.0
+                } else if x <= 28 {
+                    14.0 * (1.0 - (x - 24) as f32 / 4.0) - 2.0 * ((x - 24) as f32 / 4.0)
+                } else {
+                    -2.0
+                };
+                ground[ic] = (cfg.capture_height_cm * 0.01 - bed_m) * 100.0;
+                if x <= 26 && (20..44).contains(&y) {
+                    // Flowing upper channel toward +X (solver velocity units: cells / sim_dt)
+                    state[ic] = [3.2 / vel_scale_mps, 0.0, 32.0, 0.0];
+                } else if x >= 30 {
+                    // Calm plunge pool at water_level_y = 0.0 m (200 cm deep, zero velocity, zero foam)
+                    state[ic] = [0.0, 0.0, 200.0, 0.0];
+                }
+            }
+        }
+
+        let solver = FluidFluxExactGpu::new(&device, cfg, &ground).expect("init exact solver");
+        solver.upload_velocity_state(&queue, &state);
+
+        let lip_cfg = FluidLipExtractorConfig::from_exact_config(&cfg, [0.0, 0.0], 0.0);
+        let mut extractor = FluidLipExtractorGpu::new(&device, lip_cfg);
+
+        // Extract real GPU GpuLipSegments into extractor.segments_buffer() with ZERO CPU readback!
+        {
+            let mut enc = device.create_command_encoder(&Default::default());
+            extractor.extract_from_exact_solver(&device, &queue, &mut enc, &solver, false);
+            // Warmup plunge-pool couple pass once (initializes cached BindGroup & pipeline)
+            solver.encode_lip_plunge_couple(
+                &device,
+                &queue,
+                &mut enc,
+                extractor.segments_buffer(),
+                extractor.config().max_segments,
+                1.0 / 60.0,
+                1.0,
+            );
+            queue.submit([enc.finish()]);
+        }
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+
+        // Reset pool to calm state and apply 1 clean coupled step, verifying dh > 0, radial v_r > 0, foam > 0.
+        solver.upload_velocity_state(&queue, &state);
+        {
+            let mut enc = device.create_command_encoder(&Default::default());
+            solver.encode_lip_plunge_couple(
+                &device,
+                &queue,
+                &mut enc,
+                extractor.segments_buffer(),
+                extractor.config().max_segments,
+                1.0 / 60.0,
+                1.0,
+            );
+            queue.submit([enc.finish()]);
+        }
+        let after = solver.readback_velocity_state(&device, &queue);
+
+        // Expected landing location: brink at x=24.5 (12.25m), drop 14.16m -> tau ~ 1.70s, vx ~ 3.2 m/s -> imp_x ~ 17.7m (cell x ~ 35)
+        let mut max_dh_cm = 0.0_f32;
+        let mut max_foam = 0.0_f32;
+        let mut max_outward_right = 0.0_f32;
+        let mut max_outward_left = 0.0_f32;
+        let mut max_lateral_pos = 0.0_f32;
+        let mut max_lateral_neg = 0.0_f32;
+        for y in 16..48_u32 {
+            for x in 30..48_u32 {
+                let st = after[(y * cfg.width + x) as usize];
+                let dh = st[2] - 200.0;
+                max_dh_cm = max_dh_cm.max(dh);
+                max_foam = max_foam.max(st[3]);
+                if x >= 36 {
+                    max_outward_right = max_outward_right.max(st[0]);
+                } else if x <= 34 {
+                    max_outward_left = max_outward_left.max(-st[0]);
+                }
+                if y >= 45 {
+                    max_lateral_pos = max_lateral_pos.max(st[1]);
+                } else if y <= 19 {
+                    max_lateral_neg = max_lateral_neg.max(-st[1]);
+                }
+            }
+        }
+
+        // Benchmark repeated frames with cached BindGroups (dispatch cost isolated from 50x CPU write_buffer staging)
+        // Warm up Metal GPU clock cleanly after readback, then measure 50 live per-frame coupled dispatches
+        for _ in 0..16 {
+            let mut enc = device.create_command_encoder(&Default::default());
+            solver.encode_lip_plunge_couple_with_count(
+                &device,
+                &queue,
+                &mut enc,
+                extractor.segments_buffer(),
+                Some(extractor.segment_count_buffer()),
+                extractor.config().max_segments,
+                1.0 / 60.0,
+                1.0,
+            );
+            queue.submit([enc.finish()]);
+        }
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+
+        let runs = 50_u32;
+        let t0 = Instant::now();
+        for _ in 0..runs {
+            let mut enc = device.create_command_encoder(&Default::default());
+            solver.encode_lip_plunge_couple_with_count(
+                &device,
+                &queue,
+                &mut enc,
+                extractor.segments_buffer(),
+                Some(extractor.segment_count_buffer()),
+                extractor.config().max_segments,
+                1.0 / 60.0,
+                1.0,
+            );
+            queue.submit([enc.finish()]);
+        }
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        let ms_per_couple = (t0.elapsed().as_secs_f64() * 1000.0) / f64::from(runs);
+
+        let err = pollster::block_on(scope.pop());
+        assert!(err.is_none(), "Metal validation error: {err:?}");
+        eprintln!(
+            "[EXACT LIP PLUNGE COUPLE] {ms_per_couple:.4} ms/dispatch | max_dh={max_dh_cm:.3} cm | max_foam={max_foam:.3} | radial_v=(+{max_outward_right:.3}, -{max_outward_left:.3}, +y={max_lateral_pos:.3}, -y={max_lateral_neg:.3})"
+        );
+        assert!(max_dh_cm > 0.05, "plunge pool depth must rise (dh={max_dh_cm})");
+        assert!(
+            max_outward_right > 0.02 && max_outward_left > 0.02 && max_lateral_pos > 0.01 && max_lateral_neg > 0.01,
+            "plunge impact must drive outward radial velocity in all directions: r={max_outward_right}, l={max_outward_left}, +y={max_lateral_pos}, -y={max_lateral_neg}"
+        );
+        assert!(max_foam > 0.05, "plunge impact must inject kinetic boil foam (foam={max_foam})");
+        assert!(
+            ms_per_couple < 0.05,
+            "FluidFluxExactGpu lip plunge couple must run in < 0.05 ms, got {ms_per_couple:.4} ms"
         );
     }
 }

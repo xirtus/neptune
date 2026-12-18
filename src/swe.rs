@@ -42,8 +42,9 @@ pub const MAX_BATCHED_FLUX_IMPULSES: usize = 8;
 
 /// Compute workgroup X/Y dimension (`8×8 = 64` threads per workgroup).
 const WORKGROUP_DIM: u32 = 8;
-/// Tiled shallow-water compute workgroup X/Y dimension (`16×16 = 256` threads with `18×18` shared halo).
-const TILE_WORKGROUP_DIM: u32 = 16;
+/// Coalesced tiled shallow-water simulation compute workgroup dimensions (`32×2 = 64` threads with `34×4` 4.8 KB shared tile).
+const SIM_WORKGROUP_X: u32 = 32;
+const SIM_WORKGROUP_Y: u32 = 2;
 
 // ============================================================================
 // 1. Configuration & GPU-Shared Data Structures
@@ -1115,10 +1116,9 @@ struct FluxImpulseBatch {
 @group(0) @binding(5) var<uniform> u_impulse: FluxImpulse;
 @group(0) @binding(6) var<storage, read> u_impulse_batch: FluxImpulseBatch;
 
-// Shared 18x18 halo tiles packed as vec4<f32> / vec2<f32> (12.6 KiB max, zero struct unpack overhead).
-var<workgroup> wg_cell_a: array<vec4<f32>, 324>; // [terrain_height, water_depth, vel_x, vel_z]
-var<workgroup> wg_cell_b: array<vec2<f32>, 324>; // [foam_density, obstacle_mask]
-var<workgroup> wg_pipes: array<vec4<f32>, 324>;  // [flux_left, flux_right, flux_top, flux_bottom]
+var<workgroup> wg_tile_a: array<vec4<f32>, 136>;
+var<workgroup> wg_tile_b: array<vec4<f32>, 136>;
+var<workgroup> wg_tile_obs: array<f32, 136>;
 
 fn cell_index(x: u32, z: u32, w: u32) -> u32 {
     return z * w + x;
@@ -1162,9 +1162,9 @@ fn sample_foam_bilinear(px: f32, pz: f32, w: u32, h: u32) -> f32 {
 
 // ----------------------------------------------------------------------------
 // Pass 1: 4-way virtual pipe outflow integration with strict CFL conservation
-//         (16x16 workgroup with 18x18 shared-memory halo tile)
+//         (32x2 workgroup with compact 34x4 shared tile = 2.1 KB, zero L1 stride cliff)
 // ----------------------------------------------------------------------------
-@compute @workgroup_size(16, 16, 1)
+@compute @workgroup_size(32, 2, 1)
 fn cs_flux_pipes(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
@@ -1173,29 +1173,27 @@ fn cs_flux_pipes(
 ) {
     let w = u_flux.dims.x;
     let h = u_flux.dims.y;
-    let tile_origin_x = i32(wid.x * 16u) - 1;
-    let tile_origin_z = i32(wid.y * 16u) - 1;
-    let t_c = (lid.y + 1u) * 18u + (lid.x + 1u);
-    let c_load = cells_in[cell_index_clamped(i32(gid.x), i32(gid.y), w, h)];
-    wg_cell_a[t_c] = vec4<f32>(c_load.terrain_height, c_load.water_depth, c_load.obstacle_mask, 0.0);
-    if (lidx < 68u) {
-        var hx: u32 = 0u;
-        var hz: u32 = 0u;
-        if (lidx < 18u) {
-            hx = lidx;
-            hz = 0u;
-        } else if (lidx < 36u) {
-            hx = lidx - 18u;
-            hz = 17u;
-        } else if (lidx < 52u) {
-            hx = 0u;
-            hz = lidx - 35u;
-        } else {
-            hx = 17u;
-            hz = lidx - 51u;
-        }
-        let h_load = cells_in[cell_index_clamped(tile_origin_x + i32(hx), tile_origin_z + i32(hz), w, h)];
-        wg_cell_a[hz * 18u + hx] = vec4<f32>(h_load.terrain_height, h_load.water_depth, h_load.obstacle_mask, 0.0);
+    let tile_x0 = i32(wid.x * 32u) - 1;
+    let tile_z0 = i32(wid.y * 2u) - 1;
+    let t_c = (lid.y + 1u) * 34u + (lid.x + 1u);
+
+    let self_idx = cell_index_clamped(i32(gid.x), i32(gid.y), w, h);
+    let c = cells_in[self_idx];
+    wg_tile_a[t_c] = vec4<f32>(c.terrain_height, c.water_depth, c.obstacle_mask, 0.0);
+    if (lidx < 34u) {
+        let h_top = cells_in[cell_index_clamped(tile_x0 + i32(lidx), tile_z0, w, h)];
+        wg_tile_a[lidx] = vec4<f32>(h_top.terrain_height, h_top.water_depth, h_top.obstacle_mask, 0.0);
+    }
+    if (lidx >= 30u) {
+        let hx = lidx - 30u;
+        let h_bot = cells_in[cell_index_clamped(tile_x0 + i32(hx), tile_z0 + 3, w, h)];
+        wg_tile_a[102u + hx] = vec4<f32>(h_bot.terrain_height, h_bot.water_depth, h_bot.obstacle_mask, 0.0);
+    }
+    if (lidx < 4u) {
+        let hx = select(0u, 33u, lidx >= 2u);
+        let hz = 1u + (lidx & 1u);
+        let h_side = cells_in[cell_index_clamped(tile_x0 + i32(hx), tile_z0 + i32(hz), w, h)];
+        wg_tile_a[hz * 34u + hx] = vec4<f32>(h_side.terrain_height, h_side.water_depth, h_side.obstacle_mask, 0.0);
     }
     workgroupBarrier();
 
@@ -1206,12 +1204,8 @@ fn cs_flux_pipes(
     let x = gid.x;
     let z = gid.y;
     let idx = cell_index(x, z, w);
-    let ca = wg_cell_a[t_c];
-    let c_terrain = ca.x;
-    let c_depth = ca.y;
-    let c_solid = ca.z >= 0.5;
 
-    if (c_solid || c_depth <= 0.0) {
+    if (is_solid(c) || c.water_depth <= 0.0) {
         pipes_out[idx] = FluxPipes(0.0, 0.0, 0.0, 0.0);
         return;
     }
@@ -1220,55 +1214,65 @@ fn cs_flux_pipes(
     let dt = u_flux.sim_params.y;
     let gravity = u_flux.sim_params.z;
     let bed_friction = u_flux.advect_params.y;
-    let h_fric = max(c_depth, 0.04);
-    let damping = exp(-(u_flux.sim_params.w + bed_friction / h_fric) * dt);
     let max_vel = u_flux.wet_params.x;
     let cell_area = dx * dx;
 
     let prev = pipes_in[idx];
-    let head_c = c_terrain + c_depth;
-    let max_pipe_flux = max_vel * dx * max(c_depth, 0.05);
+    var damp_l = 0.0;
+    var damp_r = 0.0;
+    var damp_t = 0.0;
+    var damp_b = 0.0;
+    if (prev.flux_left != 0.0 || prev.flux_right != 0.0 || prev.flux_top != 0.0 || prev.flux_bottom != 0.0) {
+        let h_fric = max(c.water_depth, 0.04);
+        let damping = exp(-(u_flux.sim_params.w + bed_friction / h_fric) * dt);
+        damp_l = prev.flux_left * damping;
+        damp_r = prev.flux_right * damping;
+        damp_t = prev.flux_top * damping;
+        damp_b = prev.flux_bottom * damping;
+    }
+    let head_c = c.terrain_height + c.water_depth;
+    let max_pipe_flux = max_vel * dx * max(c.water_depth, 0.05);
 
     var f_left = 0.0;
     if (x > 0u) {
-        let n = wg_cell_a[t_c - 1u];
+        let n = wg_tile_a[t_c - 1u];
         if (n.z < 0.5) {
             let dh = head_c - (n.x + n.y);
-            let h_face = max(0.5 * (c_depth + n.y), 0.02);
-            let raw = prev.flux_left * damping + dt * gravity * h_face * dh;
+            let h_face = max(0.5 * (c.water_depth + n.y), 0.02);
+            let raw = damp_l + dt * gravity * h_face * dh;
             f_left = clamp(raw, 0.0, max_pipe_flux);
         }
     }
 
     var f_right = 0.0;
     if (x + 1u < w) {
-        let n = wg_cell_a[t_c + 1u];
+        let n = wg_tile_a[t_c + 1u];
         if (n.z < 0.5) {
             let dh = head_c - (n.x + n.y);
-            let h_face = max(0.5 * (c_depth + n.y), 0.02);
-            let raw = prev.flux_right * damping + dt * gravity * h_face * dh;
+            let h_face = max(0.5 * (c.water_depth + n.y), 0.02);
+            let raw = damp_r + dt * gravity * h_face * dh;
             f_right = clamp(raw, 0.0, max_pipe_flux);
         }
     }
 
     var f_top = 0.0;
     if (z > 0u) {
-        let n = wg_cell_a[t_c - 18u];
+        let n = wg_tile_a[t_c - 34u];
         if (n.z < 0.5) {
             let dh = head_c - (n.x + n.y);
-            let h_face = max(0.5 * (c_depth + n.y), 0.02);
-            let raw = prev.flux_top * damping + dt * gravity * h_face * dh;
+            let h_face = max(0.5 * (c.water_depth + n.y), 0.02);
+            let raw = damp_t + dt * gravity * h_face * dh;
             f_top = clamp(raw, 0.0, max_pipe_flux);
         }
     }
 
     var f_bottom = 0.0;
     if (z + 1u < h) {
-        let n = wg_cell_a[t_c + 18u];
+        let n = wg_tile_a[t_c + 34u];
         if (n.z < 0.5) {
             let dh = head_c - (n.x + n.y);
-            let h_face = max(0.5 * (c_depth + n.y), 0.02);
-            let raw = prev.flux_bottom * damping + dt * gravity * h_face * dh;
+            let h_face = max(0.5 * (c.water_depth + n.y), 0.02);
+            let raw = damp_b + dt * gravity * h_face * dh;
             f_bottom = clamp(raw, 0.0, max_pipe_flux);
         }
     }
@@ -1276,7 +1280,7 @@ fn cs_flux_pipes(
     let outflow_sum = f_left + f_right + f_top + f_bottom;
     var k_scale = 0.0;
     if (outflow_sum > 1e-8) {
-        k_scale = min(1.0, (c_depth * cell_area) / (outflow_sum * dt));
+        k_scale = min(1.0, (c.water_depth * cell_area) / (outflow_sum * dt));
     }
 
     pipes_out[idx] = FluxPipes(
@@ -1321,9 +1325,9 @@ fn mf_damp_wave_axis(u_in: f32, u_l: f32, u_r: f32, total_slope: f32) -> f32 {
 
 // ----------------------------------------------------------------------------
 // Pass 2: Depth & velocity integration, wet-sand drain, breaking crest & foam
-//         (16x16 workgroup with 18x18 shared-memory cell & pipe halo tiles)
+//         (32x2 workgroup with 34x4 shared tile = 4.8 KB, exact calm fast path)
 // ----------------------------------------------------------------------------
-@compute @workgroup_size(16, 16, 1)
+@compute @workgroup_size(32, 2, 1)
 fn cs_flux_height_velocity(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
@@ -1332,38 +1336,45 @@ fn cs_flux_height_velocity(
 ) {
     let w = u_flux.dims.x;
     let h = u_flux.dims.y;
-    let tile_origin_x = i32(wid.x * 16u) - 1;
-    let tile_origin_z = i32(wid.y * 16u) - 1;
-    let t_c = (lid.y + 1u) * 18u + (lid.x + 1u);
-    let c_idx = cell_index_clamped(i32(gid.x), i32(gid.y), w, h);
-    let c = cells_in[c_idx];
-    let p_load = pipes_in[c_idx];
-    wg_cell_a[t_c] = vec4<f32>(c.terrain_height, c.water_depth, c.vel_x, c.vel_z);
-    wg_cell_b[t_c] = vec2<f32>(c.foam_density, c.obstacle_mask);
-    wg_pipes[t_c] = vec4<f32>(p_load.flux_left, p_load.flux_right, p_load.flux_top, p_load.flux_bottom);
-    if (lidx < 68u) {
-        var hx: u32 = 0u;
-        var hz: u32 = 0u;
-        if (lidx < 18u) {
-            hx = lidx;
-            hz = 0u;
-        } else if (lidx < 36u) {
-            hx = lidx - 18u;
-            hz = 17u;
-        } else if (lidx < 52u) {
-            hx = 0u;
-            hz = lidx - 35u;
-        } else {
-            hx = 17u;
-            hz = lidx - 51u;
-        }
-        let h_idx = cell_index_clamped(tile_origin_x + i32(hx), tile_origin_z + i32(hz), w, h);
-        let h_slot = hz * 18u + hx;
-        let hc_load = cells_in[h_idx];
-        let hp_load = pipes_in[h_idx];
-        wg_cell_a[h_slot] = vec4<f32>(hc_load.terrain_height, hc_load.water_depth, hc_load.vel_x, hc_load.vel_z);
-        wg_cell_b[h_slot] = vec2<f32>(hc_load.foam_density, hc_load.obstacle_mask);
-        wg_pipes[h_slot] = vec4<f32>(hp_load.flux_left, hp_load.flux_right, hp_load.flux_top, hp_load.flux_bottom);
+    let tile_x0 = i32(wid.x * 32u) - 1;
+    let tile_z0 = i32(wid.y * 2u) - 1;
+    let t_c = (lid.y + 1u) * 34u + (lid.x + 1u);
+
+    let self_idx = cell_index_clamped(i32(gid.x), i32(gid.y), w, h);
+    let c = cells_in[self_idx];
+    let p = pipes_in[self_idx];
+    wg_tile_a[t_c] = vec4<f32>(c.terrain_height, c.water_depth, c.vel_x, c.vel_z);
+    wg_tile_b[t_c] = vec4<f32>(p.flux_left, p.flux_right, p.flux_top, p.flux_bottom);
+    wg_tile_obs[t_c] = c.obstacle_mask;
+
+    if (lidx < 34u) {
+        let top_idx = cell_index_clamped(tile_x0 + i32(lidx), tile_z0, w, h);
+        let c_t = cells_in[top_idx];
+        let p_t = pipes_in[top_idx];
+        wg_tile_a[lidx] = vec4<f32>(c_t.terrain_height, c_t.water_depth, c_t.vel_x, c_t.vel_z);
+        wg_tile_b[lidx] = vec4<f32>(p_t.flux_left, p_t.flux_right, p_t.flux_top, p_t.flux_bottom);
+        wg_tile_obs[lidx] = c_t.obstacle_mask;
+    }
+    if (lidx >= 30u) {
+        let hx = lidx - 30u;
+        let bot_idx = cell_index_clamped(tile_x0 + i32(hx), tile_z0 + 3, w, h);
+        let c_b = cells_in[bot_idx];
+        let p_b = pipes_in[bot_idx];
+        let b_slot = 102u + hx;
+        wg_tile_a[b_slot] = vec4<f32>(c_b.terrain_height, c_b.water_depth, c_b.vel_x, c_b.vel_z);
+        wg_tile_b[b_slot] = vec4<f32>(p_b.flux_left, p_b.flux_right, p_b.flux_top, p_b.flux_bottom);
+        wg_tile_obs[b_slot] = c_b.obstacle_mask;
+    }
+    if (lidx < 4u) {
+        let hx = select(0u, 33u, lidx >= 2u);
+        let hz = 1u + (lidx & 1u);
+        let side_idx = cell_index_clamped(tile_x0 + i32(hx), tile_z0 + i32(hz), w, h);
+        let c_s = cells_in[side_idx];
+        let p_s = pipes_in[side_idx];
+        let s_slot = hz * 34u + hx;
+        wg_tile_a[s_slot] = vec4<f32>(c_s.terrain_height, c_s.water_depth, c_s.vel_x, c_s.vel_z);
+        wg_tile_b[s_slot] = vec4<f32>(p_s.flux_left, p_s.flux_right, p_s.flux_top, p_s.flux_bottom);
+        wg_tile_obs[s_slot] = c_s.obstacle_mask;
     }
     workgroupBarrier();
 
@@ -1403,34 +1414,32 @@ fn cs_flux_height_velocity(
         return;
     }
 
-    let p = wg_pipes[t_c];
-
     var in_left = 0.0;
     if (x > 0u) {
-        in_left = wg_pipes[t_c - 1u].y;
+        in_left = wg_tile_b[t_c - 1u].y;
     }
     var in_right = 0.0;
     if (x + 1u < w) {
-        in_right = wg_pipes[t_c + 1u].x;
+        in_right = wg_tile_b[t_c + 1u].x;
     }
     var in_top = 0.0;
     if (z > 0u) {
-        in_top = wg_pipes[t_c - 18u].w;
+        in_top = wg_tile_b[t_c - 34u].w;
     }
     var in_bottom = 0.0;
     if (z + 1u < h) {
-        in_bottom = wg_pipes[t_c + 18u].z;
+        in_bottom = wg_tile_b[t_c + 34u].z;
     }
 
     let in_sum = in_left + in_right + in_top + in_bottom;
-    let out_sum = p.x + p.y + p.z + p.w;
+    let out_sum = p.flux_left + p.flux_right + p.flux_top + p.flux_bottom;
     let cell_area = dx * dx;
 
     let new_depth = max(0.0, c.water_depth + dt * (in_sum - out_sum) / cell_area);
 
     // Recover horizontal velocity (u, v) from average net pipe flux across the cell
-    let qx = 0.5 * ((in_left - p.x) + (p.y - in_right));
-    let qz = 0.5 * ((in_top - p.z) + (p.w - in_bottom));
+    let qx = 0.5 * ((in_left - p.flux_left) + (p.flux_right - in_right));
+    let qz = 0.5 * ((in_top - p.flux_top) + (p.flux_bottom - in_bottom));
     let h_avg = 0.5 * (c.water_depth + new_depth);
 
     var vx = 0.0;
@@ -1452,15 +1461,65 @@ fn cs_flux_height_velocity(
         }
     }
 
-    // Breaking-wave crest & shoreline turbulence detection via div(v), |grad(eta)|, and |grad(h)|
-    let al = wg_cell_a[t_c - 1u];
-    let ar = wg_cell_a[t_c + 1u];
-    let at = wg_cell_a[t_c - 18u];
-    let ab = wg_cell_a[t_c + 18u];
-    let bl = wg_cell_b[t_c - 1u];
-    let br = wg_cell_b[t_c + 1u];
-    let bt = wg_cell_b[t_c - 18u];
-    let bb = wg_cell_b[t_c + 18u];
+    // Fast path for completely dry & quiescent cells (no velocity, no neighbor foam/breaking generation)
+    if (new_depth <= 1e-4 && h_avg <= 1e-4) {
+        var dry_foam = clamp(c.foam_density * exp(-foam_decay_rate * dry_foam_decay_mult * dt), 0.0, 1.0);
+        if (dry_foam < 1e-4) {
+            dry_foam = 0.0;
+        }
+        cells_out[idx] = FluxCell(
+            c.terrain_height,
+            new_depth,
+            0.0,
+            0.0,
+            dry_foam,
+            wetness,
+            c.obstacle_mask,
+            0.0
+        );
+        return;
+    }
+
+    let al = wg_tile_a[t_c - 1u];
+    let ar = wg_tile_a[t_c + 1u];
+    let at = wg_tile_a[t_c - 34u];
+    let ab = wg_tile_a[t_c + 34u];
+    let obs_l = wg_tile_obs[t_c - 1u];
+    let obs_r = wg_tile_obs[t_c + 1u];
+    let obs_t = wg_tile_obs[t_c - 34u];
+    let obs_b = wg_tile_obs[t_c + 34u];
+
+    // Exact calm-hydrostatic fast path: zero velocity at center & neighbors + flat free surface.
+    let head_c = c.terrain_height + new_depth;
+    let hc = c.terrain_height + c.water_depth;
+    let hl = al.x + al.y;
+    let hr = ar.x + ar.y;
+    let ht = at.x + at.y;
+    let hb = ab.x + ab.y;
+    if (vx == 0.0 && vz == 0.0
+        && al.z == 0.0 && ar.z == 0.0 && at.w == 0.0 && ab.w == 0.0
+        && new_depth == c.water_depth
+        && hl == head_c && hr == head_c && ht == head_c && hb == head_c) {
+        var calm_foam = 0.0;
+        if (c.foam_density > 0.0) {
+            let decay_mult = select(dry_foam_decay_mult, 1.0, new_depth > 0.001);
+            calm_foam = clamp(c.foam_density * exp(-foam_decay_rate * decay_mult * dt), 0.0, 1.0);
+            if (calm_foam < 1e-4) {
+                calm_foam = 0.0;
+            }
+        }
+        cells_out[idx] = FluxCell(
+            c.terrain_height,
+            new_depth,
+            0.0,
+            0.0,
+            calm_foam,
+            wetness,
+            c.obstacle_mask,
+            0.0
+        );
+        return;
+    }
 
     // Verbatim FluidFlux HLSL (`MF_ShallowIntegrateVelocity` + `MF_DampWave`):
     // Steep cliff-lip overshoot velocity blend + asymmetric slope oscillation damping.
@@ -1471,11 +1530,6 @@ fn cs_flux_height_velocity(
         vz = mf_damp_wave_axis(vz, at.w, ab.w, slope_z);
 
         // MF_ShallowIntegrateVelocity steep-drop overshoot blend (Limit = 0.40 m, Blend = 0.20)
-        let hc = c.terrain_height + c.water_depth;
-        let hl = al.x + al.y;
-        let hr = ar.x + ar.y;
-        let ht = at.x + at.y;
-        let hb = ab.x + ab.y;
         let overshoot_limit = 0.40;
         let overshoot_blend = 0.20;
         if ((hc - hl > overshoot_limit) && (hc > hr)) {
@@ -1498,16 +1552,15 @@ fn cs_flux_height_velocity(
     let div_v = ((ar.z - al.z) + (ab.w - at.w)) * inv_two_dx;
     let convergence = max(0.0, -div_v);
 
-    let head_c = c.terrain_height + new_depth;
-    let dry_l = (bl.y >= 0.5) || (al.y <= 1e-4 && al.x > head_c);
-    let dry_r = (br.y >= 0.5) || (ar.y <= 1e-4 && ar.x > head_c);
-    let dry_t = (bt.y >= 0.5) || (at.y <= 1e-4 && at.x > head_c);
-    let dry_b = (bb.y >= 0.5) || (ab.y <= 1e-4 && ab.x > head_c);
+    let dry_l = obs_l >= 0.5 || (al.y <= 1e-4 && al.x > head_c);
+    let dry_r = obs_r >= 0.5 || (ar.y <= 1e-4 && ar.x > head_c);
+    let dry_t = obs_t >= 0.5 || (at.y <= 1e-4 && at.x > head_c);
+    let dry_b = obs_b >= 0.5 || (ab.y <= 1e-4 && ab.x > head_c);
 
-    let eta_l = select(al.x + al.y, head_c, dry_l);
-    let eta_r = select(ar.x + ar.y, head_c, dry_r);
-    let eta_t = select(at.x + at.y, head_c, dry_t);
-    let eta_b = select(ab.x + ab.y, head_c, dry_b);
+    let eta_l = select(hl, head_c, dry_l);
+    let eta_r = select(hr, head_c, dry_r);
+    let eta_t = select(ht, head_c, dry_t);
+    let eta_b = select(hb, head_c, dry_b);
     let grad_eta_x = (eta_r - eta_l) * inv_two_dx;
     let grad_eta_z = (eta_b - eta_t) * inv_two_dx;
     let surface_steepness = sqrt(grad_eta_x * grad_eta_x + grad_eta_z * grad_eta_z);
@@ -1568,23 +1621,10 @@ fn cs_flux_height_velocity(
     ) * dt;
 
     // Semi-Lagrangian foam advection along shallow-water velocity (u, v) * foam_advect_speed
-    let back_x = f32(x) - (vx * foam_advect_speed * dt) / dx;
-    let back_z = f32(z) - (vz * foam_advect_speed * dt) / dx;
-    let sx0 = i32(floor(clamp(back_x, 0.0, f32(w - 1u)))) - tile_origin_x;
-    let sz0 = i32(floor(clamp(back_z, 0.0, f32(h - 1u)))) - tile_origin_z;
-    var advected_foam: f32;
-    if (sx0 >= 0 && sx0 + 1 < 18 && sz0 >= 0 && sz0 + 1 < 18) {
-        let cx = clamp(back_x, 0.0, f32(w - 1u));
-        let cz = clamp(back_z, 0.0, f32(h - 1u));
-        let fx = cx - floor(cx);
-        let fz = cz - floor(cz);
-        let r0 = u32(sz0) * 18u + u32(sx0);
-        let f00 = wg_cell_b[r0].x;
-        let f10 = wg_cell_b[r0 + 1u].x;
-        let f01 = wg_cell_b[r0 + 18u].x;
-        let f11 = wg_cell_b[r0 + 19u].x;
-        advected_foam = mix(mix(f00, f10, fx), mix(f01, f11, fx), fz);
-    } else {
+    var advected_foam = c.foam_density;
+    if (vx != 0.0 || vz != 0.0) {
+        let back_x = f32(x) - (vx * foam_advect_speed * dt) / dx;
+        let back_z = f32(z) - (vz * foam_advect_speed * dt) / dx;
         advected_foam = sample_foam_bilinear(back_x, back_z, w, h);
     }
 
@@ -1866,6 +1906,9 @@ pub struct FluidFluxGpu {
     bg_height_velocity: [wgpu::BindGroup; 2],
     bg_impulse: [wgpu::BindGroup; 2],
     bg_impulse_batch: [wgpu::BindGroup; 2],
+    domain_origin_xz: [f32; 2],
+    water_level_y: f32,
+    lip_couple_state: Mutex<Option<FluxLipPlungeCoupleState>>,
 }
 
 impl FluidFluxGpu {
@@ -2160,6 +2203,9 @@ impl FluidFluxGpu {
             bg_height_velocity,
             bg_impulse,
             bg_impulse_batch,
+            domain_origin_xz: [0.0, 0.0],
+            water_level_y: 0.0,
+            lip_couple_state: Mutex::new(None),
         }
     }
 
@@ -2221,12 +2267,12 @@ impl FluidFluxGpu {
         (w.div_ceil(WORKGROUP_DIM), h.div_ceil(WORKGROUP_DIM))
     }
 
-    /// Dispatch workgroup counts `(wg_x, wg_y)` covering the grid (`16×16` tiled kernels).
+    /// Dispatch workgroup counts `(wg_x, wg_y)` covering the grid (simulation kernels).
     #[inline]
     #[must_use]
-    const fn workgroup_dims_16(&self) -> (u32, u32) {
+    const fn workgroup_dims_sim(&self) -> (u32, u32) {
         let (w, h) = self.config.sanitized_dims();
-        (w.div_ceil(TILE_WORKGROUP_DIM), h.div_ceil(TILE_WORKGROUP_DIM))
+        (w.div_ceil(SIM_WORKGROUP_X), h.div_ceil(SIM_WORKGROUP_Y))
     }
 
     /// Total GPU buffer memory currently allocated by this solver in bytes.
@@ -2239,7 +2285,43 @@ impl FluidFluxGpu {
             + self.cell_buffers[1].size()
             + self.pipe_buffers[0].size()
             + self.pipe_buffers[1].size();
-        total as usize
+        let lip_couple = self
+            .lip_couple_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, FluxLipPlungeCoupleState::allocated_vram_bytes);
+        (total as usize) + lip_couple
+    }
+
+    /// Builder-style override for world-space domain min-corner `[x0, z0]` (meters) used by
+    /// [`Self::encode_lip_plunge_couple`].
+    #[inline]
+    #[must_use]
+    pub const fn with_domain_origin_xz(mut self, origin_xz: [f32; 2]) -> Self {
+        self.domain_origin_xz = origin_xz;
+        self
+    }
+
+    /// Set world-space domain min-corner `[x0, z0]` (meters) used by
+    /// [`Self::encode_lip_plunge_couple`].
+    #[inline]
+    pub fn set_domain_origin_xz(&mut self, origin_xz: [f32; 2]) {
+        self.domain_origin_xz = origin_xz;
+    }
+
+    /// Builder-style override for plunge-pool water surface elevation `Y` (meters).
+    #[inline]
+    #[must_use]
+    pub const fn with_water_level_y(mut self, water_level_y: f32) -> Self {
+        self.water_level_y = water_level_y;
+        self
+    }
+
+    /// Set plunge-pool water surface elevation `Y` (meters).
+    #[inline]
+    pub fn set_water_level_y(&mut self, water_level_y: f32) {
+        self.water_level_y = water_level_y;
     }
 
     /// Upload a new initial cell state to both ping-pong buffers and zero all pipe fluxes.
@@ -2287,7 +2369,7 @@ impl FluidFluxGpu {
     /// Encode one shallow-water ping-pong step (`cs_flux_pipes` -> `cs_flux_height_velocity`)
     /// into an existing command encoder (assumes `uniform_buf` has already been updated).
     pub fn encode_substep(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        let (wg_x, wg_y) = self.workgroup_dims_16();
+        let (wg_x, wg_y) = self.workgroup_dims_sim();
         let p = self.active_index;
 
         {
@@ -2499,6 +2581,453 @@ impl FluidFluxGpu {
             cell_size: self.config.cell_size.max(0.05),
             cells,
         })
+    }
+
+    /// Zero-CPU-readback live GPU waterfall-to-plunge-pool coupling pass.
+    ///
+    /// Reads `GpuLipSegment` records directly from `lip_buffer` (skipping entries with `q_flux <= 0`),
+    /// computes landing impact `(impact_x, impact_z)`, discharge `Q`, and impact speed
+    /// `v_imp = sqrt(|v0|^2 + 2 * g * drop_h)`, and injects continuous mass (`+dh`), outward
+    /// radial momentum (`+vel_x, +vel_z`), and kinetic-energy boil foam directly into
+    /// [`Self::active_cell_buffer`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_lip_plunge_couple(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        lip_buffer: &wgpu::Buffer,
+        lip_count_or_max: u32,
+        dt: f32,
+        strength: f32,
+    ) {
+        self.encode_lip_plunge_couple_with_count(
+            device,
+            queue,
+            encoder,
+            lip_buffer,
+            None,
+            lip_count_or_max,
+            dt,
+            strength,
+        );
+    }
+
+    /// Same as [`Self::encode_lip_plunge_couple`] with an optional live GPU `segment_count_buffer()`
+    /// from [`crate::lip_extractor::FluidLipExtractorGpu`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_lip_plunge_couple_with_count(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        lip_buffer: &wgpu::Buffer,
+        lip_count_buffer: Option<&wgpu::Buffer>,
+        max_lips: u32,
+        dt: f32,
+        strength: f32,
+    ) {
+        if max_lips == 0 || dt <= 0.0 || strength <= 0.0 {
+            return;
+        }
+        let (w, h) = self.config.sanitized_dims();
+        let mut guard = self
+            .lip_couple_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let state = guard.get_or_insert_with(|| {
+            FluxLipPlungeCoupleState::new(device, w, h, &self.cell_buffers)
+        });
+        state.encode(
+            device,
+            queue,
+            encoder,
+            &self.config,
+            self.active_index,
+            self.domain_origin_xz,
+            self.water_level_y,
+            lip_buffer,
+            lip_count_buffer,
+            max_lips,
+            dt,
+            strength,
+        );
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct FluxLipPlungeUniforms {
+    dims: [u32; 4],         // [W, H, max_lips, use_count_buf]
+    domain_water: [f32; 4], // [origin_x, origin_z, dx_m, water_level_y]
+    physics: [f32; 4],      // [gravity, dt, strength, 1.0]
+    bounds_p: [f32; 4],     // [max_velocity, wet_depth_threshold, 0, 0]
+}
+
+const _: () = assert!(std::mem::size_of::<FluxLipPlungeUniforms>() == 64);
+
+const FLUX_LIP_PLUNGE_WGSL: &str = r#"
+struct FluxLipPlungeUniforms {
+    dims: vec4<u32>,
+    domain_water: vec4<f32>,
+    physics: vec4<f32>,
+    bounds_p: vec4<f32>,
+};
+
+struct GpuLipSegment {
+    pos_q: vec4<f32>,
+    vel_tau: vec4<f32>,
+    outward_meta: vec4<f32>,
+};
+
+struct FluxCell {
+    terrain_height: f32,
+    water_depth: f32,
+    vel_x: f32,
+    vel_z: f32,
+    foam_density: f32,
+    wetness_mask: f32,
+    obstacle_mask: f32,
+    breaking_crest: f32,
+};
+
+struct PlungeImpact {
+    pos_rad: vec4<f32>,  // [gx_f, gz_f, r_cells, dh_peak_m]
+    mom_foam: vec4<f32>, // [out_x, out_z, dv_peak_mps, dfoam_peak]
+};
+
+@group(0) @binding(0) var<uniform> u: FluxLipPlungeUniforms;
+@group(0) @binding(1) var<storage, read> lips: array<GpuLipSegment>;
+@group(0) @binding(2) var<storage, read> lip_count_buf: array<u32>;
+@group(0) @binding(3) var<storage, read_write> cells_rw: array<FluxCell>;
+
+var<workgroup> wg_impacts: array<PlungeImpact, 64>;
+var<workgroup> wg_count: atomic<u32>;
+var<workgroup> wg_batch_valid: atomic<u32>;
+
+@compute @workgroup_size(16, 4, 1)
+fn cs_lip_plunge_couple(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let w = u.dims.x;
+    let h = u.dims.y;
+    let use_count = (u.dims.w & 1u) != 0u;
+    let lip_limit = min(u.dims.z, arrayLength(&lips));
+    let active_limit = select(
+        lip_limit,
+        min(lip_limit, lip_count_buf[0]),
+        use_count && arrayLength(&lip_count_buf) > 0u
+    );
+    let dt = max(u.physics.y, 0.0);
+    let strength = max(u.physics.z, 0.0);
+    if (active_limit == 0u || dt <= 0.0 || strength <= 0.0) {
+        return;
+    }
+
+    let dx_m = max(u.domain_water.z, 1e-4);
+    let g = max(u.physics.x, 0.1);
+    let inv_dx = 1.0 / dx_m;
+    let in_bounds = gid.x < w && gid.y < h;
+    let gx_f_cell = f32(gid.x);
+    let gz_f_cell = f32(gid.y);
+    let tile_x0 = f32(wid.x * 16u);
+    let tile_z0 = f32(wid.y * 4u);
+    let tile_x1 = tile_x0 + 15.0;
+    let tile_z1 = tile_z0 + 3.0;
+
+    var dh_acc = 0.0;
+    var du_acc = 0.0;
+    var dv_acc = 0.0;
+    var dfoam_acc = 0.0;
+
+    var base = 0u;
+    loop {
+        if (base >= active_limit) {
+            break;
+        }
+        if (lidx == 0u) {
+            atomicStore(&wg_count, 0u);
+            atomicStore(&wg_batch_valid, 0u);
+        }
+        workgroupBarrier();
+
+        if (lidx < 64u) {
+            let k = base + lidx;
+            if (k < active_limit) {
+                let seg = lips[k];
+                let q_flux = seg.pos_q.w;
+                let tau = seg.vel_tau.w;
+                if (q_flux > 0.0 && tau > 0.0) {
+                    if (!use_count) {
+                        atomicStore(&wg_batch_valid, 1u);
+                    }
+                    let imp_x = seg.pos_q.x + seg.vel_tau.x * tau;
+                    let imp_z = seg.pos_q.z + seg.vel_tau.z * tau;
+                    let gx_f = (imp_x - u.domain_water.x) * inv_dx - 0.5;
+                    let gz_f = (imp_z - u.domain_water.y) * inv_dx - 0.5;
+                    if (gx_f >= tile_x0 - 6.0 && gx_f <= tile_x1 + 6.0
+                        && gz_f >= tile_z0 - 6.0 && gz_f <= tile_z1 + 6.0) {
+                        let impact_y = seg.pos_q.y + seg.vel_tau.y * tau - 0.5 * g * tau * tau;
+                        let drop_h = max(seg.pos_q.y - impact_y, 0.0);
+                        let seg_w = max(seg.outward_meta.z, dx_m);
+                        let crest_h = max(seg.outward_meta.w, 0.01);
+                        let radius_m = clamp(
+                            1.5 * dx_m + 0.12 * sqrt(drop_h * crest_h) + 0.5 * seg_w,
+                            1.5 * dx_m,
+                            6.0 * dx_m
+                        );
+                        let r = radius_m * inv_dx;
+                        if (gx_f >= tile_x0 - r && gx_f <= tile_x1 + r
+                            && gz_f >= tile_z0 - r && gz_f <= tile_z1 + r) {
+                            let v0_sq = dot(seg.vel_tau.xyz, seg.vel_tau.xyz);
+                            let v_imp = sqrt(v0_sq + 2.0 * g * drop_h);
+                            let q_total = q_flux * seg_w;
+                            let d_vol = q_total * dt * strength;
+                            let cell_area = dx_m * dx_m;
+                            let eff_area = max((3.14159265 / 6.0) * radius_m * radius_m, cell_area);
+                            let dh_peak_m = d_vol / eff_area;
+                            let ke_norm = clamp((v_imp * v_imp) / (2.0 * g * 8.0), 0.15, 2.5);
+                            let dv_peak_mps = min(v_imp, 14.0) * clamp(dt * 2.5 * strength * (1.0 + q_flux * 0.5), 0.01, 0.65);
+                            let dfoam_peak = clamp(ke_norm * (0.35 + 0.65 * clamp(q_flux, 0.0, 2.0)) * dt * 12.0 * strength, 0.0, 1.0);
+                            let out_len = length(seg.outward_meta.xy);
+                            let out_grid = select(vec2<f32>(1.0, 0.0), seg.outward_meta.xy / out_len, out_len > 1e-5);
+                            let slot = atomicAdd(&wg_count, 1u);
+                            wg_impacts[slot] = PlungeImpact(
+                                vec4<f32>(gx_f, gz_f, r, dh_peak_m),
+                                vec4<f32>(out_grid.x * dv_peak_mps, out_grid.y * dv_peak_mps, dv_peak_mps, dfoam_peak),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        workgroupBarrier();
+
+        let hit_count = atomicLoad(&wg_count);
+        if (in_bounds && hit_count > 0u) {
+            for (var j = 0u; j < hit_count; j = j + 1u) {
+                let imp = wg_impacts[j];
+                let dx_c = gx_f_cell - imp.pos_rad.x;
+                let dz_c = gz_f_cell - imp.pos_rad.y;
+                let r = imp.pos_rad.z;
+                let d2 = dx_c * dx_c + dz_c * dz_c;
+                if (d2 <= r * r) {
+                    let dist = sqrt(d2);
+                    let t = 1.0 - dist / max(r, 1e-4);
+                    let w_k = t * t;
+                    dh_acc = dh_acc + imp.pos_rad.w * w_k;
+                    if (dist > 0.1) {
+                        let dv_w = (imp.mom_foam.z * w_k) / dist;
+                        du_acc = du_acc + dx_c * dv_w;
+                        dv_acc = dv_acc + dz_c * dv_w;
+                    } else {
+                        du_acc = du_acc + imp.mom_foam.x * w_k;
+                        dv_acc = dv_acc + imp.mom_foam.y * w_k;
+                    }
+                    dfoam_acc = dfoam_acc + imp.mom_foam.w * w_k;
+                }
+            }
+        }
+
+        if (!use_count && atomicLoad(&wg_batch_valid) == 0u) {
+            break;
+        }
+        base = base + 64u;
+    }
+
+    if (in_bounds && (dh_acc > 0.0 || dfoam_acc > 0.0 || du_acc != 0.0 || dv_acc != 0.0)) {
+        let ic = gid.y * w + gid.x;
+        var c = cells_rw[ic];
+        if (c.obstacle_mask < 0.5) {
+            let v_lim = u.bounds_p.x;
+            let wet_thresh = u.bounds_p.y;
+            c.water_depth = max(c.water_depth + dh_acc, 0.0);
+            c.vel_x = clamp(c.vel_x + du_acc, -v_lim, v_lim);
+            c.vel_z = clamp(c.vel_z + dv_acc, -v_lim, v_lim);
+            c.foam_density = clamp(c.foam_density + dfoam_acc, 0.0, 1.0);
+            if (c.water_depth > wet_thresh) {
+                c.wetness_mask = 1.0;
+            }
+            c.breaking_crest = max(c.breaking_crest, clamp(dfoam_acc * 1.2, 0.0, 1.0));
+            cells_rw[ic] = c;
+        }
+    }
+}
+"#;
+
+#[derive(Debug)]
+struct FluxLipPlungeCoupleState {
+    uniform_buf: wgpu::Buffer,
+    last_uniform_bytes: Option<[u8; 64]>,
+    dummy_count_buf: wgpu::Buffer,
+    bgl: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+    cell_buffers: [wgpu::Buffer; 2],
+    bg_cache: Vec<(wgpu::Buffer, wgpu::Buffer, [wgpu::BindGroup; 2])>,
+}
+
+impl FluxLipPlungeCoupleState {
+    fn new(device: &wgpu::Device, _width: u32, _height: u32, cell_buffers: &[wgpu::Buffer; 2]) -> Self {
+        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("flux_lip_plunge_uniforms"),
+            contents: bytemuck::bytes_of(&FluxLipPlungeUniforms::zeroed()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let dummy_count = [u32::MAX, 0, 0, 0];
+        let dummy_count_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("flux_lip_plunge_dummy_count"),
+            contents: bytemuck::cast_slice(&dummy_count),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
+        let sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("flux_lip_plunge_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(FLUX_LIP_PLUNGE_WGSL.into()),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("flux_lip_plunge_bgl"),
+            entries: &[
+                bgl_uniform(0),
+                bgl_storage(1, true),
+                bgl_storage(2, true),
+                bgl_storage(3, false),
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("flux_lip_plunge_pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("flux_cs_lip_plunge_couple"),
+            layout: Some(&pl),
+            module: &sm,
+            entry_point: Some("cs_lip_plunge_couple"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
+            },
+            cache: None,
+        });
+
+        Self {
+            uniform_buf,
+            last_uniform_bytes: None,
+            dummy_count_buf,
+            bgl,
+            pipeline,
+            cell_buffers: cell_buffers.clone(),
+            bg_cache: Vec::with_capacity(4),
+        }
+    }
+
+    fn allocated_vram_bytes(&self) -> usize {
+        (self.uniform_buf.size() + self.dummy_count_buf.size()) as usize
+    }
+
+    fn cached_bgs<'a>(
+        cache: &'a mut Vec<(wgpu::Buffer, wgpu::Buffer, [wgpu::BindGroup; 2])>,
+        bgl: &wgpu::BindGroupLayout,
+        uniform_buf: &wgpu::Buffer,
+        cell_buffers: &[wgpu::Buffer; 2],
+        device: &wgpu::Device,
+        lip_buffer: &wgpu::Buffer,
+        count_buf: &wgpu::Buffer,
+    ) -> &'a [wgpu::BindGroup; 2] {
+        if let Some(pos) = cache
+            .iter()
+            .position(|(lb, cb, _)| lb == lip_buffer && cb == count_buf)
+        {
+            return &cache[pos].2;
+        }
+        let make_bg = |buf: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("flux_lip_plunge_bg"),
+                layout: bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: lip_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: count_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: buf.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+        let bgs = [make_bg(&cell_buffers[0]), make_bg(&cell_buffers[1])];
+        if cache.len() >= 8 {
+            cache.remove(0);
+        }
+        cache.push((lip_buffer.clone(), count_buf.clone(), bgs));
+        &cache.last().expect("pushed").2
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        cfg: &FluidFluxGpuConfig,
+        active_index: usize,
+        domain_origin_xz: [f32; 2],
+        water_level_y: f32,
+        lip_buffer: &wgpu::Buffer,
+        lip_count_buffer: Option<&wgpu::Buffer>,
+        max_lips: u32,
+        dt: f32,
+        strength: f32,
+    ) {
+        let (w, h) = cfg.sanitized_dims();
+        let dx_m = cfg.cell_size.max(0.05);
+        let u = FluxLipPlungeUniforms {
+            dims: [w, h, max_lips, u32::from(lip_count_buffer.is_some())],
+            domain_water: [domain_origin_xz[0], domain_origin_xz[1], dx_m, water_level_y],
+            physics: [cfg.gravity.max(0.01), dt, strength, 1.0],
+            bounds_p: [
+                cfg.max_velocity.max(0.1),
+                cfg.wet_depth_threshold.max(1e-5),
+                0.0,
+                0.0,
+            ],
+        };
+        let u_bytes: [u8; 64] = *bytemuck::from_bytes(bytemuck::bytes_of(&u));
+        if self.last_uniform_bytes.as_ref() != Some(&u_bytes) {
+            queue.write_buffer(&self.uniform_buf, 0, &u_bytes);
+            self.last_uniform_bytes = Some(u_bytes);
+        }
+
+        let count_buf = lip_count_buffer.unwrap_or(&self.dummy_count_buf).clone();
+        let bgs = Self::cached_bgs(
+            &mut self.bg_cache,
+            &self.bgl,
+            &self.uniform_buf,
+            &self.cell_buffers,
+            device,
+            lip_buffer,
+            &count_buf,
+        );
+        let gx = w.max(1).div_ceil(16);
+        let gy = h.max(1).div_ceil(4);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("flux_lip_plunge_couple_pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &bgs[active_index], &[]);
+        pass.dispatch_workgroups(gx, gy, 1);
     }
 }
 
@@ -4792,8 +5321,8 @@ mod tests {
             let before = solver.readback_cells(device, queue).expect("before readback");
             let vol_before = before.total_volume();
 
-            // Warmup then time 24 steps (~0.36 s) on Metal so wave propagates well past splash radius
-            solver.step_substeps(device, queue, 0.015, 4);
+            // Warmup Metal GPU P-state (~10 ms) before timing 24 steps so wave propagates well past splash radius
+            solver.step_substeps(device, queue, 0.015, 24);
             device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
             let t0 = Instant::now();
             solver.step_substeps(device, queue, 0.015, 24);
@@ -5082,6 +5611,181 @@ mod tests {
         assert!(
             max_wave_y > 0.40 && max_wave_foam > 0.40,
             "GPU coastal wave evaluation must produce breaking crests and shoreline wash foam"
+        );
+    }
+
+    #[test]
+    fn live_metal_fluid_flux_lip_plunge_couple_drives_pool_under_50us() {
+        use crate::lip_extractor::{FluidLipExtractorConfig, FluidLipExtractorGpu};
+
+        let _gpu_guard = METAL_GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let device_wrap = WgpuRenderDevice::new_or_fallback();
+        let Some((device, queue)) = device_wrap.device().zip(device_wrap.queue()) else {
+            if cfg!(target_os = "macos") {
+                panic!("macOS Metal adapter must execute FluidFluxGpu lip plunge couple test");
+            }
+            return;
+        };
+
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let cfg = FluidFluxGpuConfig {
+            width: 128,
+            height: 64,
+            cell_size: 0.5,
+            ..FluidFluxGpuConfig::default()
+        };
+        let mut init_cells = vec![GpuFluxCell::default(); cfg.cell_count()];
+        for z in 0..cfg.height {
+            for x in 0..cfg.width {
+                let idx = (z * cfg.width + x) as usize;
+                let bed = if x <= 24 {
+                    14.0
+                } else if x <= 28 {
+                    let t = (x - 24) as f32 / 4.0;
+                    14.0 * (1.0 - t) - 2.0 * t
+                } else {
+                    -2.0
+                };
+                let (depth, vx) = if x <= 26 && (20..44).contains(&z) {
+                    (0.36, 3.2)
+                } else if x >= 30 {
+                    (2.0, 0.0) // calm plunge pool at water_level_y = 0.0 m
+                } else {
+                    (0.0, 0.0)
+                };
+                init_cells[idx] = GpuFluxCell {
+                    terrain_height: bed,
+                    water_depth: depth,
+                    vel_x: vx,
+                    ..GpuFluxCell::default()
+                };
+            }
+        }
+
+        let mut solver = FluidFluxGpu::new(device, cfg, Some(&init_cells));
+        let lip_cfg = FluidLipExtractorConfig {
+            grid_w: cfg.width,
+            grid_h: cfg.height,
+            domain_origin_xz: [0.0, 0.0],
+            cell_size_m: cfg.cell_size,
+            water_level_y: 0.0,
+            ..FluidLipExtractorConfig::default()
+        };
+        let mut extractor = FluidLipExtractorGpu::new(device, lip_cfg);
+
+        // Extract GPU GpuLipSegments with ZERO CPU readback and warm up cached BindGroups
+        {
+            let mut enc = device.create_command_encoder(&Default::default());
+            extractor.extract_from_flux_cells_buffer(
+                device,
+                queue,
+                &mut enc,
+                solver.active_cell_buffer(),
+            );
+            solver.encode_lip_plunge_couple(
+                device,
+                queue,
+                &mut enc,
+                extractor.segments_buffer(),
+                extractor.config().max_segments,
+                1.0 / 60.0,
+                1.0,
+            );
+            queue.submit(Some(enc.finish()));
+        }
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("warmup poll");
+
+        // Reset cells cleanly & execute 1 coupled plunge pass
+        solver.upload_cells(queue, &init_cells);
+        {
+            let mut enc = device.create_command_encoder(&Default::default());
+            solver.encode_lip_plunge_couple(
+                device,
+                queue,
+                &mut enc,
+                extractor.segments_buffer(),
+                extractor.config().max_segments,
+                1.0 / 60.0,
+                1.0,
+            );
+            queue.submit(Some(enc.finish()));
+        }
+        let after = solver.readback_cells(device, queue).expect("after readback");
+
+        let mut max_dh = 0.0_f32;
+        let mut max_foam = 0.0_f32;
+        let mut max_outward_right = 0.0_f32;
+        let mut max_outward_left = 0.0_f32;
+        let mut max_lateral_pos = 0.0_f32;
+        let mut max_lateral_neg = 0.0_f32;
+        for z in 16..48_u32 {
+            for x in 30..48_u32 {
+                let c = after.cell(x, z);
+                max_dh = max_dh.max(c.water_depth - 2.0);
+                max_foam = max_foam.max(c.foam_density);
+                if x >= 36 {
+                    max_outward_right = max_outward_right.max(c.vel_x);
+                } else if x <= 34 {
+                    max_outward_left = max_outward_left.max(-c.vel_x);
+                }
+                if z >= 45 {
+                    max_lateral_pos = max_lateral_pos.max(c.vel_z);
+                } else if z <= 19 {
+                    max_lateral_neg = max_lateral_neg.max(-c.vel_z);
+                }
+            }
+        }
+
+        // Warm up Metal GPU clock cleanly after readback, then measure 50 live per-frame coupled dispatches
+        for _ in 0..16 {
+            let mut enc = device.create_command_encoder(&Default::default());
+            solver.encode_lip_plunge_couple_with_count(
+                device,
+                queue,
+                &mut enc,
+                extractor.segments_buffer(),
+                Some(extractor.segment_count_buffer()),
+                extractor.config().max_segments,
+                1.0 / 60.0,
+                1.0,
+            );
+            queue.submit(Some(enc.finish()));
+        }
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("couple warmup poll");
+
+        let runs = 50_u32;
+        let t0 = Instant::now();
+        for _ in 0..runs {
+            let mut enc = device.create_command_encoder(&Default::default());
+            solver.encode_lip_plunge_couple_with_count(
+                device,
+                queue,
+                &mut enc,
+                extractor.segments_buffer(),
+                Some(extractor.segment_count_buffer()),
+                extractor.config().max_segments,
+                1.0 / 60.0,
+                1.0,
+            );
+            queue.submit(Some(enc.finish()));
+        }
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("couple poll");
+        let ms_per_couple = (t0.elapsed().as_secs_f64() * 1000.0) / f64::from(runs);
+
+        let err = pollster::block_on(scope.pop());
+        assert!(err.is_none(), "Metal validation error: {err:?}");
+        println!(
+            "FluidFluxGpu lip plunge couple Metal: {ms_per_couple:.4} ms/dispatch | max_dh={max_dh:.4} m | max_foam={max_foam:.3} | radial_v=(+{max_outward_right:.3}, -{max_outward_left:.3}, +z={max_lateral_pos:.3}, -z={max_lateral_neg:.3})"
+        );
+        assert!(max_dh > 0.0005, "plunge pool water depth must rise (dh={max_dh})");
+        assert!(
+            max_outward_right > 0.02 && max_outward_left > 0.02 && max_lateral_pos > 0.01 && max_lateral_neg > 0.01,
+            "plunge impact must drive outward radial velocity: r={max_outward_right}, l={max_outward_left}, +z={max_lateral_pos}, -z={max_lateral_neg}"
+        );
+        assert!(max_foam > 0.05, "plunge impact must inject kinetic boil foam (foam={max_foam})");
+        assert!(
+            ms_per_couple < 0.05,
+            "FluidFluxGpu lip plunge couple must run in < 0.05 ms, got {ms_per_couple:.4} ms"
         );
     }
 }
