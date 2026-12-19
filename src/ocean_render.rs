@@ -1540,7 +1540,9 @@ fn eval_ocean_fragment_hdr(fin: OceanVsOut) -> vec4<f32> {
     // Smooth Rayleigh/Mie aerial perspective horizon fade (16 m -> 50 km)
     let view_ray = normalize(fin.world_pos - u.cam_pos_sea_level.xyz);
     let horizon_ray = normalize(vec3<f32>(view_ray.x, max(view_ray.y, 0.0002), view_ray.z));
-    let horizon_sky = eval_ocean_sky(horizon_ray, sun_dir, sun_color);
+    // aerial perspective is the air between the eye and the water: the sun that lights it is not
+    // occluded by whatever shadows the surface (keeps fogged pixels converging to the sky)
+    let horizon_sky = eval_ocean_sky(horizon_ray, sun_dir, u.sun_color_sss.xyz);
 
     let horizon_m = max(u.sky_horizon_dist.w, 100.0);
     let exp_fog = 1.0 - exp(-view_dist * max(u.sky_zenith_haze.w, 0.0));
