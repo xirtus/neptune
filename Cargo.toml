@@ -32,6 +32,9 @@ serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"
 pollster = "1.0.1"
 
+[dev-dependencies]
+naga = { version = "30.0.2", features = ["wgsl-in"] }
+
 [lints.rust]
 unsafe_code = "deny"
 
