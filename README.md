@@ -81,6 +81,29 @@ let audio = world.latest_acoustics(gpu.device()); // non-blocking 64-byte audio 
 | `acoustics` | `ocean` + `waterfall` + `NeptuneAcousticRing` (64-byte async telemetry) |
 | `world` | All modules + `NeptuneWorld` presets |
 
+### Ray-Traced Ocean Shadows & Reflections (optional, `wgpu_ray_query`)
+
+On GPUs with hardware ray queries (RTX via Vulkan/DX12, and any adapter that reports
+`EXPERIMENTAL_RAY_QUERY`), the host can hand `InfiniteOceanRenderer` its opaque scene TLAS:
+
+- **Scene shadows on the water:** cliffs, piers and rocks shade the sun glint, glitter, crest SSS and diffuse sun (soft penumbra from the sun's angular radius, fixed sample pattern so it never crawls). The raster path has no scene shadows.
+- **Hybrid reflections:** where `reflect_bank` SSR misses (off-screen, disoccluded, past 140 m), a reflection ray finds the real geometry. On-screen hits reuse the scene colour; off-screen hits use a per-instance albedo palette (`TlasInstance::custom_data`), sky ambient, a second sun ray and aerial haze.
+
+```rust
+use neptune::{InfiniteOceanRenderer, OceanRayTracedScene, OceanRayTracingConfig};
+
+// Device opened by the host with Features::EXPERIMENTAL_RAY_QUERY (+ ExperimentalFeatures::enabled()).
+if InfiniteOceanRenderer::supports_ray_tracing(&device) {
+    ocean_renderer.bind_ray_traced_scene(
+        &device, &queue,
+        Some(OceanRayTracedScene { tlas: &scene_tlas, instance_albedo: &palette }),
+        OceanRayTracingConfig::default(),
+    )?;
+}
+```
+
+Without a bound TLAS the renderer uses the unchanged raster pipelines. Idea credit: Gelatin-native's portable `wgpu_ray_query` hybrid SSR + RT passes (MIT); the implementation is Neptune's own.
+
 ### Running Examples & Tests
 
 ```bash

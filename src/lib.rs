@@ -39,6 +39,8 @@ pub mod ocean;
 #[cfg(feature = "ocean")]
 pub mod ocean_render;
 #[cfg(feature = "ocean")]
+pub mod ocean_rt;
+#[cfg(feature = "ocean")]
 pub mod shorebreak;
 #[cfg(feature = "particles")]
 pub mod particles;
@@ -149,6 +151,8 @@ pub use lip_extractor::{
 pub use ocean::{IfftOceanConfig, IfftOceanGpu};
 #[cfg(feature = "ocean")]
 pub use ocean_render::{InfiniteOceanCamera, InfiniteOceanConfig, InfiniteOceanRenderer};
+#[cfg(feature = "ocean")]
+pub use ocean_rt::{OceanRayTracedScene, OceanRayTracingConfig};
 #[cfg(feature = "ocean")]
 pub use shorebreak::{
     BathymetrySample, BreakerTypeKind, GpuBreakerSegment, IrribarrenProfile, ShorebreakCamera,

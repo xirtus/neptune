@@ -29,6 +29,7 @@ use wgpu::util::DeviceExt;
 
 use crate::error::NeptuneError;
 use crate::ocean::{solonenko_mobley_jerlov_1c_mu, IfftOceanGpu};
+use crate::ocean_rt::{GpuOceanRtParams, OceanRayTracedScene, OceanRayTracingConfig};
 #[cfg(feature = "swe")]
 use crate::swe::CoastlineCurlGpu;
 
@@ -583,6 +584,12 @@ fn cs_ocean_cdlod_cull(@builtin(local_invocation_index) lid: u32) {
 }
 "#;
 
+/// Raster ocean WGSL source (tests use it to build the ray-query variant).
+#[cfg(test)]
+pub(crate) const fn ocean_render_wgsl_source() -> &'static str {
+    OCEAN_RENDER_WGSL
+}
+
 const OCEAN_RENDER_WGSL: &str = r#"
 struct OceanUniforms {
     view_proj: mat4x4<f32>,
@@ -1104,6 +1111,26 @@ fn ocean_reflection_color(
     return max(color, vec3<f32>(0.0));
 }
 
+// @@NEPTUNE_RT_BEGIN
+// Hardware ray-query hooks. The raster-only build keeps these no-op stubs (the optimizer drops
+// them); `ocean_rt.rs` swaps this region for real `wgpu_ray_query` code when a host binds its
+// scene TLAS through `InfiniteOceanRenderer::bind_ray_traced_scene`.
+fn rt_sun_visibility(p: vec3<f32>, l: vec3<f32>) -> f32 {
+    return 1.0;
+}
+
+fn rt_reflection(
+    p: vec3<f32>,
+    ray: vec3<f32>,
+    roughness: f32,
+    sky_amb: vec3<f32>,
+    sun_dir: vec3<f32>,
+    sun_color: vec3<f32>,
+) -> OceanReflectionSample {
+    return OceanReflectionSample(vec3<f32>(0.0), 0.0);
+}
+// @@NEPTUNE_RT_END
+
 fn reflect_bank(
     p: vec3<f32>,
     ray: vec3<f32>,
@@ -1177,7 +1204,9 @@ fn eval_ocean_fragment_hdr(fin: OceanVsOut) -> vec4<f32> {
     let view_dist = max(length(to_cam), 1e-3);
     let V = to_cam / view_dist;
     let sun_dir = normalize(u.sun_dir_f0.xyz);
-    let sun_color = u.sun_color_sss.xyz;
+    // Scene shadow on the water (cliffs, piers, rocks) from the hardware ray-query hook; 1.0 when raster-only.
+    let sun_vis = rt_sun_visibility(fin.world_pos, sun_dir);
+    let sun_color = u.sun_color_sss.xyz * sun_vis;
 
     let dpx = dpdx(fin.world_pos.xz);
     let dpy = dpdy(fin.world_pos.xz);
@@ -1326,6 +1355,7 @@ fn eval_ocean_fragment_hdr(fin: OceanVsOut) -> vec4<f32> {
     var has_bed_hit = false;
     var seabed_rgb = vec3<f32>(0.0);
     var meniscus_glow = vec3<f32>(0.0);
+    var ssr_used = 0.0;
 
     let depth_dims = textureDimensions(scene_depth_tex, 0);
     let color_dims = textureDimensions(scene_color_tex, 0);
@@ -1451,6 +1481,7 @@ fn eval_ocean_fragment_hdr(fin: OceanVsOut) -> vec4<f32> {
                 let ssr_dist_fade = 1.0 - smoothstep(95.0, 140.0, view_dist);
                 let ssr_w = bank_hit.weight * 0.78 * ssr_dist_fade * (1.0 - foam_clamped * 0.85);
                 refl_color = mix(refl_color, bank_hit.color, ssr_w);
+                ssr_used = clamp(ssr_w, 0.0, 1.0);
             }
         }
 
@@ -1459,6 +1490,19 @@ fn eval_ocean_fragment_hdr(fin: OceanVsOut) -> vec4<f32> {
             * (1.0 - smoothstep(0.015, 0.075, gap_m));
         meniscus_glow = (refl_color * 0.45 + sun_color * 0.12) * meniscus * foam_clear;
     }
+
+    // Hybrid reflection (Gelatin-native idea): keep the screen-space hit where it was confident and
+    // trace a hardware ray where it missed, so off-screen cliffs no longer turn into bright sky.
+    let rt_quiet_n = normalize(vec3<f32>(-slope_sum.x * 0.56, 1.0, -slope_sum.y * 0.56));
+    let rt_refl = rt_reflection(
+        fin.world_pos,
+        reflect(-V, rt_quiet_n),
+        roughness,
+        sky_amb,
+        sun_dir,
+        u.sun_color_sss.xyz,
+    );
+    refl_color = mix(refl_color, rt_refl.color, rt_refl.weight * (1.0 - ssr_used) * (1.0 - foam_clamped * 0.85));
 
     let sun_spec = ggx_spec + sun_glitter * (0.35 + 0.65 * shore_depth_blend);
     var ocean_rgb = mix(water_body, refl_color, fresnel_eff) + sun_spec + meniscus_glow;
@@ -1613,6 +1657,20 @@ struct OceanBgCache {
     pack_entries: Vec<PackBgEntry>,
 }
 
+/// Ray-query ocean pipelines and the host scene bound to them (see [`crate::ocean_rt`]).
+#[derive(Debug)]
+struct OceanRtState {
+    bgl: wgpu::BindGroupLayout,
+    pipeline_depth: Option<wgpu::RenderPipeline>,
+    pipeline_nodepth: wgpu::RenderPipeline,
+    mv_pipeline_depth: Option<wgpu::RenderPipeline>,
+    mv_pipeline_nodepth: wgpu::RenderPipeline,
+    params_buf: wgpu::Buffer,
+    palette_len: u32,
+    config: OceanRayTracingConfig,
+    bind_group: Option<wgpu::BindGroup>,
+}
+
 /// Hardware `wgpu 30` GPU frustum-culled CDLOD / geometry-clipmap infinite ocean renderer.
 #[derive(Debug)]
 pub struct InfiniteOceanRenderer {
@@ -1658,6 +1716,7 @@ pub struct InfiniteOceanRenderer {
     sky_mv_pipeline_depth: Option<wgpu::RenderPipeline>,
     sky_mv_pipeline_nodepth: wgpu::RenderPipeline,
     bg_cache: Mutex<OceanBgCache>,
+    rt: Option<OceanRtState>,
 }
 
 impl InfiniteOceanRenderer {
@@ -2024,75 +2083,18 @@ impl InfiniteOceanRenderer {
             immediate_size: 0,
         });
 
-        let vertex_buffers = [Some(wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<[f32; 2]>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x2,
-                offset: 0,
-                shader_location: 0,
-            }],
-        })];
-
-        let make_ocean_pipe = |label: &str,
-                               depth_fmt: Option<wgpu::TextureFormat>,
-                               with_mv: bool| {
-            let targets_no_mv = [Some(wgpu::ColorTargetState {
-                format: config.color_format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })];
-            let targets_mv = [
-                Some(wgpu::ColorTargetState {
-                    format: config.color_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                }),
-                Some(wgpu::ColorTargetState {
-                    format: config.motion_vector_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::RED | wgpu::ColorWrites::GREEN,
-                }),
-            ];
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&render_pl),
-                vertex: wgpu::VertexState {
-                    module: &render_shader,
-                    entry_point: Some("vs_ocean_cdlod"),
-                    buffers: &vertex_buffers,
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &render_shader,
-                    entry_point: Some(if with_mv {
-                        "fs_ocean_cdlod_mv"
-                    } else {
-                        "fs_ocean_cdlod"
-                    }),
-                    targets: if with_mv { &targets_mv } else { &targets_no_mv },
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                // Winding verified: indices [i00, i01, i11, i00, i11, i10] with +X right, +Z forward, +Y up
-                // yield geometric normal (0, +d^2, 0), which is CCW front-facing from above water.
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: Some(wgpu::Face::Back),
-                    ..Default::default()
-                },
-                depth_stencil: depth_fmt.map(|format| wgpu::DepthStencilState {
-                    format,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
+        let make_ocean_pipe =
+            |label: &str, depth_fmt: Option<wgpu::TextureFormat>, with_mv: bool| {
+                create_ocean_surface_pipeline(
+                    device,
+                    &config,
+                    &render_pl,
+                    &render_shader,
+                    label,
+                    depth_fmt,
+                    with_mv,
+                )
+            };
 
         let make_sky_pipe = |label: &str,
                              depth_fmt: Option<wgpu::TextureFormat>,
@@ -2211,6 +2213,7 @@ impl InfiniteOceanRenderer {
             sky_mv_pipeline_depth,
             sky_mv_pipeline_nodepth,
             bg_cache: Mutex::new(OceanBgCache::default()),
+            rt: None,
         })
     }
 
@@ -2265,6 +2268,164 @@ impl InfiniteOceanRenderer {
         self.bound_coastal_view = None;
         self.bound_coastal_meta_view = None;
         self.config.swe_shore_bounds = [0.0, 0.0, 0.0, 0.0];
+    }
+
+    /// Whether `device` was opened with [`wgpu::Features::EXPERIMENTAL_RAY_QUERY`], which
+    /// [`Self::bind_ray_traced_scene`] needs.
+    #[must_use]
+    pub fn supports_ray_tracing(device: &wgpu::Device) -> bool {
+        device
+            .features()
+            .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+    }
+
+    /// Bind (or with `None`, unbind) a host scene TLAS for hardware ray-traced scene shadows on
+    /// the water and hybrid SSR + ray-traced reflections (see [`crate::ocean_rt`]).
+    ///
+    /// The ray-query pipelines are compiled on the first call. The TLAS must already be built
+    /// (or be built in the same submission, before `encode_render`). Rebind after rebuilding
+    /// the TLAS with a different instance count or a new palette; per-frame instance transform
+    /// updates of the same TLAS need no rebind.
+    ///
+    /// # Errors
+    /// [`NeptuneError::Execution`] when the device lacks `EXPERIMENTAL_RAY_QUERY`.
+    pub fn bind_ray_traced_scene(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: Option<OceanRayTracedScene<'_>>,
+        config: OceanRayTracingConfig,
+    ) -> Result<(), NeptuneError> {
+        let Some(scene) = scene else {
+            if let Some(rt) = self.rt.as_mut() {
+                rt.bind_group = None;
+                rt.config = config;
+            }
+            return Ok(());
+        };
+        if !Self::supports_ray_tracing(device) {
+            return Err(NeptuneError::Execution(
+                "ray-traced ocean needs wgpu::Features::EXPERIMENTAL_RAY_QUERY on the device"
+                    .into(),
+            ));
+        }
+        if self.rt.is_none() {
+            self.rt = Some(self.create_rt_state(device, config)?);
+        }
+        let rt = self.rt.as_mut().expect("rt state just created");
+
+        let palette: Vec<[f32; 4]> = if scene.instance_albedo.is_empty() {
+            vec![[0.18, 0.17, 0.16, 1.0]]
+        } else {
+            scene.instance_albedo.to_vec()
+        };
+        rt.palette_len = scene.instance_albedo.len() as u32;
+        let albedo_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ocean_rt_albedo_palette"),
+            contents: bytemuck::cast_slice(&palette),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        rt.config = config;
+        queue.write_buffer(
+            &rt.params_buf,
+            0,
+            bytemuck::bytes_of(&config.to_gpu(rt.palette_len)),
+        );
+        rt.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ocean_rt_bg"),
+            layout: &rt.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::AccelerationStructure(scene.tlas),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: albedo_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: rt.params_buf.as_entire_binding(),
+                },
+            ],
+        }));
+        Ok(())
+    }
+
+    /// Change ray-tracing tuning (shadow softness, which effects run) without rebinding the TLAS.
+    pub fn set_ray_tracing_config(&mut self, queue: &wgpu::Queue, config: OceanRayTracingConfig) {
+        if let Some(rt) = self.rt.as_mut() {
+            rt.config = config;
+            queue.write_buffer(
+                &rt.params_buf,
+                0,
+                bytemuck::bytes_of(&config.to_gpu(rt.palette_len)),
+            );
+        }
+    }
+
+    /// Whether `encode_render` currently uses the ray-query pipelines.
+    #[must_use]
+    pub fn ray_traced_scene_bound(&self) -> bool {
+        self.rt.as_ref().is_some_and(|rt| rt.bind_group.is_some())
+    }
+
+    fn create_rt_state(
+        &self,
+        device: &wgpu::Device,
+        config: OceanRayTracingConfig,
+    ) -> Result<OceanRtState, NeptuneError> {
+        let src = crate::ocean_rt::ray_traced_wgsl(OCEAN_RENDER_WGSL).ok_or_else(|| {
+            NeptuneError::Execution("ocean WGSL lost its ray-query hook region".into())
+        })?;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ocean_render_rt_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(src.into()),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ocean_rt_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::AccelerationStructure {
+                        vertex_return: false,
+                    },
+                    count: None,
+                },
+                bgl_storage_entry(1, wgpu::ShaderStages::FRAGMENT, true),
+                bgl_uniform_entry(2, wgpu::ShaderStages::FRAGMENT),
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ocean_render_rt_pl"),
+            bind_group_layouts: &[Some(&self.render_bgl), Some(&bgl)],
+            immediate_size: 0,
+        });
+        let cfg = &self.config;
+        let make = |label: &str, depth: Option<wgpu::TextureFormat>, mv: bool| {
+            create_ocean_surface_pipeline(device, cfg, &layout, &module, label, depth, mv)
+        };
+        let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ocean_rt_params"),
+            contents: bytemuck::bytes_of(&GpuOceanRtParams::default()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        Ok(OceanRtState {
+            pipeline_depth: cfg
+                .depth_format
+                .map(|f| make("ocean_cdlod_rt_pipeline_depth", Some(f), false)),
+            pipeline_nodepth: make("ocean_cdlod_rt_pipeline_nodepth", None, false),
+            mv_pipeline_depth: cfg
+                .depth_format
+                .map(|f| make("ocean_cdlod_rt_mv_pipeline_depth", Some(f), true)),
+            mv_pipeline_nodepth: make("ocean_cdlod_rt_mv_pipeline_nodepth", None, true),
+            bgl,
+            params_buf,
+            palette_len: 0,
+            config,
+            bind_group: None,
+        })
     }
 
     /// Bind optional pre-ocean opaque `scene_color` (`Rgba16Float` / filterable) and `scene_depth`
@@ -2857,7 +3018,25 @@ impl InfiniteOceanRenderer {
                 .unwrap_or(&self.ocean_mv_pipeline_nodepth),
             (false, true) => &self.ocean_mv_pipeline_nodepth,
         };
-        rpass.set_pipeline(ocean_pipe);
+        let rt_bound = self
+            .rt
+            .as_ref()
+            .and_then(|rt| rt.bind_group.as_ref().map(|bg| (rt, bg)));
+        if let Some((rt, rt_bg)) = rt_bound {
+            let rt_pipe = match (use_depth, motion_vectors_view.is_some()) {
+                (true, false) => rt.pipeline_depth.as_ref().unwrap_or(&rt.pipeline_nodepth),
+                (false, false) => &rt.pipeline_nodepth,
+                (true, true) => rt
+                    .mv_pipeline_depth
+                    .as_ref()
+                    .unwrap_or(&rt.mv_pipeline_nodepth),
+                (false, true) => &rt.mv_pipeline_nodepth,
+            };
+            rpass.set_pipeline(rt_pipe);
+            rpass.set_bind_group(1, rt_bg, &[]);
+        } else {
+            rpass.set_pipeline(ocean_pipe);
+        }
         rpass.set_bind_group(0, &render_bg, &[]);
         rpass.set_vertex_buffer(0, self.tile_vertex_buf.slice(..));
         rpass.set_index_buffer(self.tile_index_buf.slice(..), wgpu::IndexFormat::Uint32);
@@ -2954,6 +3133,84 @@ impl InfiniteOceanRenderer {
             patches: all_patches[..count].to_vec(),
         })
     }
+}
+
+/// Build one CDLOD ocean surface pipeline (raster or ray-query variant share this descriptor).
+#[allow(clippy::too_many_arguments)]
+fn create_ocean_surface_pipeline(
+    device: &wgpu::Device,
+    config: &InfiniteOceanConfig,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    label: &str,
+    depth_fmt: Option<wgpu::TextureFormat>,
+    with_mv: bool,
+) -> wgpu::RenderPipeline {
+    let vertex_buffers = [Some(wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<[f32; 2]>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x2,
+            offset: 0,
+            shader_location: 0,
+        }],
+    })];
+
+    let targets_no_mv = [Some(wgpu::ColorTargetState {
+        format: config.color_format,
+        blend: None,
+        write_mask: wgpu::ColorWrites::ALL,
+    })];
+    let targets_mv = [
+        Some(wgpu::ColorTargetState {
+            format: config.color_format,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        }),
+        Some(wgpu::ColorTargetState {
+            format: config.motion_vector_format,
+            blend: None,
+            write_mask: wgpu::ColorWrites::RED | wgpu::ColorWrites::GREEN,
+        }),
+    ];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_ocean_cdlod"),
+            buffers: &vertex_buffers,
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(if with_mv {
+                "fs_ocean_cdlod_mv"
+            } else {
+                "fs_ocean_cdlod"
+            }),
+            targets: if with_mv { &targets_mv } else { &targets_no_mv },
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        // Winding verified: indices [i00, i01, i11, i00, i11, i10] with +X right, +Z forward, +Y up
+        // yield geometric normal (0, +d^2, 0), which is CCW front-facing from above water.
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: Some(wgpu::Face::Back),
+            ..Default::default()
+        },
+        depth_stencil: depth_fmt.map(|format| wgpu::DepthStencilState {
+            format,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 fn bgl_uniform_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
@@ -5157,6 +5414,310 @@ fn fs(in: Out) -> @location(0) vec4<f32> {
             max_halo_db < 0.01,
             "bend_weight must reject foreground neon-magenta rock halo across depth discontinuity: max_halo_db={max_halo_db} at ({}, {}): sand={:?}, rock={:?}",
             worst.0, worst.1, worst.2, worst.3
+        );
+    }
+
+    /// Device with `EXPERIMENTAL_RAY_QUERY`, or `None` where the adapter has no ray queries.
+    /// Neptune's library code stays `unsafe`-free; only this test opts into wgpu's experimental
+    /// feature token, exactly as a host engine would.
+    #[allow(unsafe_code)]
+    fn ray_query_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()?;
+        let feats = adapter.features();
+        if !feats.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+            return None;
+        }
+        let required = wgpu::Features::EXPERIMENTAL_RAY_QUERY
+            | (feats & (wgpu::Features::SHADER_F16 | wgpu::Features::SUBGROUP));
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("neptune_rt_test_device"),
+            required_features: required,
+            required_limits: adapter.limits(),
+            // SAFETY: test-only opt-in to wgpu's experimental ray-query API.
+            experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
+            ..Default::default()
+        }))
+        .ok()
+    }
+
+    /// Axis-aligned box as 12 opaque triangles in a BLAS, placed by `TlasInstance` transform.
+    fn build_box_tlas(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        boxes: &[([f32; 3], [f32; 3], u32)],
+    ) -> wgpu::Tlas {
+        let v: [[f32; 3]; 8] = [
+            [-1.0, -1.0, -1.0],
+            [1.0, -1.0, -1.0],
+            [1.0, 1.0, -1.0],
+            [-1.0, 1.0, -1.0],
+            [-1.0, -1.0, 1.0],
+            [1.0, -1.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [-1.0, 1.0, 1.0],
+        ];
+        let idx: [u32; 36] = [
+            0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6, 0, 4, 5, 0, 5, 1, 3, 2, 6, 3, 6, 7, 0, 3, 7, 0, 7,
+            4, 1, 5, 6, 1, 6, 2,
+        ];
+        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("rt_test_box_v"),
+            contents: bytemuck::cast_slice(&v),
+            usage: wgpu::BufferUsages::BLAS_INPUT,
+        });
+        let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("rt_test_box_i"),
+            contents: bytemuck::cast_slice(&idx),
+            usage: wgpu::BufferUsages::BLAS_INPUT,
+        });
+        let size = wgpu::BlasTriangleGeometrySizeDescriptor {
+            vertex_format: wgpu::VertexFormat::Float32x3,
+            vertex_count: 8,
+            index_format: Some(wgpu::IndexFormat::Uint32),
+            index_count: Some(36),
+            flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+        };
+        let blas = device.create_blas(
+            &wgpu::CreateBlasDescriptor {
+                label: Some("rt_test_box_blas"),
+                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+            },
+            wgpu::BlasGeometrySizeDescriptors::Triangles {
+                descriptors: vec![size.clone()],
+            },
+        );
+        let mut tlas = device.create_tlas(&wgpu::CreateTlasDescriptor {
+            label: Some("rt_test_tlas"),
+            max_instances: boxes.len() as u32,
+            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+        });
+        for (i, (c, half, custom)) in boxes.iter().enumerate() {
+            tlas[i] = Some(wgpu::TlasInstance::new(
+                &blas,
+                [
+                    half[0], 0.0, 0.0, c[0], //
+                    0.0, half[1], 0.0, c[1], //
+                    0.0, 0.0, half[2], c[2],
+                ],
+                *custom,
+                0xFF,
+            ));
+        }
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.build_acceleration_structures(
+            [&wgpu::BlasBuildEntry {
+                blas: &blas,
+                geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
+                    wgpu::BlasTriangleGeometry {
+                        size: &size,
+                        vertex_buffer: &vbuf,
+                        first_vertex: 0,
+                        vertex_stride: 12,
+                        index_buffer: Some(&ibuf),
+                        first_index: Some(0),
+                        transform_buffer: None,
+                        transform_buffer_offset: None,
+                    },
+                ]),
+            }],
+            [&tlas],
+        );
+        queue.submit(Some(enc.finish()));
+        tlas
+    }
+
+    fn rows_mean(
+        px: &[[f32; 4]],
+        w: usize,
+        y0: usize,
+        y1: usize,
+        x0: usize,
+        x1: usize,
+    ) -> [f32; 3] {
+        let mut acc = [0.0_f32; 3];
+        let mut n = 0.0_f32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = px[y * w + x];
+                acc[0] += p[0];
+                acc[1] += p[1];
+                acc[2] += p[2];
+                n += 1.0;
+            }
+        }
+        [acc[0] / n, acc[1] / n, acc[2] / n]
+    }
+
+    #[test]
+    fn ray_traced_scene_shadows_and_offscreen_reflections() {
+        let Some((device, queue)) = ray_query_device() else {
+            eprintln!("[OCEAN RT] adapter has no EXPERIMENTAL_RAY_QUERY; skipping");
+            return;
+        };
+        let (device, queue) = (&device, &queue);
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let mut ocean_cfg = IfftOceanConfig {
+            grid_size: IfftGridSize::Size128,
+            ..Default::default()
+        };
+        for c in &mut ocean_cfg.cascades {
+            c.amplitude_scale = 0.0;
+        }
+        let ocean = IfftOceanGpu::new(device, queue, ocean_cfg);
+        ocean.step_gpu(device, queue, 1.0, 1.0 / 60.0);
+
+        let (w, h) = (256u32, 256u32);
+        let (_sc, _scv, oc, ocv, _sd, _sdv, _pd, pdv) =
+            make_test_ocean_targets(device, w, h, "ocean_rt");
+        let proj = perspective_rh_wgpu(55.0_f32.to_radians(), 1.0, 0.2, 5000.0);
+        let wu = w as usize;
+
+        // Scene A: a sea wall at z = -30 (custom_data 0, grey) that shades the water towards the
+        // camera when the sun sits behind it. Scene B: a red overhang far ahead (custom_data 1)
+        // that stays above the second camera's frustum, so screen-space reflection can't see it.
+        let tlas_a = build_box_tlas(device, queue, &[([0.0, 7.5, -31.0], [30.0, 7.5, 1.0], 0)]);
+        let tlas_b = build_box_tlas(
+            device,
+            queue,
+            &[([0.0, 102.0, -70.0], [200.0, 98.0, 8.0], 1)],
+        );
+        let palette = [[0.5, 0.5, 0.5, 1.0], [0.85, 0.06, 0.04, 1.0]];
+
+        let render = |renderer: &InfiniteOceanRenderer, cam: &InfiniteOceanCamera| {
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.encode_render(device, queue, &mut enc, &ocean, cam, &ocv, Some(&pdv));
+            queue.submit(Some(enc.finish()));
+            readback_rgba16f_tex(device, queue, &oc, w, h)
+        };
+
+        // --- Part A: shadows. Sun low behind the wall (towards -Z), camera looking at it. ---
+        let cfg = InfiniteOceanConfig {
+            sun_dir: Vec3::new(0.0, 0.5, -0.866).normalize().to_array(),
+            aerial_haze_density: 0.0,
+            render_sky_backdrop: true,
+            clear_color_on_render: true,
+            clear_depth_on_render: true,
+            ..Default::default()
+        };
+        let mut renderer = InfiniteOceanRenderer::new(device, cfg).expect("init RT renderer");
+        let cam_pos = Vec3::new(0.0, 6.0, 20.0);
+        let cam = InfiniteOceanCamera::from_view_proj(
+            look_at_rh(cam_pos, Vec3::new(0.0, 0.0, -10.0), Vec3::Y),
+            proj,
+            cam_pos.to_array(),
+            1.0,
+        );
+        let raster = render(&renderer, &cam);
+
+        // RT pipelines with both effects off must match the raster pipeline exactly.
+        let off = crate::OceanRayTracingConfig {
+            shadows: false,
+            reflections: false,
+            ..Default::default()
+        };
+        renderer
+            .bind_ray_traced_scene(
+                device,
+                queue,
+                Some(crate::OceanRayTracedScene {
+                    tlas: &tlas_a,
+                    instance_albedo: &palette,
+                }),
+                off,
+            )
+            .expect("bind RT scene");
+        assert!(renderer.ray_traced_scene_bound());
+        let rt_off = render(&renderer, &cam);
+        let max_off_diff = raster
+            .iter()
+            .zip(&rt_off)
+            .map(|(a, b)| (0..3).map(|i| (a[i] - b[i]).abs()).fold(0.0_f32, f32::max))
+            .fold(0.0_f32, f32::max);
+
+        renderer.set_ray_tracing_config(
+            queue,
+            crate::OceanRayTracingConfig {
+                reflections: false,
+                ..Default::default()
+            },
+        );
+        let shadowed = render(&renderer, &cam);
+        // Water just in front of the wall (z ~ -27..-6) vs near water (z > 0) outside the shadow.
+        let sh_raster = rows_mean(&raster, wu, 112, 136, 100, 156);
+        let sh_rt = rows_mean(&shadowed, wu, 112, 136, 100, 156);
+        let near_raster = rows_mean(&raster, wu, 175, 250, 100, 156);
+        let near_rt = rows_mean(&shadowed, wu, 175, 250, 100, 156);
+        let lum = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        let shade_ratio = lum(sh_rt) / lum(sh_raster).max(1e-6);
+        let near_ratio = lum(near_rt) / lum(near_raster).max(1e-6);
+
+        // --- Part B: reflections of geometry above the frustum (screen-space can't see it). ---
+        renderer
+            .bind_ray_traced_scene(
+                device,
+                queue,
+                Some(crate::OceanRayTracedScene {
+                    tlas: &tlas_b,
+                    instance_albedo: &palette,
+                }),
+                crate::OceanRayTracingConfig {
+                    shadows: false,
+                    ..Default::default()
+                },
+            )
+            .expect("rebind RT scene B");
+        renderer.set_config(InfiniteOceanConfig {
+            sun_dir: Vec3::new(0.6, 0.7, 0.4).normalize().to_array(),
+            ..cfg
+        });
+        let cam2_pos = Vec3::new(0.0, 3.0, 0.0);
+        let cam2 = InfiniteOceanCamera::from_view_proj(
+            look_at_rh(cam2_pos, Vec3::new(0.0, 0.0, -4.0), Vec3::Y),
+            proj,
+            cam2_pos.to_array(),
+            1.0,
+        );
+        let refl_rt = render(&renderer, &cam2);
+        renderer
+            .bind_ray_traced_scene(device, queue, None, crate::OceanRayTracingConfig::default())
+            .expect("unbind RT scene");
+        assert!(!renderer.ray_traced_scene_bound());
+        let refl_raster = render(&renderer, &cam2);
+        // Camera pitched 37 deg down: the frustum top is below the horizon, so the overhang
+        // (bottom 4 m up at z = -62) is off-screen, yet every grazing mirror ray hits it.
+        let r_raster = rows_mean(&refl_raster, wu, 0, 48, 64, 192);
+        let r_rt = rows_mean(&refl_rt, wu, 0, 48, 64, 192);
+
+        let err = pollster::block_on(scope.pop());
+        assert!(err.is_none(), "validation error: {err:?}");
+        eprintln!(
+            "[OCEAN RT] rt_off_max_diff={max_off_diff:.6} | shadow lum ratio={shade_ratio:.3} near ratio={near_ratio:.3} \
+             | refl raster={r_raster:?} rt={r_rt:?}"
+        );
+        assert!(
+            max_off_diff < 1e-3,
+            "RT pipeline with effects off must equal raster output, max diff {max_off_diff}"
+        );
+        assert!(
+            shade_ratio < 0.7,
+            "water behind the sea wall must darken in its ray-traced shadow: {sh_raster:?} -> {sh_rt:?}"
+        );
+        assert!(
+            (near_ratio - 1.0).abs() < 0.03,
+            "sunlit near water must stay unchanged: {near_raster:?} -> {near_rt:?}"
+        );
+        assert!(
+            r_rt[2] < r_raster[2] * 0.85
+                && (r_rt[0] - r_rt[2]) > (r_raster[0] - r_raster[2]) + 0.01,
+            "water must reflect the off-screen red overhang instead of blue sky: raster={r_raster:?} rt={r_rt:?}"
         );
     }
 }
