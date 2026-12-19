@@ -498,6 +498,27 @@ impl RiverFlowSegment {
         }
     }
 
+    /// Continuous end-to-start reaches share horizontal and vertical endpoints.
+    /// A level break at the same XZ coordinate is a fall, not a joint.
+    fn joins(&self, other: &Self) -> bool {
+        const JOINT_TOLERANCE_M: f32 = 0.001;
+        let matches = |end: [f32; 2], end_y: f32, start: [f32; 2], start_y: f32| {
+            (end[0] - start[0]).hypot(end[1] - start[1]) <= JOINT_TOLERANCE_M
+                && (end_y - start_y).abs() <= JOINT_TOLERANCE_M
+        };
+        matches(
+            self.end_xz,
+            self.end_surface_y,
+            other.start_xz,
+            other.start_surface_y,
+        ) || matches(
+            other.end_xz,
+            other.end_surface_y,
+            self.start_xz,
+            self.start_surface_y,
+        )
+    }
+
     /// Evaluate the river channel at `world_xz` and `time_secs`.
     ///
     /// Returns `None` if `(x, z)` lies completely outside the segment's channel + bank blend band.
@@ -743,6 +764,57 @@ impl UnifiedFluidWorld {
         best
     }
 
+    fn sample_river(&self, xz: [f32; 2], time_secs: f32) -> Option<RiverSegmentSample> {
+        let mut active = self.rivers.iter().filter_map(|segment| {
+            segment
+                .evaluate(xz, time_secs)
+                .map(|sample| (segment, sample))
+        });
+        let first = active.next()?;
+        let Some(second) = active.next() else {
+            return Some(first.1);
+        };
+        let mut reaches = vec![first, second];
+        reaches.extend(active);
+
+        // Start with the strongest reach (keeping input priority at a tie),
+        // then gather just its connected component among the active reaches.
+        let mut strongest = 0;
+        for (i, (_, sample)) in reaches.iter().enumerate().skip(1) {
+            if sample.blend_weight > reaches[strongest].1.blend_weight {
+                strongest = i;
+            }
+        }
+        reaches.swap(0, strongest);
+        let mut connected = 1;
+        let mut visited = 0;
+        while visited < connected {
+            let reach = reaches[visited].0;
+            let first_unlinked = connected;
+            for candidate in first_unlinked..reaches.len() {
+                if reach.joins(reaches[candidate].0) {
+                    reaches.swap(connected, candidate);
+                    connected += 1;
+                }
+            }
+            visited += 1;
+        }
+
+        // Weight every adjoining reach by its smooth bank/cap falloff.
+        // Keep the strongest coverage for the outer river-to-ocean blend.
+        let mut combined = reaches[0].1;
+        let mut total_weight = combined.blend_weight;
+        for (_, sample) in reaches.into_iter().take(connected).skip(1) {
+            total_weight += sample.blend_weight;
+            let w = sample.blend_weight / total_weight;
+            combined.surface_height = lerp_f32(combined.surface_height, sample.surface_height, w);
+            combined.normal = lerp_vec3(combined.normal, sample.normal, w);
+            combined.flow_velocity = lerp_vec3(combined.flow_velocity, sample.flow_velocity, w);
+            combined.foam_density = lerp_f32(combined.foam_density, sample.foam_density, w);
+        }
+        Some(combined)
+    }
+
     /// Perform a deterministic buoyancy and hydrodynamic drag query for a spherical probe of
     /// `probe_radius` (m) at `world_pos` moving at `body_velocity` (m/s).
     #[must_use]
@@ -818,20 +890,8 @@ impl SampleFluidSurface for UnifiedFluidWorld {
         // 1. Base layer: infinite 6-cascade spectral ocean
         let mut out = self.ocean.sample_ocean(x, z, time_secs);
 
-        // 2. River layer: composite strongest active river segment with smooth bank/estuary blend
-        let mut best_river: Option<RiverSegmentSample> = None;
-        for seg in &self.rivers {
-            if let Some(sample) = seg.evaluate([x, z], time_secs) {
-                let take = match best_river {
-                    Some(prev) => sample.blend_weight > prev.blend_weight,
-                    None => true,
-                };
-                if take {
-                    best_river = Some(sample);
-                }
-            }
-        }
-        if let Some(river) = best_river {
+        // 2. River layer: join connected reaches before the bank/estuary blend.
+        if let Some(river) = self.sample_river([x, z], time_secs) {
             let w = river.blend_weight;
             out.height = lerp_f32(out.height, river.surface_height, w);
             out.normal = normalize_or_up(lerp_vec3(out.normal, river.normal, w));
@@ -989,6 +1049,63 @@ mod tests {
         assert_eq!(ocean_side.domain, FluidDomain::Ocean);
         assert!(ocean_side.height.abs() < 1e-5);
         assert!(ocean_side.flow_velocity[0].abs() < 1e-5);
+    }
+
+    #[test]
+    fn connected_river_bends_turn_current_continuously() {
+        let mut world = UnifiedFluidWorld::new(OceanCascade6::flat(0.0));
+        let inlet = RiverFlowSegment::new([0.0, 0.0], [20.0, 0.0], 3.0, 2.0, 4.0, 3.0, 2.0, 3.0);
+        let outlet = RiverFlowSegment::new([20.0, 0.0], [20.0, 20.0], 2.0, 1.0, 4.0, 3.0, 2.0, 3.0);
+        world.add_river(inlet);
+        world.add_river(outlet);
+        let sample = |x, z| world.sample_fluid_surface([x, 0.0, z], 1.0);
+        let upstream = sample(10.0, 0.0).flow_velocity;
+        let at_joint = sample(20.0, 0.0).flow_velocity;
+        let downstream = sample(20.0, 10.0).flow_velocity;
+        assert!(upstream[0] > 2.9 && upstream[2].abs() < 1e-5);
+        assert!(at_joint[0] > 1.0 && at_joint[2] > 1.0);
+        assert!(downstream[0].abs() < 1e-5 && downstream[2] > 2.9);
+
+        for x in [20.0, 21.0] {
+            let mut last = sample(x, 0.0);
+            for step in 1..=800 {
+                let z = step as f32 * 0.01;
+                let next = sample(x, z);
+                let delta = Vec3::from(next.flow_velocity) - Vec3::from(last.flow_velocity);
+                assert!(
+                    delta.length() < 0.05,
+                    "abrupt current at ({x}, {z}): {delta}"
+                );
+                assert!((next.height - last.height).abs() < 0.01);
+                assert!((Vec3::from(next.normal).length() - 1.0).abs() < 1e-5);
+                assert!((0.0..=1.0).contains(&next.foam_density));
+                last = next;
+            }
+        }
+    }
+
+    #[test]
+    fn crossed_and_stacked_rivers_keep_reach_priority() {
+        let mut world = UnifiedFluidWorld::new(OceanCascade6::flat(0.0));
+        let primary = RiverFlowSegment::new([0.0, 0.0], [20.0, 0.0], 3.0, 2.0, 4.0, 3.0, 2.0, 3.0);
+        world.add_river(primary);
+        for (x, z, other) in [
+            (
+                10.0,
+                0.0,
+                RiverFlowSegment::new([10.0, -10.0], [10.0, 10.0], 3.0, 2.0, 4.0, 3.0, 2.0, 3.0),
+            ),
+            (
+                20.0,
+                0.0,
+                RiverFlowSegment::new([20.0, 0.0], [20.0, 20.0], 0.5, 0.0, 4.0, 3.0, 2.0, 3.0),
+            ),
+        ] {
+            let before_overlap = world.sample_fluid_surface([x, 0.0, z], 1.0);
+            world.add_river(other);
+            assert_eq!(world.sample_fluid_surface([x, 0.0, z], 1.0), before_overlap);
+            assert!(world.rivers.pop().is_some());
+        }
     }
 
     #[test]
