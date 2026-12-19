@@ -148,7 +148,7 @@ pub use lip_extractor::{
     LIP_SEGMENT_STRIDE_BYTES,
 };
 #[cfg(feature = "ocean")]
-pub use ocean::{IfftOceanConfig, IfftOceanGpu};
+pub use ocean::{IfftOceanConfig, IfftOceanGpu, WhitecapCalibration, monahan_whitecap_fraction};
 #[cfg(feature = "ocean")]
 pub use ocean_render::{InfiniteOceanCamera, InfiniteOceanConfig, InfiniteOceanRenderer};
 #[cfg(feature = "ocean")]
