@@ -8938,7 +8938,22 @@ fn oc_eval_surface_lut(wx: f32, wz: f32, time_s: f32) -> vec3<f32> {
             elev += wave_y * (1.0 - under_ribbon);
             calm = max(calm, under_ribbon);
 
-            let bore_foam = exp(-pow((l - 0.5) / 2.4, 2.0)) * clamp(ws.collapse_c + sb_sstep(9.5, 1.8, ws.u_crest), 0.0, 1.0);
+            // Spilling whitewater after Triton's `breakerAt` (Gelatin Ultra Water, MIT): only part of
+            // each crest spills (patches that differ per wave line and drift slowly), depth-limited
+            // waves (H/d past ~0.4) spill harder, and spent foam trails seaward behind the moving
+            // crest instead of a single uniform band along the whole bay.
+            let breaking = clamp(ws.collapse_c + sb_sstep(9.5, 1.8, ws.u_crest), 0.0, 1.0);
+            let along = vec2<f32>(wz * 0.116 + wx * 0.031, f32(li) * 7.3 + time_s * 0.021);
+            let delay = sb_noise2(along) * 0.72 + sb_noise2(along * 2.7 + 3.1) * 0.28;
+            let rel = ws.height_m / max(2.8 * ws.depth_m, 0.05);
+            let depth_onset = smoothstep(0.134 + 0.073 * delay, 0.245 + 0.069 * delay, rel);
+            let spill_patch = 1.0 - smoothstep(0.41, 0.75, delay) * (1.0 - 0.55 * depth_onset);
+            let strength = breaking * spill_patch;
+            let crest_band = exp(-pow((l - 0.45) / 1.7, 2.0));
+            let behind = max(-l, 0.0);
+            let spent = exp(-behind / (1.6 + 3.2 * strength)) * sb_sstep(-1.2, 0.6, -l) * 0.62;
+            let residual = 0.11 * breaking * sb_sstep(-14.0, -4.0, l) * sb_sstep(0.0, -2.0, l);
+            let bore_foam = max(crest_band, spent) * strength + residual * (0.5 + 0.5 * delay);
             foam = max(foam, bore_foam * ws.bay_taper * 0.94);
         }
     }
