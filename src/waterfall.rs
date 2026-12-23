@@ -254,7 +254,7 @@ struct GpuWaterfallStreaksUniforms {
     sky_horizon_near: [f32; 4],
     /// `[sigma_r, sigma_g, sigma_b, far_plane]`
     absorption_far: [f32; 4],
-    /// `[dt_s, 0.0, 0.0, 0.0]`
+    /// `[dt_s, whiteness, 0.0, 0.0]`
     motion_params: [f32; 4],
     /// `[lip_count, droplet_count, u_seg, v_seg]`
     counts: [u32; 4],
@@ -437,7 +437,7 @@ struct WaterfallUniforms {
     sky_zenith_refract: vec4<f32>, // [zenith_r, zenith_g, zenith_b, refraction_strength]
     sky_horizon_near: vec4<f32>,   // [horizon_r, horizon_g, horizon_b, near_plane]
     absorption_far: vec4<f32>,     // [sigma_r, sigma_g, sigma_b, far_plane]
-    motion_params: vec4<f32>,      // [dt_s, 0.0, 0.0, 0.0]
+    motion_params: vec4<f32>,      // [dt_s, whiteness, 0.0, 0.0]
     counts: vec4<u32>,             // [lip_count, droplet_count, u_seg, v_seg]
 };
 
@@ -837,7 +837,7 @@ fn eval_nappe_hdr(fin: NappeVertexOut) -> vec4<f32> {
         0.0,
         0.95,
     );
-    let aeration = collision_energy * (0.42 + 0.58 * smoothstep(0.28, 0.78, breakup_field));
+    let aeration = collision_energy * (0.42 + 0.58 * smoothstep(0.28, 0.78, breakup_field)) * u.motion_params.y;
 
     let slate_shadow = vec3<f32>(0.09, 0.17, 0.26) * (0.62 + 0.38 * sky_t);
     let sun_lit_foam = u.sun_fresnel.xyz * (0.24 + 0.76 * pow(ndl, 1.35)) + env_sky * 0.16;
@@ -909,7 +909,7 @@ struct WaterfallUniforms {
     sky_zenith_refract: vec4<f32>, // [zenith_r, zenith_g, zenith_b, refraction_strength]
     sky_horizon_near: vec4<f32>,   // [horizon_r, horizon_g, horizon_b, near_plane]
     absorption_far: vec4<f32>,     // [sigma_r, sigma_g, sigma_b, far_plane]
-    motion_params: vec4<f32>,      // [dt_s, 0.0, 0.0, 0.0]
+    motion_params: vec4<f32>,      // [dt_s, whiteness, 0.0, 0.0]
     counts: vec4<u32>,             // [lip_count, droplet_count, u_seg, v_seg]
 };
 
@@ -1282,6 +1282,7 @@ pub struct FluidWaterfallStreaksGpu {
     indirect_args_buf: wgpu::Buffer,
     lip_capacity: u32,
     uploaded_lip_count: u32,
+    whiteness: f32,
 
     cull_bgl: wgpu::BindGroupLayout,
     nappe_bgl: wgpu::BindGroupLayout,
@@ -1674,6 +1675,7 @@ impl FluidWaterfallStreaksGpu {
             indirect_args_buf,
             lip_capacity,
             uploaded_lip_count: 0,
+            whiteness: 1.0,
             cull_bgl,
             nappe_bgl,
             streaks_bgl,
@@ -1748,6 +1750,12 @@ impl FluidWaterfallStreaksGpu {
         if let Ok(mut guard) = self.prev_view_proj.lock() {
             *guard = prev_view_proj;
         }
+    }
+
+    /// How white the nappe turns where it strikes or grazes rock and meets the pool: `1.0`
+    /// (the default) is full whitewater, `0.0` keeps the whole sheet clear water.
+    pub fn set_whiteness(&mut self, whiteness: f32) {
+        self.whiteness = whiteness.clamp(0.0, 1.0);
     }
 
     /// Upload CPU-side [`GpuLipSegment`] records into the internal GPU buffer (clamped to capacity).
@@ -1828,7 +1836,7 @@ impl FluidWaterfallStreaksGpu {
                 self.config.absorption_rgb[2].max(0.0),
                 camera.far_plane.max(camera.near_plane + 1.0),
             ],
-            motion_params: [dt_s.max(0.0), 0.0, 0.0, 0.0],
+            motion_params: [dt_s.max(0.0), self.whiteness, 0.0, 0.0],
             counts: [
                 lip_count,
                 self.config.droplet_count.clamp(1, MAX_DROPLET_COUNT),
