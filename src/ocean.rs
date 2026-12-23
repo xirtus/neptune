@@ -403,7 +403,8 @@ pub struct GpuIfftOceanUniforms {
     pub wind_fetch_swell: [f32; 4],
     /// `[depth_m, gravity, foam_threshold, foam_decay_rate]`
     pub env_foam: [f32; 4],
-    /// `[time_secs, dt_secs, jonswap_gamma, 0.0]`
+    /// `[time_secs, dt_secs, jonswap_gamma, foam_sharpness]` (`0` = `1`, see
+    /// [`IfftOceanGpu::set_foam_sharpness`])
     pub time_gamma: [f32; 4],
     /// Per-cascade spectral parameters.
     pub cascades: [GpuIfftCascadeParams; IFFT_CASCADE_COUNT],
@@ -609,6 +610,55 @@ pub fn quartic_chop_lowpass(k_len: f32) -> f32 {
 pub fn crest_lean_weight(k_hat: [f32; 2], wind_dir_rad: f32, chop: f32) -> f32 {
     let (sin_w, cos_w) = wind_dir_rad.sin_cos();
     (k_hat[0] * cos_w + k_hat[1] * sin_w) * IFFT_CHOP_LEAN * chop
+}
+
+/// Measured open-sea whitecap fraction for a 10 m wind `u10` (m/s), active plus decaying caps:
+/// Monahan & O'Muircheartaigh (1980), `W = 3.84e-6 * U10^3.41` (0.69 % at 9 m/s, 3.1 % at 14 m/s).
+#[inline]
+#[must_use]
+pub fn monahan_whitecap_fraction(u10: f32) -> f32 {
+    3.84e-6 * u10.max(0.0).powf(3.41)
+}
+
+/// Share of open sea whose rendered deep-water foam (`max` over cascades, times `foam_strength`,
+/// as `InfiniteOceanRenderer` shades it) is at least half opaque. Each cascade tiles independently,
+/// so a sea point is modelled by an independent random texel per cascade.
+#[must_use]
+pub fn whitecap_coverage(readback: &IfftOceanReadback, foam_strength: f32, samples: usize) -> f32 {
+    let n2 = (readback.grid_size as usize).pow(2);
+    if n2 == 0 || samples == 0 {
+        return 0.0;
+    }
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n2 as u64) as usize
+    };
+    let hits = (0..samples)
+        .filter(|_| {
+            let foam = (0..IFFT_CASCADE_COUNT).map(|c| readback.cascade_normal_foam(c)[next()][3]).fold(0.0_f32, f32::max);
+            (foam * foam_strength).clamp(0.0, 1.0) >= 0.5
+        })
+        .count();
+    hits as f32 / samples as f32
+}
+
+/// Foam injection sharpness [`IfftOceanGpu::calibrate_whitecaps`] sets: foam goes from none to
+/// opaque over about `0.15` of `lambda_min`, so whitecaps sit on the steepest crests (their
+/// memory then leaves decaying patches behind) and the rest of the sea stays clear.
+pub const WHITECAP_SHARPNESS: f32 = 6.0;
+
+/// Result of [`IfftOceanGpu::calibrate_whitecaps`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WhitecapCalibration {
+    /// Foam onset threshold now in the ocean's config.
+    pub foam_threshold: f32,
+    /// Coverage measured with that threshold.
+    pub coverage: f32,
+    /// Monahan target for the configured wind.
+    pub target: f32,
 }
 
 /// Analytic minimum eigenvalue `lambda_min` of the symmetric 2x2 horizontal deformation Jacobian
@@ -1409,7 +1459,9 @@ fn cs_merge_displacement_normal_foam(@builtin(global_invocation_id) gid: vec3<u3
     let tau_eff = max(min(tau_base * tau_scale, dt * FOAM_TAU_STEPS), FOAM_TAU_FLOOR);
     let decay = select(exp(-dt / tau_eff), 1.0, foam_decay_rate <= 0.0 || dt <= 0.0);
 
-    let foam_inj = max((foam_threshold - lambda_min) * FOAM_INJECT_GAIN, 0.0);
+    // time_gamma.w = foam_sharpness (0 from older hosts packing their own uniforms = 1)
+    let foam_gain = FOAM_INJECT_GAIN * select(1.0, params.time_gamma.w, params.time_gamma.w > 0.0);
+    let foam_inj = max((foam_threshold - lambda_min) * foam_gain, 0.0);
     let foam_acc = min(max(prev_foam * decay, foam_inj), FOAM_HISTORY_MAX);
     let foam = clamp(foam_acc, 0.0, 1.0);
 
@@ -1990,6 +2042,7 @@ fn read_mapped_bytes(
 #[derive(Debug)]
 pub struct IfftOceanGpu {
     config: IfftOceanConfig,
+    foam_sharpness: f32,
     mip_level_count: u32,
     uniform_buf: wgpu::Buffer,
     _h0_buf: wgpu::Buffer,
@@ -2562,6 +2615,7 @@ impl IfftOceanGpu {
 
         let ocean = Self {
             config,
+            foam_sharpness: 1.0,
             mip_level_count,
             uniform_buf,
             _h0_buf: h0_buf,
@@ -2638,7 +2692,8 @@ impl IfftOceanGpu {
         time_secs: f32,
         dt: f32,
     ) {
-        let uniforms = self.config.to_gpu_uniforms(time_secs, dt);
+        let mut uniforms = self.config.to_gpu_uniforms(time_secs, dt);
+        uniforms.time_gamma[3] = self.foam_sharpness;
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
         let n = self.config.grid_size.as_u32();
@@ -2718,6 +2773,92 @@ impl IfftOceanGpu {
     #[must_use]
     pub const fn config(&self) -> &IfftOceanConfig {
         &self.config
+    }
+
+    /// How sharply foam goes from none to opaque as `lambda_min` drops below the threshold: a
+    /// multiplier on the injection gain (default `1.0`; [`Self::calibrate_whitecaps`] uses
+    /// [`WHITECAP_SHARPNESS`] so foam gathers on the breaking crests instead of hazing the sea).
+    pub fn set_foam_sharpness(&mut self, sharpness: f32) {
+        self.foam_sharpness = sharpness.max(0.01);
+    }
+
+    /// Current foam injection sharpness (see [`Self::set_foam_sharpness`]).
+    #[must_use]
+    pub const fn foam_sharpness(&self) -> f32 {
+        self.foam_sharpness
+    }
+
+    /// Change only the Jacobian foam onset threshold (no spectrum rebuild; takes effect next step).
+    pub fn set_foam_threshold(&mut self, threshold: f32) {
+        self.config.foam_threshold = threshold;
+    }
+
+    /// Fraction of open sea under half-opaque whitecaps right now (blocking readback);
+    /// see [`whitecap_coverage`].
+    ///
+    /// # Errors
+    /// GPU readback failure.
+    pub fn measure_whitecap_coverage(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        foam_strength: f32,
+    ) -> Result<f32, RenderHardwareError> {
+        Ok(whitecap_coverage(&self.readback_cascade_fields(device, queue)?, foam_strength, 131_072))
+    }
+
+    /// Set the foam threshold so the open sea carries the whitecap share measured at sea for the
+    /// configured wind ([`monahan_whitecap_fraction`]), for an `InfiniteOceanRenderer` with
+    /// `foam_strength`. Bisects the threshold while running the simulation forward (about
+    /// 2000 steps from `time_secs`, so the foam memory and decay are part of the measurement).
+    /// Call at load and after changing the wind; it advances the ocean's foam history.
+    ///
+    /// # Errors
+    /// GPU readback failure.
+    pub fn calibrate_whitecaps(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        foam_strength: f32,
+        time_secs: f32,
+    ) -> Result<WhitecapCalibration, RenderHardwareError> {
+        const DT: f32 = 1.0 / 60.0;
+        const WARM: u32 = 150;
+        const READS: u32 = 3;
+        const GAP: u32 = 30;
+        let target = monahan_whitecap_fraction(self.config.wind_speed_mps);
+        self.set_foam_sharpness(WHITECAP_SHARPNESS);
+        let (mut lo, mut hi) = (0.40_f32, 1.20_f32);
+        let mut t = time_secs;
+        let mut best = WhitecapCalibration { foam_threshold: self.config.foam_threshold, coverage: f32::NAN, target };
+        for _ in 0..9 {
+            let thr = 0.5 * (lo + hi);
+            self.set_foam_threshold(thr);
+            for _ in 0..WARM {
+                self.step_gpu(device, queue, t, DT);
+                t += DT;
+            }
+            let mut cov = 0.0;
+            for _ in 0..READS {
+                for _ in 0..GAP {
+                    self.step_gpu(device, queue, t, DT);
+                    t += DT;
+                }
+                cov += self.measure_whitecap_coverage(device, queue, foam_strength)?;
+            }
+            cov /= READS as f32;
+            if best.coverage.is_nan() || (cov - target).abs() < (best.coverage - target).abs() {
+                best = WhitecapCalibration { foam_threshold: thr, coverage: cov, target };
+            }
+            // higher threshold => more of the sea injects foam
+            if cov < target {
+                lo = thr;
+            } else {
+                hi = thr;
+            }
+        }
+        self.set_foam_threshold(best.foam_threshold);
+        Ok(best)
     }
 
     /// Per-cascade grid dimension `N`.
@@ -2909,6 +3050,38 @@ impl IfftOceanGpu {
 mod tests {
     use std::f32::consts::TAU;
     use std::time::Instant;
+
+    #[test]
+    fn monahan_whitecap_fraction_matches_published_values() {
+        assert!((monahan_whitecap_fraction(9.0) - 0.00689).abs() < 2e-5);
+        assert!((monahan_whitecap_fraction(14.0) - 0.0311).abs() < 1e-4);
+        assert_eq!(monahan_whitecap_fraction(-3.0), 0.0);
+    }
+
+    #[test]
+    fn calibrated_whitecaps_follow_monahan_and_keep_the_sea_clear() {
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            return;
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("device");
+        let mut ocean = IfftOceanGpu::new(&device, &queue, IfftOceanConfig { wind_speed_mps: 9.0, ..IfftOceanConfig::default() });
+        // the stock threshold leaves the open sea without a single half-opaque cap
+        for f in 0..300 {
+            ocean.step_gpu(&device, &queue, f as f32 / 60.0, 1.0 / 60.0);
+        }
+        let before = ocean.measure_whitecap_coverage(&device, &queue, 1.15).expect("readback");
+        let cal = ocean.calibrate_whitecaps(&device, &queue, 1.15, 5.0).expect("calibrate");
+        println!("whitecaps at 9 m/s: before {:.3}%, calibrated {:.3}% (target {:.3}%), threshold {:.3}", before * 100.0, cal.coverage * 100.0, cal.target * 100.0, cal.foam_threshold);
+        assert!(before < cal.target * 0.25, "stock foam already near Monahan: {before}");
+        assert!((cal.coverage / cal.target - 1.0).abs() < 0.3, "calibrated coverage {} vs target {}", cal.coverage, cal.target);
+        assert_eq!(ocean.config().foam_threshold, cal.foam_threshold);
+        // whitecaps sit on the crests: most of the sea carries no visible foam
+        let rb = ocean.readback_cascade_fields(&device, &queue).expect("readback");
+        let mut foam: Vec<f32> = rb.cascade_normal_foam(0).iter().map(|v| v[3]).collect();
+        foam.sort_by(f32::total_cmp);
+        assert!(foam[foam.len() / 2] < 0.05, "median foam {}", foam[foam.len() / 2]);
+    }
 
     use super::*;
     use crate::WgpuRenderDevice;
