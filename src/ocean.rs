@@ -48,6 +48,11 @@ pub const IFFT_TOTAL_PACKED_SLICES: usize = IFFT_CASCADE_COUNT * IFFT_PACKED_SLI
 /// Standard Earth gravitational acceleration in m/s^2.
 pub const IFFT_OCEAN_GRAVITY: f32 = 9.81;
 
+/// Default [`IfftOceanConfig::wave_height_scale`]: `sqrt(2)`, the wave height every scene had
+/// before the `h0(k)` normalisation was corrected, so existing seas look exactly the same.
+/// `1.0` is the physical sea, whose height variance equals the JONSWAP spectrum's integral.
+pub const IFFT_DEFAULT_WAVE_HEIGHT_SCALE: f32 = std::f32::consts::SQRT_2;
+
 /// Maximum supported 1D FFT grid dimension (matches WGSL `var<workgroup>` capacity).
 pub const IFFT_MAX_GRID_SIZE: u32 = 256;
 
@@ -296,6 +301,12 @@ pub struct IfftOceanConfig {
     pub jonswap_gamma: f32,
     /// Gravitational acceleration in m/s^2 (default `9.81`).
     pub gravity: f32,
+    /// Wave height multiplier on every cascade. `1.0` is the physical sea for the wind, fetch
+    /// and depth above (height variance = spectrum integral, Hs on the JONSWAP fetch law).
+    /// Default [`IFFT_DEFAULT_WAVE_HEIGHT_SCALE`] (`sqrt(2)`) keeps the look scenes were tuned
+    /// with. Raise it per scene for bigger surf; horizontal choppy displacement and Jacobian
+    /// foam scale with it.
+    pub wave_height_scale: f32,
     /// Three non-harmonic cascade definitions.
     pub cascades: [IfftCascadeParams; IFFT_CASCADE_COUNT],
 }
@@ -314,6 +325,7 @@ impl Default for IfftOceanConfig {
             depth_m: 120.0,
             jonswap_gamma: 3.3,
             gravity: IFFT_OCEAN_GRAVITY,
+            wave_height_scale: IFFT_DEFAULT_WAVE_HEIGHT_SCALE,
             cascades: IfftCascadeParams::default_three_cascades(),
         }
     }
@@ -332,7 +344,12 @@ impl IfftOceanConfig {
                     src.k_max.max(src.k_min + 1e-4),
                     (src.choppiness * self.choppiness).max(0.0),
                 ],
-                scale_seed_pad: [src.amplitude_scale.max(0.0), src.seed_offset, 0.0, 0.0],
+                scale_seed_pad: [
+                    src.amplitude_scale.max(0.0) * self.wave_height_scale.max(0.0),
+                    src.seed_offset,
+                    0.0,
+                    0.0,
+                ],
             };
         }
 
@@ -1037,7 +1054,9 @@ fn cs_init_h0_spectrum(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // 2D wavenumber spectral density S(k) = S(omega) * D(theta) * (d_omega / dk) / k
     let s_2d = max(s_1d * d_dir * (d_omega_dk / k_len), 0.0);
-    let amp = amp_scale * sqrt(0.5 * s_2d) * dk;
+    // E|h0|^2 = S(k) dk^2 / 2: the update pass sums h0(k) and conj(h0(-k)), so each
+    // wavevector then carries S(k) dk^2 of height variance (Tessendorf 2001, eq. 42).
+    let amp = amp_scale * sqrt(0.25 * s_2d) * dk;
     let gauss = box_muller_gaussian(gid.x, gid.y, cascade, seed_offset);
 
     h0_spectrum_rw[idx] = vec4<f32>(gauss.x * amp, gauss.y * amp, omega, k_len);
@@ -4730,5 +4749,37 @@ fn cs_test_ocean_shading_probe(@builtin(global_invocation_id) gid: vec3<u32>) {{
             "Validation error under baseline Features::empty()/Limits::default(): {err:?}"
         );
         assert_eq!(rb.displacement.len(), IFFT_CASCADE_COUNT * 64 * 64);
+    }
+
+    #[test]
+    fn wave_height_scale_defaults_to_legacy_look_and_scales_height() {
+        // The default keeps the pre-fix amplitude: sqrt(2) * sqrt(0.25 S) == sqrt(0.5 S).
+        let cfg = IfftOceanConfig::default();
+        assert!((cfg.wave_height_scale - std::f32::consts::SQRT_2).abs() < 1e-7);
+        let u = cfg.to_gpu_uniforms(0.0, 0.0);
+        for (gpu, cpu) in u.cascades.iter().zip(cfg.cascades.iter()) {
+            assert!((gpu.scale_seed_pad[0] - cpu.amplitude_scale * std::f32::consts::SQRT_2).abs() < 1e-6);
+        }
+
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
+            return;
+        };
+        let height_variance = |scale: f32| -> f64 {
+            let ocean = IfftOceanGpu::new(
+                &device,
+                &queue,
+                IfftOceanConfig { grid_size: IfftGridSize::Size64, wave_height_scale: scale, ..IfftOceanConfig::default() },
+            );
+            ocean.step_gpu(&device, &queue, 3.5, 0.125);
+            let rb = ocean.readback_cascade_fields(&device, &queue).expect("readback");
+            rb.displacement.iter().map(|d| f64::from(d[1]) * f64::from(d[1])).sum::<f64>() / rb.displacement.len() as f64
+        };
+        let (v1, v2) = (height_variance(1.0), height_variance(2.0));
+        assert!(v1 > 0.0);
+        assert!((v2 / v1 - 4.0).abs() < 1e-3, "doubling wave_height_scale must quadruple height variance, got {}", v2 / v1);
     }
 }
