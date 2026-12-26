@@ -128,7 +128,7 @@ Each of these does one thing well. They were made to work together, and they mee
 | **[Flora](https://github.com/xirtus/flora)** | Trees, plants and forests | Where both can hide |
 | **[Instinct](https://github.com/xirtus/instinct)** | How bodies move: walking, swimming, flying, faces | Moves people and animals |
 | **[Eris](https://github.com/xirtus/eris)** | What people and animals want, and what they decide to do | Makes a lion hunt |
-| **[Matsynth](https://github.com/xirtus/Matsynth)** | Materials grown from math, no photo textures | Bark, soil, rock |
+| **[MapSynth](https://github.com/xirtus/mapsynth)** | Materials grown from math, no photo textures | Bark, soil, rock |
 | **[Tessera](https://github.com/xirtus/Tessera)** | A million small things, each at the detail you can see | Moss, leaves, stones |
 | **[Iguazu](https://github.com/xirtus/iguazu)** | Particles that touch the world and stay where they land | Dust, spray, sparks |
 | **[Neptune](https://github.com/xirtus/neptune)** | Water: oceans, rivers and waterfalls | You are here |
