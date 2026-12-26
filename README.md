@@ -116,6 +116,27 @@ cargo test --release --no-default-features --features swe -- --test-threads=1
 
 ---
 
+## The whole stack
+
+Each of these does one thing well. They were made to work together, and they meet in Foreplay.
+
+| | What it makes | |
+| --- | --- | --- |
+| **[Foreplay](https://github.com/xirtus/Foreplay)** | The game engine where all of these meet | **Start here** for a whole game |
+| **[Genny](https://github.com/xirtus/genny)** | People, from bones to skin | The people in your world |
+| **[Fauna](https://github.com/xirtus/fauna)** | Animals, from bones to fur and feathers | The animals around them |
+| **[Flora](https://github.com/xirtus/flora)** | Trees, plants and forests | Where both can hide |
+| **[Instinct](https://github.com/xirtus/instinct)** | How bodies move: walking, swimming, flying, faces | Moves people and animals |
+| **[Eris](https://github.com/xirtus/eris)** | What people and animals want, and what they decide to do | Makes a lion hunt |
+| **[Matsynth](https://github.com/xirtus/Matsynth)** | Materials grown from math, no photo textures | Bark, soil, rock |
+| **[Tessera](https://github.com/xirtus/Tessera)** | A million small things, each at the detail you can see | Moss, leaves, stones |
+| **[Iguazu](https://github.com/xirtus/iguazu)** | Particles that touch the world and stay where they land | Dust, spray, sparks |
+| **[Neptune](https://github.com/xirtus/neptune)** | Water: oceans, rivers and waterfalls | You are here |
+| **[RockForge](https://github.com/xirtus/rockforge)** | Rocks that split, weather and crack | Something to climb |
+| **[Miss Daisy](https://github.com/xirtus/missdaisy)** | Cars, suspension and driving | Something to drive |
+
+If you want water, you are in the right place. If you want dolphins, boats and swimmers in it, start with [Foreplay](https://github.com/xirtus/Foreplay).
+
 ## License
 
 Licensed under the **Mozilla Public License 2.0 (`MPL-2.0`)** — see [LICENSE](LICENSE). You can link Neptune into open-source or closed-source commercial engines and games while keeping modifications to Neptune's own source files copyleft.
