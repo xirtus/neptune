@@ -52,7 +52,8 @@ use crate::error::NeptuneError;
 #[cfg(feature = "particles")]
 use crate::particles::{FluidParticleEmitter, FluidParticlesConfig, FluidParticlesGpu};
 use crate::ocean::{
-    IfftCascadeParams, IfftGridSize, IfftOceanConfig, IfftOceanGpu, jonswap_peak_omega,
+    IFFT_DEFAULT_WAVE_HEIGHT_SCALE, IfftCascadeParams, IfftGridSize, IfftOceanConfig, IfftOceanGpu,
+    jonswap_peak_omega,
     solonenko_mobley_jerlov_1c_mu,
 };
 #[cfg(feature = "swe")]
@@ -897,8 +898,16 @@ impl ShorebreakSwellCoupling {
         let hs_pm = 0.22 * (u10 * u10) / g;
         let gamma_gain = (1.0 + 0.06 * (gamma - 3.3)).clamp(0.85, 1.22);
         let swell_gain = 0.88 + 0.34 * swell;
-        let significant_height_m = (hs_jonswap.min(hs_pm) * gamma_gain * swell_gain * amp_scale)
-            .clamp(0.25, 12.0);
+        // Follow the ocean's wave height setting relative to its default, so surf from a
+        // scene that raises (or lowers) the IFFT waves grows (or shrinks) with them.
+        let height_gain = if cfg.wave_height_scale.is_finite() {
+            (cfg.wave_height_scale / IFFT_DEFAULT_WAVE_HEIGHT_SCALE).max(0.0)
+        } else {
+            1.0
+        };
+        let significant_height_m =
+            (hs_jonswap.min(hs_pm) * gamma_gain * swell_gain * amp_scale * height_gain)
+                .clamp(0.25, 12.0);
 
         // Exact linear deep-water dispersion relation: L_0 = g * T_p^2 / (2 * pi).
         let deep_wavelength_m = (g * peak_period_s * peak_period_s / (2.0 * PI)).max(1.0);
@@ -4093,6 +4102,7 @@ impl ShorebreakSceneRenderer {
             depth_m: 12.0,
             jonswap_gamma: 3.3,
             gravity: SHOREBREAK_GRAVITY,
+            wave_height_scale: IFFT_DEFAULT_WAVE_HEIGHT_SCALE,
             cascades: IfftCascadeParams::default_three_cascades(),
         };
         let ifft_ocean = IfftOceanGpu::new(device, queue, ifft_cfg);
