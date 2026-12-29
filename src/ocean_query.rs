@@ -110,7 +110,7 @@ impl OceanQueryRing {
         let max_points = (u64::from(limits.max_compute_workgroups_per_dimension)
             * u64::from(WORKGROUP_SIZE))
         .min(limits.max_buffer_size / RESULT_STRIDE)
-        .min(u64::from(limits.max_storage_buffer_binding_size) / RESULT_STRIDE)
+        .min(limits.max_storage_buffer_binding_size / RESULT_STRIDE)
         .min(u64::from(u32::MAX));
         if point_capacity == 0 || point_capacity as u64 > max_points {
             return Err(NeptuneError::Execution(format!(
@@ -289,6 +289,9 @@ impl OceanQueryRing {
         &mut self,
         device: &wgpu::Device,
     ) -> Result<Option<OceanQueryBatch>, NeptuneError> {
+        if self.slots[self.read_index].pending.is_none() {
+            return Ok(None);
+        }
         device.poll(wgpu::PollType::Poll)?;
         let slot = &mut self.slots[self.read_index];
         let Some(pending) = &slot.pending else {
@@ -487,5 +490,121 @@ mod tests {
             &calm_exact,
         );
         eprintln!("largest sparse-to-full-field displacement delta: {max_error:.6} m");
+    }
+
+    #[test]
+    fn sparse_ocean_query_handles_edge_shapes_and_ring_soak() {
+        let gpu = match NeptuneDevice::new_headless_blocking() {
+            Ok(gpu) => gpu,
+            Err(e) => {
+                eprintln!("skipped sparse ocean query edge test: {e}");
+                return;
+            }
+        };
+        let device = gpu.device();
+        let queue = gpu.queue();
+        let mut cfg = IfftOceanConfig {
+            grid_size: IfftGridSize::Size64,
+            wind_speed_mps: 13.0,
+            ..Default::default()
+        };
+        let ocean = IfftOceanGpu::new(device, queue, cfg);
+        ocean.step_gpu(device, queue, 1.0, 1.0 / 60.0);
+
+        for cap in [1usize, 64, 65] {
+            let mut ring = OceanQueryRing::new(device, cap).expect("ring");
+            let pts: Vec<[f32; 2]> = (0..cap)
+                .map(|i| [i as f32 * 3.7, -(i as f32 * 2.1)])
+                .collect();
+            let stamp = OceanQueryStamp {
+                frame_index: cap as u64,
+                time_s: 1.0,
+            };
+            assert!(ring.try_submit(device, queue, &ocean, stamp, &pts).unwrap());
+            let batch = wait_for_batch(&mut ring, device);
+            assert_eq!(batch.displacements_m.len(), cap);
+            assert!(batch.displacements_m.iter().flatten().all(|v| v.is_finite()));
+        }
+
+        let mut ring = OceanQueryRing::new(device, 4).expect("edge ring");
+        let edge_pts = [[-0.0, -0.0], [1e12, -1e12], [-1e6, 1e6], [0.0, 250.0]];
+        assert!(
+            ring.try_submit(
+                device,
+                queue,
+                &ocean,
+                OceanQueryStamp {
+                    frame_index: 1,
+                    time_s: -1.0,
+                },
+                &edge_pts
+            )
+            .unwrap()
+        );
+        let eb = wait_for_batch(&mut ring, device);
+        assert!(eb.displacements_m.iter().flatten().all(|v| v.is_finite()));
+
+        cfg.cascades[0].patch_length_m = 0.0;
+        cfg.cascades[1].patch_length_m = f32::NAN;
+        cfg.cascades[2].patch_length_m = f32::INFINITY;
+        let degenerate = IfftOceanGpu::new(device, queue, cfg);
+        degenerate.step_gpu(device, queue, 1.0, 1.0 / 60.0);
+        assert!(
+            ring.try_submit(
+                device,
+                queue,
+                &degenerate,
+                OceanQueryStamp {
+                    frame_index: 2,
+                    time_s: 1.0,
+                },
+                &[[1.0, 2.0]]
+            )
+            .unwrap()
+        );
+        let db = wait_for_batch(&mut ring, device);
+        assert!(db.displacements_m.iter().flatten().all(|v| v.is_finite()));
+
+        // Verify nonblocking idle poll + ring wraparound without stalling.
+        let mut soak = OceanQueryRing::new(device, 64).expect("soak ring");
+        let pts: Vec<[f32; 2]> = (0..64)
+            .map(|i| [i as f32 * 4.1, i as f32 * -2.9])
+            .collect();
+        let mut submitted = 0usize;
+        let mut ready = 0usize;
+        for f in 0..200u64 {
+            if soak.poll_nonblocking(device).unwrap().is_some() {
+                ready += 1;
+            }
+            if soak
+                .try_submit(
+                    device,
+                    queue,
+                    &ocean,
+                    OceanQueryStamp {
+                        frame_index: f,
+                        time_s: f as f32 * 0.016,
+                    },
+                    &pts,
+                )
+                .unwrap()
+            {
+                submitted += 1;
+            }
+        }
+        while ready < submitted {
+            let _ = wait_for_batch(&mut soak, device);
+            ready += 1;
+        }
+        assert!(submitted >= 3);
+        assert!(soak.poll_nonblocking(device).unwrap().is_none());
+        let idle_t0 = Instant::now();
+        for _ in 0..1000 {
+            assert!(soak.poll_nonblocking(device).unwrap().is_none());
+        }
+        eprintln!(
+            "edge+soak OK: submitted={submitted} ready={ready} idle_poll={:.3} us/call",
+            idle_t0.elapsed().as_secs_f64() * 1e3
+        );
     }
 }
