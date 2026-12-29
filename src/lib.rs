@@ -37,6 +37,8 @@ pub mod lip_extractor;
 #[cfg(feature = "ocean")]
 pub mod ocean;
 #[cfg(feature = "ocean")]
+pub mod ocean_query;
+#[cfg(feature = "ocean")]
 pub mod ocean_render;
 #[cfg(feature = "ocean")]
 pub mod ocean_rt;
@@ -149,6 +151,8 @@ pub use lip_extractor::{
 };
 #[cfg(feature = "ocean")]
 pub use ocean::{IfftOceanConfig, IfftOceanGpu, WhitecapCalibration, monahan_whitecap_fraction};
+#[cfg(feature = "ocean")]
+pub use ocean_query::{OceanQueryBatch, OceanQueryRing, OceanQueryStamp};
 #[cfg(feature = "ocean")]
 pub use ocean_render::{InfiniteOceanCamera, InfiniteOceanConfig, InfiniteOceanRenderer};
 #[cfg(feature = "ocean")]

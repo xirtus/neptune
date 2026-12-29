@@ -104,6 +104,33 @@ if InfiniteOceanRenderer::supports_ray_tracing(&device) {
 
 Without a bound TLAS the renderer uses the unchanged raster pipelines. Idea credit: Gelatin-native's portable `wgpu_ray_query` hybrid SSR + RT passes (MIT); the implementation is Neptune's own.
 
+### Nonblocking GPU ocean probes
+
+`OceanQueryRing` samples the GPU ocean displacement for a small set of gameplay points. Queue a
+batch after submitting the matching IFFT step. The ring has three staging slots and reports
+backpressure if all are occupied. Poll on later frames, and retain your previous sample or use a
+CPU fallback until a batch is ready.
+
+```rust
+use neptune::{OceanQueryRing, OceanQueryStamp};
+
+let mut probes = OceanQueryRing::new(device, 32)?;
+
+// After ocean.step_gpu(device, queue, frame_time_s, dt_s), or the host submits encode_step:
+let stamp = OceanQueryStamp { frame_index, time_s: frame_time_s };
+let accepted = probes.try_submit(device, queue, &ocean, stamp, &[[x_m, z_m]])?;
+
+// On later frames:
+if let Some(batch) = probes.poll_nonblocking(device)? {
+    let surface_y = sea_level_y + batch.displacements_m[0][1];
+    // Use batch.stamp to associate the sample with the original probe position.
+}
+```
+
+Input coordinates are on the undisplaced world plane. Results sum the three mip-zero
+repeat-filtered cascades in `[dx, dy, dz]` order. The query samples the underlying displacement
+field independently of the camera, shore effects, and renderer-specific tiling.
+
 ### Running Examples & Tests
 
 ```bash
