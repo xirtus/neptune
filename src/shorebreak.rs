@@ -1108,11 +1108,40 @@ fn cove_bar_shift_cpu(z: f32) -> f32 {
     3.8 * (z * 0.042 + 0.55).sin() + 1.9 * (z * 0.075 - 0.3).cos()
 }
 
-/// Bathymetry & beach terrain height for the default curved emerald tropical cove.
-fn cove_bed_height_cpu(x: f32, z: f32) -> f32 {
-    let x_sh = cove_shore_x_cpu(z);
-    let u = x_sh - x; // > 0 seaward, < 0 dry beach
-    let cusp = 0.75 * (z * 0.145 + 0.4).sin() * (-u * u * 0.015).exp();
+/// Per-row precomputed `z`-only terms for [`cove_bed_height_cpu`].
+#[derive(Clone, Copy)]
+struct CoveRowTerms {
+    x_sh: f32,
+    cusp_z: f32,
+    dunes_z: f32,
+    headland_z: f32,
+    footprint_z_ok: bool,
+    z_sin_09: f32,
+    bar_s: f32,
+    toe_z: f32,
+}
+
+impl CoveRowTerms {
+    #[inline]
+    fn new(z: f32) -> Self {
+        Self {
+            x_sh: cove_shore_x_cpu(z),
+            cusp_z: 0.75 * (z * 0.145 + 0.4).sin(),
+            dunes_z: 0.55 * (0.65 + 0.35 * (z * 0.09).sin()) * smoothstep(18.0, -55.0, z),
+            headland_z: 8.4 * smoothstep(-58.0, -108.0, z),
+            footprint_z_ok: (-26.0..38.0).contains(&z),
+            z_sin_09: z * 0.9,
+            bar_s: cove_bar_shift_cpu(z),
+            toe_z: 1.9 * smoothstep(-82.0, -116.0, z),
+        }
+    }
+}
+
+/// Bathymetry & beach terrain height using precomputed row terms for `z`.
+#[inline]
+fn cove_bed_height_with_row(x: f32, z: f32, row: CoveRowTerms) -> f32 {
+    let u = row.x_sh - x; // > 0 seaward, < 0 dry beach
+    let cusp = row.cusp_z * (-u * u * 0.015).exp();
     let u_eff = u + cusp;
 
     if u_eff <= 0.0 {
@@ -1120,16 +1149,25 @@ fn cove_bed_height_cpu(x: f32, z: f32) -> f32 {
         // Flat gentle golden beach rising modestly inland; distant headland rises ONLY at z < -62!
         let beach = (inland * 0.068).min(1.65)
             + 0.02 * (inland * 0.19).sin() * smoothstep(3.0, 14.0, inland);
-        let dunes = 0.55 * smoothstep(14.0, 36.0, inland) * (0.65 + 0.35 * (z * 0.09).sin())
-            * smoothstep(18.0, -55.0, z);
-        let headland_mask = smoothstep(-58.0, -108.0, z) * smoothstep(1.0, 20.0, inland);
-        let crag = 0.22 * (x * 0.21 - z * 0.17).sin() * (z * 0.27 + x * 0.14).cos()
-            + 0.11 * (x * 0.43 + z * 0.37).sin();
-        let ridge = 8.4
-            * headland_mask
-            * (0.64 + 0.30 * (x * 0.07 + z * 0.055).sin() * (z * 0.08 - x * 0.05).cos() + crag);
-        let footprint_dimple = if (-26.0..38.0).contains(&z) && (3.2..16.0).contains(&inland) {
-            let p = (z * 0.9 + (inland * 0.65).sin()).sin() * (inland * 1.4).cos();
+        let dunes = row.dunes_z * smoothstep(14.0, 36.0, inland);
+        let ridge = if row.headland_z > 0.0 {
+            let headland_mask = smoothstep(1.0, 20.0, inland);
+            if headland_mask > 0.0 {
+                let crag = 0.22 * (x * 0.21 - z * 0.17).sin() * (z * 0.27 + x * 0.14).cos()
+                    + 0.11 * (x * 0.43 + z * 0.37).sin();
+                row.headland_z
+                    * headland_mask
+                    * (0.64
+                        + 0.30 * (x * 0.07 + z * 0.055).sin() * (z * 0.08 - x * 0.05).cos()
+                        + crag)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let footprint_dimple = if row.footprint_z_ok && (3.2..16.0).contains(&inland) {
+            let p = (row.z_sin_09 + (inland * 0.65).sin()).sin() * (inland * 1.4).cos();
             -0.018 * smoothstep(0.75, 0.98, p)
         } else {
             0.0
@@ -1138,28 +1176,64 @@ fn cove_bed_height_cpu(x: f32, z: f32) -> f32 {
     }
 
     // Seaward profile: shallow sandy apron -> steep inner shorebreak bar -> mid bar -> outer reef -> slope.
-    let bar_s = cove_bar_shift_cpu(z);
     let base_slope = -0.072 * u_eff - 0.00058 * u_eff * u_eff;
-    let inner_bar = 0.48 * (-((u_eff - (14.8 + bar_s * 0.45)) / 4.8).powi(2)).exp();
-    let inner_trough = -0.34 * (-((u_eff - (22.5 + bar_s * 0.45)) / 4.6).powi(2)).exp();
-    let mid_bar = 0.88 * (-((u_eff - (32.5 + bar_s * 0.72)) / 6.8).powi(2)).exp();
-    let outer_reef = 1.15 * (-((u_eff - (54.5 + bar_s * 0.95)) / 9.2).powi(2)).exp();
+    let d_inner = (u_eff - (14.8 + row.bar_s * 0.45)) * (1.0 / 4.8);
+    let d_trough = (u_eff - (22.5 + row.bar_s * 0.45)) * (1.0 / 4.6);
+    let d_mid = (u_eff - (32.5 + row.bar_s * 0.72)) * (1.0 / 6.8);
+    let d_outer = (u_eff - (54.5 + row.bar_s * 0.95)) * (1.0 / 9.2);
+    let inner_bar = 0.48 * (-d_inner * d_inner).exp();
+    let inner_trough = -0.34 * (-d_trough * d_trough).exp();
+    let mid_bar = 0.88 * (-d_mid * d_mid).exp();
+    let outer_reef = 1.15 * (-d_outer * d_outer).exp();
     let micro_ripple = 0.025 * (u_eff * 2.1 + z * 0.45).sin() * smoothstep(28.0, 4.0, u_eff);
     let bed = base_slope + inner_bar + inner_trough + mid_bar + outer_reef + micro_ripple;
 
     // Distant headland rocky toe dipping into sea around z < -92.
-    let toe = 1.9 * smoothstep(-82.0, -116.0, z) * smoothstep(26.0, 2.0, u_eff);
+    let toe = if row.toe_z > 0.0 {
+        row.toe_z * smoothstep(26.0, 2.0, u_eff)
+    } else {
+        0.0
+    };
     (bed + toe).min(-0.02)
+}
+
+/// Bathymetry & beach terrain height for the default curved emerald tropical cove.
+#[inline]
+fn cove_bed_height_cpu(x: f32, z: f32) -> f32 {
+    cove_bed_height_with_row(x, z, CoveRowTerms::new(z))
+}
+
+/// Build the default curved-cove bathymetry grid hoisting `z`-only trig/smoothsteps per row.
+fn build_cove_bed_grid(grid_dim: u32, cfg: &ShorebreakConfig) -> Vec<f32> {
+    let g = grid_dim as usize;
+    let [dx, dz] = cfg.cell_size_xz();
+    let ox = cfg.domain_origin_xz[0];
+    let oz = cfg.domain_origin_xz[1];
+    let mut bed_heights = Vec::with_capacity(g * g);
+    for j in 0..g {
+        let z = oz + (j as f32 + 0.5) * dz;
+        let row = CoveRowTerms::new(z);
+        for i in 0..g {
+            let x = ox + (i as f32 + 0.5) * dx;
+            bed_heights.push(cove_bed_height_with_row(x, z, row));
+        }
+    }
+    bed_heights
+}
+
+#[inline]
+fn dispersive_celerity_with_k0(depth_m: f32, k0: f32, g_over_k0: f32) -> f32 {
+    let d = depth_m.max(0.12);
+    let kd = (k0 * d).clamp(1e-4, 20.0);
+    (g_over_k0 * kd.tanh()).sqrt().max(0.4)
 }
 
 /// Finite-depth dispersive shallow-water celerity `c(d) = sqrt((g/k0) * tanh(k0 * max(d, 0.12)))`.
 #[inline]
 pub fn dispersive_celerity(depth_m: f32, period_s: f32) -> f32 {
-    let d = depth_m.max(0.12);
     let omega = (2.0 * PI) / period_s.max(2.0);
     let k0 = (omega * omega) / SHOREBREAK_GRAVITY;
-    let kd = (k0 * d).clamp(1e-4, 20.0);
-    ((SHOREBREAK_GRAVITY / k0) * kd.tanh()).sqrt().max(0.4)
+    dispersive_celerity_with_k0(depth_m, k0, SHOREBREAK_GRAVITY / k0)
 }
 
 /// Closed-form shoaling cross-shore coordinate `u(tau)` matching `du/dtau = sqrt(g * (0.32 + 0.048 * u))`.
@@ -1195,6 +1269,30 @@ fn iribarren_number(slope_tan: f32, height_m: f32, period_s: f32) -> f32 {
     (slope_tan.max(0.015) / steepness.max(0.02)).clamp(0.15, 3.5)
 }
 
+/// Lightweight crest position and shoreward normal X used to select the nearest wave line
+/// without evaluating bathymetry, Iribarren classification, or ballistic jet geometry.
+#[inline]
+fn wave_line_crest_and_nx(
+    line_idx: usize,
+    z: f32,
+    time_s: f32,
+    period: f32,
+    total_p: f32,
+    tau_base: f32,
+    x_sh: f32,
+    dx_dz_shore: f32,
+) -> (f32, f32, f32, f32, f32) {
+    let tau_s = (tau_base + (line_idx as f32) * period - time_s).rem_euclid(total_p);
+    let u_base = shoal_u_of_tau(tau_s);
+    let excess = (u_base - 12.0).max(0.0);
+    let snell_bend = excess * 0.0022 * (z - 10.0);
+    let u_crest = (u_base + snell_bend).max(0.0);
+    let x_crest = x_sh - u_crest;
+    let dx_dz = dx_dz_shore - excess * 0.0022;
+    let inv_t_len = 1.0 / (dx_dz * dx_dz + 1.0).sqrt().max(1e-4);
+    (tau_s, u_crest, x_crest, dx_dz, inv_t_len)
+}
+
 /// Evaluate complete parametric breaking-wave column state for a wave line at alongshore `z`.
 fn eval_wave_line_cpu(
     line_idx: usize,
@@ -1204,18 +1302,22 @@ fn eval_wave_line_cpu(
 ) -> WaveLineState {
     let period = cfg.wave_line_period_s.max(2.0);
     let total_p = period * (ACTIVE_WAVE_LINES as f32);
-    let tau_s = (cfg.tau_phase_base_s + (line_idx as f32) * period - time_s).rem_euclid(total_p);
-    let u_base = shoal_u_of_tau(tau_s);
-    let snell_bend = (u_base - 12.0).max(0.0) * 0.0022 * (z - 10.0);
-    let u_crest = (u_base + snell_bend).max(0.0);
     let x_sh = cove_shore_x_cpu(z);
-    let x_crest = x_sh - u_crest;
+    let dx_dz_shore = cove_shore_dx_dz_cpu(z);
+    let (tau_s, u_crest, x_crest, dx_dz, inv_t_len) = wave_line_crest_and_nx(
+        line_idx,
+        z,
+        time_s,
+        period,
+        total_p,
+        cfg.tau_phase_base_s,
+        x_sh,
+        dx_dz_shore,
+    );
 
     // Local curved shoreline tangent & shoreward normal.
-    let dx_dz = cove_shore_dx_dz_cpu(z) - (u_base - 12.0).max(0.0) * 0.0022;
-    let t_len = (dx_dz * dx_dz + 1.0).sqrt().max(1e-4);
-    let t_along = [dx_dz / t_len, 1.0 / t_len];
-    let n_shore = [1.0 / t_len, -dx_dz / t_len];
+    let t_along = [dx_dz * inv_t_len, inv_t_len];
+    let n_shore = [inv_t_len, -dx_dz * inv_t_len];
 
     let bed_y = cove_bed_height_cpu(x_crest, z);
     let depth_m = (cfg.sea_level_y - bed_y).max(0.18);
@@ -1361,125 +1463,215 @@ fn solve_eikonal_cpu(
         .wave_trains
         .first()
         .map_or(0.14, |w| w.approach_angle_rad);
-    let c0 = dispersive_celerity(12.0, period);
+    let omega = (2.0 * PI) / period.max(2.0);
+    let k0 = (omega * omega) / SHOREBREAK_GRAVITY;
+    let g_over_k0 = SHOREBREAK_GRAVITY / k0;
+    let c0 = dispersive_celerity_with_k0(12.0, k0, g_over_k0);
+    let sin_angle_over_c0 = angle.sin() / c0;
 
-    let mut slowness = vec![1.0_f32 / c0; n];
+    // Store pre-scaled `sh = h_avg / c` directly to eliminate 16 multiplies per cell during sweeps.
+    let mut sh = vec![h_avg / c0; n];
     let mut phi = vec![1.0e5_f32; n];
+    let oz = cfg.domain_origin_xz[1];
     for j in 0..g {
-        let z = cfg.domain_origin_xz[1] + (j as f32 + 0.5) * dz;
+        let z = oz + (j as f32 + 0.5) * dz;
+        let row_off = j * g;
         // Seed offshore western boundary (i = 0) with incoming oblique swell phase.
-        phi[j * g] = ((z - cfg.domain_origin_xz[1]) * angle.sin() / c0).max(0.0);
+        phi[row_off] = ((z - oz) * sin_angle_over_c0).max(0.0);
         for i in 0..g {
-            let idx = j * g + i;
+            let idx = row_off + i;
             let d = (cfg.sea_level_y - bed_heights[idx]).max(0.12);
-            let c = dispersive_celerity(d, period);
-            slowness[idx] = 1.0 / c;
+            let c = dispersive_celerity_with_k0(d, k0, g_over_k0);
+            sh[idx] = h_avg / c;
         }
     }
 
-    let godunov = |ax: f32, az: f32, s: f32, h: f32| -> f32 {
-        let sh = s * h;
+    #[inline(always)]
+    fn godunov_sh(ax: f32, az: f32, sh_cell: f32) -> f32 {
         let diff = (ax - az).abs();
-        if diff >= sh {
-            ax.min(az) + sh
+        if diff >= sh_cell {
+            ax.min(az) + sh_cell
         } else {
-            0.5 * (ax + az + (2.0 * sh * sh - diff * diff).max(0.0).sqrt())
+            0.5 * (ax + az + (2.0 * sh_cell * sh_cell - diff * diff).max(0.0).sqrt())
         }
-    };
+    }
 
-    // Four Gauss-Seidel sweeping passes yield converged Snell-refracted arrival times.
+    #[inline(always)]
+    fn relax_cell(phi: &mut [f32], sh: &[f32], idx: usize, ax: f32, az: f32, changed: &mut bool) {
+        let cand = godunov_sh(ax, az, sh[idx]);
+        if cand < phi[idx] {
+            phi[idx] = cand;
+            *changed = true;
+        }
+    }
+
+    // Four Gauss-Seidel sweeping passes yield converged Snell-refracted arrival times;
+    // split interior from borders to eliminate per-cell bounds branches and exit early once converged.
     for _pass in 0..4 {
+        let mut changed = false;
         // +i, +j
         for j in 0..g {
-            for i in 1..g {
-                let idx = j * g + i;
-                let ax = phi[idx - 1].min(if i + 1 < g { phi[idx + 1] } else { 1.0e5 });
-                let az = (if j > 0 { phi[idx - g] } else { 1.0e5 })
-                    .min(if j + 1 < g { phi[idx + g] } else { 1.0e5 });
-                let cand = godunov(ax, az, slowness[idx], h_avg);
-                if cand < phi[idx] {
-                    phi[idx] = cand;
+            let row = j * g;
+            let has_top = j > 0;
+            let has_bot = j + 1 < g;
+            if has_top && has_bot {
+                for i in 1..(g - 1) {
+                    let idx = row + i;
+                    let ax = phi[idx - 1].min(phi[idx + 1]);
+                    let az = phi[idx - g].min(phi[idx + g]);
+                    relax_cell(&mut phi, &sh, idx, ax, az, &mut changed);
+                }
+                if g > 1 {
+                    let idx = row + g - 1;
+                    let ax = phi[idx - 1];
+                    let az = phi[idx - g].min(phi[idx + g]);
+                    relax_cell(&mut phi, &sh, idx, ax, az, &mut changed);
+                }
+            } else {
+                for i in 1..g {
+                    let idx = row + i;
+                    let ax = phi[idx - 1].min(if i + 1 < g { phi[idx + 1] } else { 1.0e5 });
+                    let az = (if has_top { phi[idx - g] } else { 1.0e5 })
+                        .min(if has_bot { phi[idx + g] } else { 1.0e5 });
+                    relax_cell(&mut phi, &sh, idx, ax, az, &mut changed);
                 }
             }
         }
         // +i, -j
         for j in (0..g).rev() {
-            for i in 1..g {
-                let idx = j * g + i;
-                let ax = phi[idx - 1].min(if i + 1 < g { phi[idx + 1] } else { 1.0e5 });
-                let az = (if j > 0 { phi[idx - g] } else { 1.0e5 })
-                    .min(if j + 1 < g { phi[idx + g] } else { 1.0e5 });
-                let cand = godunov(ax, az, slowness[idx], h_avg);
-                if cand < phi[idx] {
-                    phi[idx] = cand;
+            let row = j * g;
+            let has_top = j > 0;
+            let has_bot = j + 1 < g;
+            if has_top && has_bot {
+                for i in 1..(g - 1) {
+                    let idx = row + i;
+                    let ax = phi[idx - 1].min(phi[idx + 1]);
+                    let az = phi[idx - g].min(phi[idx + g]);
+                    relax_cell(&mut phi, &sh, idx, ax, az, &mut changed);
+                }
+                if g > 1 {
+                    let idx = row + g - 1;
+                    let ax = phi[idx - 1];
+                    let az = phi[idx - g].min(phi[idx + g]);
+                    relax_cell(&mut phi, &sh, idx, ax, az, &mut changed);
+                }
+            } else {
+                for i in 1..g {
+                    let idx = row + i;
+                    let ax = phi[idx - 1].min(if i + 1 < g { phi[idx + 1] } else { 1.0e5 });
+                    let az = (if has_top { phi[idx - g] } else { 1.0e5 })
+                        .min(if has_bot { phi[idx + g] } else { 1.0e5 });
+                    relax_cell(&mut phi, &sh, idx, ax, az, &mut changed);
                 }
             }
         }
         // -i, +j
         for j in 0..g {
-            for i in (1..g).rev() {
-                let idx = j * g + i;
-                let ax = phi[idx - 1].min(if i + 1 < g { phi[idx + 1] } else { 1.0e5 });
-                let az = (if j > 0 { phi[idx - g] } else { 1.0e5 })
-                    .min(if j + 1 < g { phi[idx + g] } else { 1.0e5 });
-                let cand = godunov(ax, az, slowness[idx], h_avg);
-                if cand < phi[idx] {
-                    phi[idx] = cand;
+            let row = j * g;
+            let has_top = j > 0;
+            let has_bot = j + 1 < g;
+            if has_top && has_bot {
+                if g > 1 {
+                    let idx = row + g - 1;
+                    let ax = phi[idx - 1];
+                    let az = phi[idx - g].min(phi[idx + g]);
+                    relax_cell(&mut phi, &sh, idx, ax, az, &mut changed);
+                }
+                for i in (1..(g - 1)).rev() {
+                    let idx = row + i;
+                    let ax = phi[idx - 1].min(phi[idx + 1]);
+                    let az = phi[idx - g].min(phi[idx + g]);
+                    relax_cell(&mut phi, &sh, idx, ax, az, &mut changed);
+                }
+            } else {
+                for i in (1..g).rev() {
+                    let idx = row + i;
+                    let ax = phi[idx - 1].min(if i + 1 < g { phi[idx + 1] } else { 1.0e5 });
+                    let az = (if has_top { phi[idx - g] } else { 1.0e5 })
+                        .min(if has_bot { phi[idx + g] } else { 1.0e5 });
+                    relax_cell(&mut phi, &sh, idx, ax, az, &mut changed);
                 }
             }
         }
         // -i, -j
         for j in (0..g).rev() {
-            for i in (1..g).rev() {
-                let idx = j * g + i;
-                let ax = phi[idx - 1].min(if i + 1 < g { phi[idx + 1] } else { 1.0e5 });
-                let az = (if j > 0 { phi[idx - g] } else { 1.0e5 })
-                    .min(if j + 1 < g { phi[idx + g] } else { 1.0e5 });
-                let cand = godunov(ax, az, slowness[idx], h_avg);
-                if cand < phi[idx] {
-                    phi[idx] = cand;
+            let row = j * g;
+            let has_top = j > 0;
+            let has_bot = j + 1 < g;
+            if has_top && has_bot {
+                if g > 1 {
+                    let idx = row + g - 1;
+                    let ax = phi[idx - 1];
+                    let az = phi[idx - g].min(phi[idx + g]);
+                    relax_cell(&mut phi, &sh, idx, ax, az, &mut changed);
+                }
+                for i in (1..(g - 1)).rev() {
+                    let idx = row + i;
+                    let ax = phi[idx - 1].min(phi[idx + 1]);
+                    let az = phi[idx - g].min(phi[idx + g]);
+                    relax_cell(&mut phi, &sh, idx, ax, az, &mut changed);
+                }
+            } else {
+                for i in (1..g).rev() {
+                    let idx = row + i;
+                    let ax = phi[idx - 1].min(if i + 1 < g { phi[idx + 1] } else { 1.0e5 });
+                    let az = (if has_top { phi[idx - g] } else { 1.0e5 })
+                        .min(if has_bot { phi[idx + g] } else { 1.0e5 });
+                    relax_cell(&mut phi, &sh, idx, ax, az, &mut changed);
                 }
             }
         }
+        if !changed {
+            break;
+        }
     }
 
+    let inv_dx = 1.0 / dx;
+    let inv_2dx = 0.5 / dx;
+    let inv_dz = 1.0 / dz;
+    let inv_2dz = 0.5 / dz;
     let mut dirs = vec![[1.0_f32, 0.0_f32]; n];
     for j in 0..g {
         let jm = j.saturating_sub(1);
         let jp = (j + 1).min(g - 1);
+        let dz_scale = if jp - jm == 2 { inv_2dz } else { inv_dz };
+        let row = j * g;
         for i in 0..g {
             let im = i.saturating_sub(1);
             let ip = (i + 1).min(g - 1);
-            let dphi_dx = (phi[j * g + ip] - phi[j * g + im]) / (((ip - im) as f32).max(1.0) * dx);
-            let dphi_dz = (phi[jp * g + i] - phi[jm * g + i]) / (((jp - jm) as f32).max(1.0) * dz);
-            let len = dphi_dx.hypot(dphi_dz);
-            if len > 1e-5 {
-                dirs[j * g + i] = [dphi_dx / len, dphi_dz / len];
+            let dx_scale = if ip - im == 2 { inv_2dx } else { inv_dx };
+            let dphi_dx = (phi[row + ip] - phi[row + im]) * dx_scale;
+            let dphi_dz = (phi[jp * g + i] - phi[jm * g + i]) * dz_scale;
+            let len_sq = dphi_dx * dphi_dx + dphi_dz * dphi_dz;
+            if len_sq > 1e-10 {
+                let inv_len = 1.0 / len_sq.sqrt();
+                dirs[row + i] = [dphi_dx * inv_len, dphi_dz * inv_len];
             }
         }
     }
 
     // Green's law shoaling + smooth wave-ray convergence focusing (-div(wave_dir)).
     let mut focusing = vec![1.0_f32; n];
+    let c0_over_h = c0 / h_avg;
     for j in 0..g {
         let jm = j.saturating_sub(1);
         let jp = (j + 1).min(g - 1);
+        let dz_scale = if jp - jm == 2 { inv_2dz } else { inv_dz };
+        let row = j * g;
         for i in 0..g {
             let im = i.saturating_sub(1);
             let ip = (i + 1).min(g - 1);
-            let idx = j * g + i;
-            let div_x =
-                (dirs[j * g + ip][0] - dirs[j * g + im][0]) / (((ip - im) as f32).max(1.0) * dx);
-            let div_z =
-                (dirs[jp * g + i][1] - dirs[jm * g + i][1]) / (((jp - jm) as f32).max(1.0) * dz);
+            let dx_scale = if ip - im == 2 { inv_2dx } else { inv_dx };
+            let idx = row + i;
+            let div_x = (dirs[row + ip][0] - dirs[row + im][0]) * dx_scale;
+            let div_z = (dirs[jp * g + i][1] - dirs[jm * g + i][1]) * dz_scale;
             let conv = -(div_x + div_z);
-            let c_local = (1.0 / slowness[idx]).max(0.5);
-            let green = (c0 / c_local).sqrt().clamp(0.85, 1.55);
+            let green = (c0_over_h * sh[idx]).min(c0 / 0.5).sqrt().clamp(0.85, 1.55);
             focusing[idx] = (green * (1.0 + 3.2 * conv)).clamp(0.65, 1.85);
         }
     }
 
-    (phi, slowness, dirs, focusing)
+    (phi, sh, dirs, focusing)
 }
 
 /// Signed distance to shoreline (`> 0` seaward, `< 0` dry land) via fast 2-pass chamfer sweep.
@@ -1487,73 +1679,115 @@ fn compute_signed_shore_distance(bed_heights: &[f32], grid_dim: u32, cfg: &Shore
     let g = grid_dim as usize;
     let n = g * g;
     let [dx, dz] = cfg.cell_size_xz();
-    let diag = dx.hypot(dz);
+    let diag = (dx * dx + dz * dz).sqrt();
+    let sea_y = cfg.sea_level_y;
+    let edge_seed = 0.5 * dx.min(dz);
+    let mut wet = vec![0u8; n];
+    for idx in 0..n {
+        wet[idx] = u8::from(bed_heights[idx] < sea_y);
+    }
+
     let mut dist = vec![1.0e4_f32; n];
     for j in 0..g {
-        for i in 0..g {
-            let idx = j * g + i;
-            let wet = bed_heights[idx] < cfg.sea_level_y;
-            let mut is_edge = false;
-            for (di, dj) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
-                let ni = i as isize + di;
-                let nj = j as isize + dj;
-                if ni >= 0 && ni < g as isize && nj >= 0 && nj < g as isize {
-                    let n_wet = bed_heights[nj as usize * g + ni as usize] < cfg.sea_level_y;
-                    if n_wet != wet {
-                        is_edge = true;
-                        break;
-                    }
+        let row = j * g;
+        if j > 0 && j + 1 < g && g > 2 {
+            let w0 = wet[row];
+            if (wet[row + 1] != w0) | (wet[row - g] != w0) | (wet[row + g] != w0) {
+                dist[row] = edge_seed;
+            }
+            for i in 1..(g - 1) {
+                let idx = row + i;
+                let w = wet[idx];
+                if (wet[idx - 1] != w) | (wet[idx + 1] != w) | (wet[idx - g] != w) | (wet[idx + g] != w) {
+                    dist[idx] = edge_seed;
                 }
             }
-            if is_edge {
-                dist[idx] = 0.5 * dx.min(dz);
+            let last = row + g - 1;
+            let wl = wet[last];
+            if (wet[last - 1] != wl) | (wet[last - g] != wl) | (wet[last + g] != wl) {
+                dist[last] = edge_seed;
+            }
+        } else {
+            for i in 0..g {
+                let idx = row + i;
+                let w = wet[idx];
+                let mut is_edge = false;
+                if i > 0 && wet[idx - 1] != w { is_edge = true; }
+                if i + 1 < g && wet[idx + 1] != w { is_edge = true; }
+                if j > 0 && wet[idx - g] != w { is_edge = true; }
+                if j + 1 < g && wet[idx + g] != w { is_edge = true; }
+                if is_edge {
+                    dist[idx] = edge_seed;
+                }
             }
         }
     }
 
     for _ in 0..2 {
         for j in 0..g {
-            for i in 0..g {
-                let idx = j * g + i;
-                let mut d = dist[idx];
-                if i > 0 {
-                    d = d.min(dist[idx - 1] + dx);
+            let row = j * g;
+            if j > 0 && g > 2 {
+                dist[row] = dist[row].min(dist[row - g] + dz).min(dist[row - g + 1] + diag);
+                for i in 1..(g - 1) {
+                    let idx = row + i;
+                    let d = dist[idx]
+                        .min(dist[idx - 1] + dx)
+                        .min(dist[idx - g] + dz)
+                        .min(dist[idx - g - 1] + diag)
+                        .min(dist[idx - g + 1] + diag);
+                    dist[idx] = d;
                 }
-                if j > 0 {
-                    d = d.min(dist[idx - g] + dz);
+                let last = row + g - 1;
+                dist[last] = dist[last]
+                    .min(dist[last - 1] + dx)
+                    .min(dist[last - g] + dz)
+                    .min(dist[last - g - 1] + diag);
+            } else {
+                for i in 0..g {
+                    let idx = row + i;
+                    let mut d = dist[idx];
+                    if i > 0 { d = d.min(dist[idx - 1] + dx); }
+                    if j > 0 { d = d.min(dist[idx - g] + dz); }
+                    if i > 0 && j > 0 { d = d.min(dist[idx - g - 1] + diag); }
+                    if i + 1 < g && j > 0 { d = d.min(dist[idx - g + 1] + diag); }
+                    dist[idx] = d;
                 }
-                if i > 0 && j > 0 {
-                    d = d.min(dist[idx - g - 1] + diag);
-                }
-                if i + 1 < g && j > 0 {
-                    d = d.min(dist[idx - g + 1] + diag);
-                }
-                dist[idx] = d;
             }
         }
         for j in (0..g).rev() {
-            for i in (0..g).rev() {
-                let idx = j * g + i;
-                let mut d = dist[idx];
-                if i + 1 < g {
-                    d = d.min(dist[idx + 1] + dx);
+            let row = j * g;
+            if j + 1 < g && g > 2 {
+                let last = row + g - 1;
+                dist[last] = dist[last].min(dist[last + g] + dz).min(dist[last + g - 1] + diag);
+                for i in (1..(g - 1)).rev() {
+                    let idx = row + i;
+                    let d = dist[idx]
+                        .min(dist[idx + 1] + dx)
+                        .min(dist[idx + g] + dz)
+                        .min(dist[idx + g + 1] + diag)
+                        .min(dist[idx + g - 1] + diag);
+                    dist[idx] = d;
                 }
-                if j + 1 < g {
-                    d = d.min(dist[idx + g] + dz);
+                dist[row] = dist[row]
+                    .min(dist[row + 1] + dx)
+                    .min(dist[row + g] + dz)
+                    .min(dist[row + g + 1] + diag);
+            } else {
+                for i in (0..g).rev() {
+                    let idx = row + i;
+                    let mut d = dist[idx];
+                    if i + 1 < g { d = d.min(dist[idx + 1] + dx); }
+                    if j + 1 < g { d = d.min(dist[idx + g] + dz); }
+                    if i + 1 < g && j + 1 < g { d = d.min(dist[idx + g + 1] + diag); }
+                    if i > 0 && j + 1 < g { d = d.min(dist[idx + g - 1] + diag); }
+                    dist[idx] = d;
                 }
-                if i + 1 < g && j + 1 < g {
-                    d = d.min(dist[idx + g + 1] + diag);
-                }
-                if i > 0 && j + 1 < g {
-                    d = d.min(dist[idx + g - 1] + diag);
-                }
-                dist[idx] = d;
             }
         }
     }
 
     for idx in 0..n {
-        if bed_heights[idx] >= cfg.sea_level_y {
+        if wet[idx] == 0 {
             dist[idx] = -dist[idx];
         }
     }
@@ -1648,27 +1882,8 @@ pub struct ShorebreakField {
 }
 
 impl ShorebreakField {
-    /// Build a CPU-only curved emerald cove field (useful for headless physics tests and servers).
-    #[must_use]
-    pub fn new_cpu(config: ShorebreakConfig) -> Self {
-        Self::from_height_fn_cpu(config, cove_bed_height_cpu)
-    }
-
-    /// Build a CPU-only field from any terrain/seabed height callback `Fn(world_x, world_z) -> y`.
-    #[must_use]
-    pub fn from_height_fn_cpu(mut config: ShorebreakConfig, height_fn: impl Fn(f32, f32) -> f32) -> Self {
-        let grid_dim = config.sanitized_grid_dim();
+    fn from_bed_heights(mut config: ShorebreakConfig, grid_dim: u32, bed_heights: Vec<f32>) -> Self {
         config.grid_dim = grid_dim;
-        let g = grid_dim as usize;
-        let [dx, dz] = config.cell_size_xz();
-        let mut bed_heights = Vec::with_capacity(g * g);
-        for j in 0..g {
-            let z = config.domain_origin_xz[1] + (j as f32 + 0.5) * dz;
-            for i in 0..g {
-                let x = config.domain_origin_xz[0] + (i as f32 + 0.5) * dx;
-                bed_heights.push(height_fn(x, z));
-            }
-        }
         let shore_dist = compute_signed_shore_distance(&bed_heights, grid_dim, &config);
         let (arrival_phi_s, _slowness, wave_dir_xz, focusing_amp) =
             solve_eikonal_cpu(&bed_heights, grid_dim, &config);
@@ -1690,9 +1905,34 @@ impl ShorebreakField {
         }
     }
 
+    /// Build a CPU-only curved emerald cove field (useful for headless physics tests and servers).
+    #[must_use]
+    pub fn new_cpu(config: ShorebreakConfig) -> Self {
+        let grid_dim = config.sanitized_grid_dim();
+        let bed_heights = build_cove_bed_grid(grid_dim, &config);
+        Self::from_bed_heights(config, grid_dim, bed_heights)
+    }
+
+    /// Build a CPU-only field from any terrain/seabed height callback `Fn(world_x, world_z) -> y`.
+    #[must_use]
+    pub fn from_height_fn_cpu(config: ShorebreakConfig, height_fn: impl Fn(f32, f32) -> f32) -> Self {
+        let grid_dim = config.sanitized_grid_dim();
+        let g = grid_dim as usize;
+        let [dx, dz] = config.cell_size_xz();
+        let mut bed_heights = Vec::with_capacity(g * g);
+        for j in 0..g {
+            let z = config.domain_origin_xz[1] + (j as f32 + 0.5) * dz;
+            for i in 0..g {
+                let x = config.domain_origin_xz[0] + (i as f32 + 0.5) * dx;
+                bed_heights.push(height_fn(x, z));
+            }
+        }
+        Self::from_bed_heights(config, grid_dim, bed_heights)
+    }
+
     /// Create the default curved emerald tropical cove field backed by `wgpu` GPU resources.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, config: ShorebreakConfig) -> Result<Self, NeptuneError> {
-        let mut field = Self::from_height_fn_cpu(config, cove_bed_height_cpu);
+        let mut field = Self::new_cpu(config);
         field.init_gpu(device, queue)?;
         Ok(field)
     }
@@ -2463,49 +2703,96 @@ impl ShorebreakField {
         })
     }
 
+    #[inline]
+    fn sample_depth_m(&self, world_x: f32, world_z: f32) -> f32 {
+        let u = (world_x - self.config.domain_origin_xz[0]) / self.config.domain_size_xz[0];
+        let v = (world_z - self.config.domain_origin_xz[1]) / self.config.domain_size_xz[1];
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return 4.0;
+        }
+        let g = self.grid_dim as usize;
+        let fx = (u * (g as f32) - 0.5).clamp(0.0, (g - 1) as f32);
+        let fz = (v * (g as f32) - 0.5).clamp(0.0, (g - 1) as f32);
+        let i0 = fx.floor() as usize;
+        let j0 = fz.floor() as usize;
+        let i1 = (i0 + 1).min(g - 1);
+        let j1 = (j0 + 1).min(g - 1);
+        let tx = fx - (i0 as f32);
+        let tz = fz - (j0 as f32);
+        let row0 = j0 * g;
+        let row1 = j1 * g;
+        let a = lerp(self.bed_heights[row0 + i0], self.bed_heights[row0 + i1], tx);
+        let b = lerp(self.bed_heights[row1 + i0], self.bed_heights[row1 + i1], tx);
+        (self.config.sea_level_y - lerp(a, b, tz)).max(0.0)
+    }
+
     /// Wild Bet #7: CPU shorebreak barrel query returning floor/ceiling clearance, lip thickness,
     /// air-pocket test, oriented 3D normal (even pointing downward on the inner roof!), zone, and
     /// constitutive [`WaveResponseCard`].
     #[must_use]
     pub fn query_shorebreak_tube(&self, world_xz: [f32; 2], y: f32, time_s: f32) -> TubeQueryResult {
-        let [wx, wz] = world_xz;
-        let bathy = self.sample_bathymetry(wx, wz).unwrap_or(BathymetrySample {
-            bed_height_y: -4.0,
-            depth_m: 4.0,
-            shore_distance_m: 40.0,
-            slope_tan: 0.06,
-            arrival_phi_s: 0.0,
-            wave_dir_xz: [1.0, 0.0],
-            focusing_amp: 1.0,
-        });
+        let depth_m = self.sample_depth_m(world_xz[0], world_xz[1]);
+        self.query_shorebreak_tube_with_depth(world_xz, y, time_s, depth_m)
+    }
 
-        let mut best_line = eval_wave_line_cpu(0, wz, time_s, &self.config);
+    fn query_shorebreak_tube_with_depth(
+        &self,
+        world_xz: [f32; 2],
+        y: f32,
+        time_s: f32,
+        depth_m: f32,
+    ) -> TubeQueryResult {
+        let [wx, wz] = world_xz;
+        let period = self.config.wave_line_period_s.max(2.0);
+        let total_p = period * (ACTIVE_WAVE_LINES as f32);
+        let x_sh = cove_shore_x_cpu(wz);
+        let dx_dz_shore = cove_shore_dx_dz_cpu(wz);
+        let tau_base = self.config.tau_phase_base_s;
+
+        // Select the nearest wave line using only crest position & shoreward normal X,
+        // so full bathymetry/jet evaluation executes once instead of 1 + ACTIVE_WAVE_LINES times.
+        let mut best_idx = 0usize;
         let mut best_abs_l = f32::MAX;
         let mut best_l = 0.0_f32;
         for line_idx in 0..ACTIVE_WAVE_LINES {
-            let ws = eval_wave_line_cpu(line_idx, wz, time_s, &self.config);
-            let rel_x = wx - ws.x_crest;
-            let l = rel_x * ws.n_shore_xz[0];
+            let (_, _, x_crest, _, inv_t_len) = wave_line_crest_and_nx(
+                line_idx,
+                wz,
+                time_s,
+                period,
+                total_p,
+                tau_base,
+                x_sh,
+                dx_dz_shore,
+            );
+            let l = (wx - x_crest) * inv_t_len;
             if l.abs() < best_abs_l {
                 best_abs_l = l.abs();
                 best_l = l;
-                best_line = ws;
+                best_idx = line_idx;
             }
         }
+        let best_line = eval_wave_line_cpu(best_idx, wz, time_s, &self.config);
 
         let h = best_line.height_m;
         let l = best_l;
         let sea_y = self.config.sea_level_y;
 
         // Evaluate rideable wave floor (face / trough / back) ignoring overhanging lip.
+        let inv_q = 1.0 / best_line.q_face.max(0.2);
+        let inv_zt = 1.0 / best_line.zt_face.max(0.1);
+        let face_t_pow = if l > 0.0 && l < best_line.zt_face {
+            (l * inv_zt).powf(inv_q)
+        } else {
+            0.0
+        };
         let floor_rel = if l <= 0.0 {
             let s = (-l / best_line.back_len.max(0.5)).clamp(0.0, 1.0);
             h * 0.5 * (1.0 + (PI * s).cos())
         } else if l >= best_line.zt_face {
             -0.06 * h * (-((l - best_line.zt_face - 0.6) / (1.4 * h)).powi(2)).exp()
         } else {
-            let t = (l / best_line.zt_face.max(0.1)).powf(1.0 / best_line.q_face.max(0.2));
-            (h - best_line.thick_root) * (1.0 - t)
+            (h - best_line.thick_root) * (1.0 - face_t_pow)
         };
         let bore = 0.28 * h * (-((l - 0.18 * h) / (1.0 * h)).powi(2)).exp();
         let floor_y = sea_y + lerp(floor_rel, bore, best_line.collapse_c);
@@ -2577,25 +2864,26 @@ impl ShorebreakField {
 
         if !is_inside_air_pocket {
             let eps = 0.25;
-            let fl = if l - eps <= 0.0 {
-                let s = (-(l - eps) / best_line.back_len.max(0.5)).clamp(0.0, 1.0);
-                h * 0.5 * (1.0 + (PI * s).cos())
+            let dy_dl = if l > eps && l + eps < best_line.zt_face {
+                // Analytic derivative of (h - thick_root) * (1 - (l / zt)^(1 / q)) reuses `face_t_pow`.
+                -(h - best_line.thick_root) * inv_q * face_t_pow / l
             } else {
-                let t = ((l - eps) / best_line.zt_face.max(0.1))
-                    .clamp(0.0, 1.0)
-                    .powf(1.0 / best_line.q_face.max(0.2));
-                (h - best_line.thick_root) * (1.0 - t)
+                let fl = if l - eps <= 0.0 {
+                    let s = (-(l - eps) / best_line.back_len.max(0.5)).clamp(0.0, 1.0);
+                    h * 0.5 * (1.0 + (PI * s).cos())
+                } else {
+                    let t = ((l - eps) * inv_zt).clamp(0.0, 1.0).powf(inv_q);
+                    (h - best_line.thick_root) * (1.0 - t)
+                };
+                let fr = if l + eps <= 0.0 {
+                    let s = (-(l + eps) / best_line.back_len.max(0.5)).clamp(0.0, 1.0);
+                    h * 0.5 * (1.0 + (PI * s).cos())
+                } else {
+                    let t = ((l + eps) * inv_zt).clamp(0.0, 1.0).powf(inv_q);
+                    (h - best_line.thick_root) * (1.0 - t)
+                };
+                (fr - fl) / (2.0 * eps)
             };
-            let fr = if l + eps <= 0.0 {
-                let s = (-(l + eps) / best_line.back_len.max(0.5)).clamp(0.0, 1.0);
-                h * 0.5 * (1.0 + (PI * s).cos())
-            } else {
-                let t = ((l + eps) / best_line.zt_face.max(0.1))
-                    .clamp(0.0, 1.0)
-                    .powf(1.0 / best_line.q_face.max(0.2));
-                (h - best_line.thick_root) * (1.0 - t)
-            };
-            let dy_dl = (fr - fl) / (2.0 * eps);
             let n = Vec3::new(-dy_dl * best_line.n_shore_xz[0], 1.0, -dy_dl * best_line.n_shore_xz[1])
                 .normalize();
             normal = n.to_array();
@@ -2631,7 +2919,7 @@ impl ShorebreakField {
             wave_zone,
             response_card: &WAVE_RESPONSE_CARDS[wave_zone.card_index()],
             wave_height_m: h,
-            depth_m: bathy.depth_m,
+            depth_m,
             sediment_load: best_line.sediment,
         }
     }
@@ -2647,7 +2935,12 @@ impl ShorebreakField {
         bed_height_y: f32,
     ) -> Option<CoastalWaterSample> {
         let bathy = self.sample_bathymetry(world_x, world_z)?;
-        let tube = self.query_shorebreak_tube([world_x, world_z], self.config.sea_level_y, time_s);
+        let tube = self.query_shorebreak_tube_with_depth(
+            [world_x, world_z],
+            self.config.sea_level_y,
+            time_s,
+            bathy.depth_m,
+        );
 
         // Compute dynamic swash run-up sheet rushing up the beach face.
         let inland = -bathy.shore_distance_m;
@@ -2718,8 +3011,8 @@ impl ShorebreakField {
     /// Evaluate the dominant wave lines at a fixed alongshore coordinate for inspection/tests.
     #[must_use]
     pub fn wave_line_crest_xz(&self, line_idx: usize, z: f32, time_s: f32) -> [f32; 2] {
-        let ws = eval_wave_line_cpu(line_idx, z, time_s, &self.config);
-        [ws.x_crest, z]
+        let u_crest = wave_line_u_at_cpu(line_idx, z, time_s, &self.config);
+        [cove_shore_x_cpu(z) - u_crest, z]
     }
 }
 
@@ -10706,6 +10999,97 @@ mod tests {
             impacts[1].vel_foam_age[2] > impacts[2].vel_foam_age[2],
             "newer higher-rail carve in slot 1 should produce stronger foam boost than older slot 2"
         );
+    }
+
+    #[test]
+    fn shorebreak_cpu_parity_and_perf() {
+        let cfg = ShorebreakConfig::curved_emerald_cove();
+        let mut init_times = Vec::with_capacity(5);
+        let mut tube_times = Vec::with_capacity(5);
+        let mut water_times = Vec::with_capacity(5);
+        let mut crest_times = Vec::with_capacity(5);
+
+        let mut field = ShorebreakField::new_cpu(cfg.clone());
+        let mut tube_sum = 0.0_f64;
+        let mut water_sum = 0.0_f64;
+        let mut crest_sum = 0.0_f64;
+
+        for run in 0..6 {
+            let t0 = std::time::Instant::now();
+            field = ShorebreakField::new_cpu(cfg.clone());
+            let init_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+            let t1 = std::time::Instant::now();
+            tube_sum = 0.0;
+            for i in 0..10_000usize {
+                let wx = -65.0 + (i as f32 * 0.71) % 95.0;
+                let wz = -70.0 + (i as f32 * 1.13) % 130.0;
+                let y = -0.2 + (i as f32 * 0.17) % 3.2;
+                let ts = (i as f32 * 0.031) % 12.0;
+                let q = field.query_shorebreak_tube([wx, wz], y, ts);
+                tube_sum += f64::from(q.floor_y)
+                    + f64::from(q.ceiling_y.min(99.0))
+                    + f64::from(q.normal[0] + q.normal[1] + q.normal[2])
+                    + f64::from(q.cover)
+                    + f64::from(q.depth_m);
+            }
+            let tube_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+            let t2 = std::time::Instant::now();
+            water_sum = 0.0;
+            for i in 0..10_000usize {
+                let wx = -65.0 + (i as f32 * 0.67) % 110.0;
+                let wz = -70.0 + (i as f32 * 0.97) % 130.0;
+                let ts = (i as f32 * 0.029) % 12.0;
+                let bed = -2.5 + (i as f32 * 0.013) % 3.8;
+                if let Some(s) = field.sample_water_at(wx, wz, ts, bed) {
+                    water_sum += f64::from(s.surface_height + s.depth + s.foam + s.wetness);
+                }
+            }
+            let water_ms = t2.elapsed().as_secs_f64() * 1e3;
+
+            let t3 = std::time::Instant::now();
+            crest_sum = 0.0;
+            for i in 0..20_000usize {
+                let line = i % ACTIVE_WAVE_LINES;
+                let wz = -90.0 + (i as f32 * 0.89) % 160.0;
+                let ts = (i as f32 * 0.019) % 18.0;
+                let c = field.wave_line_crest_xz(line, wz, ts);
+                crest_sum += f64::from(c[0] + c[1]);
+            }
+            let crest_ms = t3.elapsed().as_secs_f64() * 1e3;
+
+            if run > 0 {
+                init_times.push(init_ms);
+                tube_times.push(tube_ms);
+                water_times.push(water_ms);
+                crest_times.push(crest_ms);
+            }
+        }
+        let eikonal_sum: f64 = field.arrival_phi_s.iter().map(|&v| f64::from(v)).sum();
+        let dist_sum: f64 = field.shore_dist.iter().map(|&v| f64::from(v)).sum();
+        let bed_sum: f64 = field.bed_heights.iter().map(|&v| f64::from(v)).sum();
+        let focus_sum: f64 = field.focusing_amp.iter().map(|&v| f64::from(v)).sum();
+
+        init_times.sort_by(f64::total_cmp);
+        tube_times.sort_by(f64::total_cmp);
+        water_times.sort_by(f64::total_cmp);
+        crest_times.sort_by(f64::total_cmp);
+        eprintln!(
+            "BENCH init={:.3}ms(min={:.3}) tube={:.3}ms(min={:.3}) water={:.3}ms(min={:.3}) crest={:.3}ms(min={:.3}) | bed={bed_sum:.4} dist={dist_sum:.4} phi={eikonal_sum:.4} focus={focus_sum:.4} tube_s={tube_sum:.4} water_s={water_sum:.4} crest_s={crest_sum:.4}",
+            init_times[2], init_times[0],
+            tube_times[2], tube_times[0],
+            water_times[2], water_times[0],
+            crest_times[2], crest_times[0],
+        );
+
+        assert!((bed_sum - (-246480.6792)).abs() < 0.5, "bed sum drifted: {bed_sum}");
+        assert!((dist_sum - 780744.9513).abs() < 1.0, "dist sum drifted: {dist_sum}");
+        assert!((eikonal_sum - 2623126.7895).abs() < 2.0, "phi sum drifted: {eikonal_sum}");
+        assert!((focus_sum - 88090.5079).abs() < 1.0, "focus sum drifted: {focus_sum}");
+        assert!((tube_sum - 978805.9872).abs() < 5.0, "tube sum drifted: {tube_sum}");
+        assert!((water_sum - 13734.9438).abs() < 1.0, "water sum drifted: {water_sum}");
+        assert!((crest_sum - (-1005572.3369)).abs() < 0.5, "crest sum drifted: {crest_sum}");
     }
 }
 
