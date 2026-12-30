@@ -5,7 +5,7 @@
 //! unchanged (same 64-byte record, same `draw_indirect` instancing) and replaces the per-sprite
 //! shading with three order-independent passes:
 //!
-//! 1. **Sun-view thickness** (`512 x 512`, `Rgba16Float`, additive): every packet is splatted as a
+//! 1. **Sun-view thickness** (`256 x 256`, `Rgba16Float`, additive): every packet is splatted as a
 //!    round Gaussian from an orthographic sun camera. Stores `tau`, `tau * z` and `tau * z^2`
 //!    (`z` = normalised depth along the sun ray), i.e. the optical thickness of the whole column
 //!    plus the first two depth moments of where that thickness sits.
@@ -26,7 +26,13 @@ use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
 /// Side length in texels of the square sun-view thickness target.
-pub const SPRAY_SUN_TARGET_SIZE: u32 = 512;
+pub const SPRAY_SUN_TARGET_SIZE: u32 = 256;
+
+/// Resolution divisor for the internal camera-view thickness target (`1280×720 -> 320×180`).
+/// Smooth Gaussian mist packets have multi-pixel radii, so quarter-res cuts splat fragments and
+/// depth reads by 16× vs full-res (4× vs half-res) while full-res bilateral depth upsampling in
+/// the composite pass keeps rock silhouettes razor-sharp.
+const SPRAY_THICK_DIVISOR: u32 = 4;
 
 /// Format of both thickness targets (filterable, blendable, 4 x f16).
 pub const SPRAY_THICKNESS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -298,6 +304,10 @@ struct Packet {
 
 var<workgroup> wg_count: atomic<u32>;
 var<workgroup> wg_base: u32;
+var<workgroup> wg_alive: u32;
+var<workgroup> wg_planes: array<vec4<f32>, 6>;
+var<workgroup> wg_s_right: vec3<f32>;
+var<workgroup> wg_s_up: vec3<f32>;
 
 fn kind_ext(kind: u32) -> f32 {
     if (kind < 4u) {
@@ -398,10 +408,17 @@ fn cs_vapor_prepare_sun_billboards(
     if (lid == 0u) {
         atomicStore(&wg_count, 0u);
         wg_base = 0u;
+        wg_alive = atomicLoad(&indirect_out[8u]);
+        wg_planes = extract_planes(u.sun_view_proj);
+        let sun = normalize(u.sun_dir_shadow.xyz);
+        let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(sun.y) > 0.96);
+        let sr = normalize(cross(up_ref, sun));
+        wg_s_right = sr;
+        wg_s_up = cross(sun, sr);
     }
     workgroupBarrier();
 
-    let alive = atomicLoad(&indirect_out[8u]);
+    let alive = wg_alive;
     var ok = false;
     var bb: PreparedBillboard;
     bb.center_depth = vec4<f32>(0.0);
@@ -413,17 +430,12 @@ fn cs_vapor_prepare_sun_billboards(
         let pk = load_packet(gid.x);
         if (pk.ok) {
             let ext = pk.sigma * SUPPORT_SIGMAS;
-            let planes = extract_planes(u.sun_view_proj);
-            if (sphere_in_frustum(pk.center, ext, planes)) {
-                let sun = normalize(u.sun_dir_shadow.xyz);
-                let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(sun.y) > 0.96);
-                let s_right = normalize(cross(up_ref, sun));
-                let s_up = cross(sun, s_right);
+            if (sphere_in_frustum(pk.center, ext, wg_planes)) {
                 let center_clip = u.sun_view_proj * vec4<f32>(pk.center, 1.0);
                 let cz = clamp(center_clip.z, 0.0, 1.0);
                 bb.center_depth = vec4<f32>(pk.center, ext);
-                bb.axis_a_tau = vec4<f32>(s_right * ext, pk.tau0);
-                bb.axis_b_tail = vec4<f32>(s_up * ext, cz);
+                bb.axis_a_tau = vec4<f32>(wg_s_right * ext, pk.tau0);
+                bb.axis_b_tail = vec4<f32>(wg_s_up * ext, cz);
                 bb.shape_light = vec4<f32>(pk.sigma, 1.0, 1.0, pk.radius);
                 ok = true;
             }
@@ -460,10 +472,12 @@ fn cs_vapor_prepare_billboards(
     if (lid == 0u) {
         atomicStore(&wg_count, 0u);
         wg_base = 0u;
+        wg_alive = atomicLoad(&indirect_out[8u]);
+        wg_planes = extract_planes(u.view_proj);
     }
     workgroupBarrier();
 
-    let alive = atomicLoad(&indirect_out[8u]);
+    let alive = wg_alive;
     var ok = false;
     var bb: PreparedBillboard;
     bb.center_depth = vec4<f32>(0.0);
@@ -484,8 +498,7 @@ fn cs_vapor_prepare_billboards(
                 let dir2 = select(vec2<f32>(0.0, -1.0), vel2 / max(speed2, 1e-4), speed2 > 0.05);
                 let tail = min(speed2 * u.cam_right_shutter.w, u.cam_up_stretch.w * pk.radius);
                 let bound_r = ext + tail;
-                let planes = extract_planes(u.view_proj);
-                if (sphere_in_frustum(pk.center, bound_r, planes)) {
+                if (sphere_in_frustum(pk.center, bound_r, wg_planes)) {
                     let near_fade = smoothstep(ext * 1.05 + 0.5, ext * 1.65 + 4.5, view_depth);
                     let axis_a = cam_right * dir2.x + cam_up * dir2.y;
                     let axis_b = cam_up * dir2.x - cam_right * dir2.y;
@@ -647,7 +660,11 @@ fn vs_spray_sun(
 
 @fragment
 fn fs_spray_sun(in: SunOut) -> @location(0) vec4<f32> {
-    let g = max(exp(-0.5 * dot(in.local, in.local)) - GAUSS_CUT, 0.0);
+    let r2 = dot(in.local, in.local);
+    if (r2 >= 6.25) {
+        discard;
+    }
+    let g = max(exp(-0.5 * r2) - GAUSS_CUT, 0.0);
     let tau = in.tau_z.x * g;
     let z = in.tau_z.y;
     return vec4<f32>(tau, tau * z, tau * z * z, 0.0);
@@ -705,12 +722,16 @@ fn fs_spray_cam(in: CamOut) -> @location(0) vec4<f32> {
     // Distance to the trailing segment [-tail, 0] gives a capsule; the taper makes it a comet.
     let seg_x = clamp(in.local.x, -tail, 0.0);
     let d = vec2<f32>(in.local.x - seg_x, in.local.y) / sigma;
-    let g = max(exp(-0.5 * dot(d, d)) - GAUSS_CUT, 0.0);
+    let r2 = dot(d, d);
+    if (r2 >= 6.25) {
+        discard;
+    }
+    let g = max(exp(-0.5 * r2) - GAUSS_CUT, 0.0);
     let taper = mix(1.0, 0.30, clamp(-in.local.x / max(tail, 1e-4), 0.0, 1.0));
 
-    // Depth test against the full-resolution scene depth at this half-res texel's anchor pixel.
+    // Depth test against the full-resolution scene depth at this quarter-res texel's anchor pixel.
     let full = vec2<i32>(u.target_dims.zw);
-    let pix = clamp(vec2<i32>(in.clip_pos.xy) * 2, vec2<i32>(0), full - vec2<i32>(1));
+    let pix = clamp(vec2<i32>(in.clip_pos.xy) * 4, vec2<i32>(0), full - vec2<i32>(1));
     let scene_lin = linear_depth(textureLoad(scene_depth_tex, pix, 0));
     let view_depth = in.shape.w;
     let radius = in.light.z;
@@ -799,38 +820,63 @@ fn linear_depth(z: f32) -> f32 {
 fn eval_spray_composite(in: CompOut) -> SprayEval {
     let full = vec2<i32>(u.target_dims.zw);
     let half_dims = vec2<i32>(u.target_dims.xy);
+    let k_ext = u.sun_radiance_kext.w;
+
+    // Fetch the 4 quarter-res thickness taps first: if the max possible weighted thickness is below
+    // threshold, discard immediately and skip all 5 scene_depth loads and bilateral weight divides.
+    let hp = in.clip_pos.xy * 0.25 - vec2<f32>(0.5);
+    let base = vec2<i32>(floor(hp));
+    let f = fract(hp);
+    let c00 = clamp(base, vec2<i32>(0), half_dims - vec2<i32>(1));
+    let c10 = clamp(base + vec2<i32>(1, 0), vec2<i32>(0), half_dims - vec2<i32>(1));
+    let c01 = clamp(base + vec2<i32>(0, 1), vec2<i32>(0), half_dims - vec2<i32>(1));
+    let c11 = clamp(base + vec2<i32>(1, 1), vec2<i32>(0), half_dims - vec2<i32>(1));
+    let t00 = textureLoad(thickness_tex, c00, 0);
+    let t10 = textureLoad(thickness_tex, c10, 0);
+    let t01 = textureLoad(thickness_tex, c01, 0);
+    let t11 = textureLoad(thickness_tex, c11, 0);
+    if (max(max(t00.r, t10.r), max(t01.r, t11.r)) * k_ext < 0.002) {
+        discard;
+    }
+
     let pix = clamp(vec2<i32>(in.clip_pos.xy), vec2<i32>(0), full - vec2<i32>(1));
     let lin = linear_depth(textureLoad(scene_depth_tex, pix, 0));
 
-    // Depth-aware 2x2 upsample: bilinear weights times closeness of the depth each half-res
-    // texel was tested against to this pixel's own depth, so spray never bleeds over a rock edge.
-    let hp = in.clip_pos.xy * 0.5 - vec2<f32>(0.5);
-    let base = vec2<i32>(floor(hp));
-    let f = fract(hp);
+    // Depth-aware 2x2 upsample (unrolled so MSL never allocates a dynamically-indexed local array):
+    // bilinear weights times closeness of each half-res texel's anchor depth to this pixel's depth,
+    // so spray never bleeds over a rock edge.
     let tol = 0.15 + 0.02 * lin;
+    let inv_tol = 1.0 / tol;
     var acc = vec4<f32>(0.0);
     var wsum = 0.0;
     var d_min = 1e6;
     var d_max = 0.0;
-    for (var i = 0; i < 4; i = i + 1) {
-        let off = vec2<i32>(i & 1, i >> 1);
-        let c = clamp(base + off, vec2<i32>(0), half_dims - vec2<i32>(1));
-        let wb = mix(1.0 - f.x, f.x, f32(off.x)) * mix(1.0 - f.y, f.y, f32(off.y));
-        let anchor = clamp(c * 2, vec2<i32>(0), full - vec2<i32>(1));
-        let dn = linear_depth(textureLoad(scene_depth_tex, anchor, 0));
-        let dd = (dn - lin) / tol;
-        let w = (wb + 0.02) / (1.0 + dd * dd);
-        let t_s = textureLoad(thickness_tex, c, 0);
-        if (t_s.r > 0.002) {
-            let td = t_s.g / (t_s.r * DEPTH_STORE_SCALE);
-            d_min = min(d_min, td);
-            d_max = max(d_max, td);
-        }
-        acc = acc + t_s * w;
-        wsum = wsum + w;
-    }
+
+    let dn00 = linear_depth(textureLoad(scene_depth_tex, clamp(c00 * 4, vec2<i32>(0), full - vec2<i32>(1)), 0));
+    let dd00 = (dn00 - lin) * inv_tol;
+    let w00 = ((1.0 - f.x) * (1.0 - f.y) + 0.02) / (1.0 + dd00 * dd00);
+    if (t00.r > 0.002) { let td = t00.g / (t00.r * DEPTH_STORE_SCALE); d_min = min(d_min, td); d_max = max(d_max, td); }
+    acc = acc + t00 * w00; wsum = wsum + w00;
+
+    let dn10 = linear_depth(textureLoad(scene_depth_tex, clamp(c10 * 4, vec2<i32>(0), full - vec2<i32>(1)), 0));
+    let dd10 = (dn10 - lin) * inv_tol;
+    let w10 = (f.x * (1.0 - f.y) + 0.02) / (1.0 + dd10 * dd10);
+    if (t10.r > 0.002) { let td = t10.g / (t10.r * DEPTH_STORE_SCALE); d_min = min(d_min, td); d_max = max(d_max, td); }
+    acc = acc + t10 * w10; wsum = wsum + w10;
+
+    let dn01 = linear_depth(textureLoad(scene_depth_tex, clamp(c01 * 4, vec2<i32>(0), full - vec2<i32>(1)), 0));
+    let dd01 = (dn01 - lin) * inv_tol;
+    let w01 = ((1.0 - f.x) * f.y + 0.02) / (1.0 + dd01 * dd01);
+    if (t01.r > 0.002) { let td = t01.g / (t01.r * DEPTH_STORE_SCALE); d_min = min(d_min, td); d_max = max(d_max, td); }
+    acc = acc + t01 * w01; wsum = wsum + w01;
+
+    let dn11 = linear_depth(textureLoad(scene_depth_tex, clamp(c11 * 4, vec2<i32>(0), full - vec2<i32>(1)), 0));
+    let dd11 = (dn11 - lin) * inv_tol;
+    let w11 = (f.x * f.y + 0.02) / (1.0 + dd11 * dd11);
+    if (t11.r > 0.002) { let td = t11.g / (t11.r * DEPTH_STORE_SCALE); d_min = min(d_min, td); d_max = max(d_max, td); }
+    acc = acc + t11 * w11; wsum = wsum + w11;
     let s = acc / max(wsum, 1e-5);
-    let tau_cam = s.r * u.sun_radiance_kext.w;
+    let tau_cam = s.r * k_ext;
     if (tau_cam < 0.002) {
         discard;
     }
@@ -870,12 +916,18 @@ fn eval_spray_composite(in: CompOut) -> SprayEval {
     let occl = clamp((lin - mean_depth) / max(0.35, 0.01 * mean_depth) + 1.0, 0.0, 1.0);
     let opacity = min((1.0 - exp(-tau_soft)) * occl, 0.66);
 
-    // Physical Atmospheric Mist Optics:
+    // Physical Atmospheric Mist Optics (exact mul/sqrt replacements for exp2/log2 pow() calls):
     let sun = normalize(u.sun_dir_shadow.xyz);
     let cos_t = dot(view_dir, sun);
+    let cos_pos = clamp(cos_t, 0.0, 1.0);
+    let cos_p2 = cos_pos * cos_pos;
+    let cos_p4 = cos_p2 * cos_p2;
+    let cos_p10 = cos_p4 * cos_p4 * cos_p2;
+    let cos_sqrt = sqrt(cos_pos);
     let g = u.tune.x;
-    let hg = clamp((1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * cos_t, 1e-3), 1.5), 0.0, 3.0);
-    let silver_lining = pow(clamp(cos_t, 0.0, 1.0), 10.0) * 0.85 * exp(-0.6 * tau_soft);
+    let hg_base = max(1.0 + g * g - 2.0 * g * cos_t, 1e-3);
+    let hg = clamp((1.0 - g * g) * inverseSqrt(hg_base) / hg_base, 0.0, 3.0);
+    let silver_lining = cos_p10 * 0.85 * exp(-0.6 * tau_soft);
     let phase = mix(1.0, hg + silver_lining, 0.45 * exp(-0.45 * tau_soft));
     let powder = 1.0 - exp(-u.tune.y * tau_soft);
     let sun_vis = sun_trans * shadow_vis;
@@ -883,15 +935,17 @@ fn eval_spray_composite(in: CompOut) -> SprayEval {
     // 4-Tap Crepuscular Sun Shafts: march toward sun_dir sampling upstream mist & shadow occlusion.
     var shaft_acc = 0.0;
     if (u.optics.z > 0.001) {
-        let shaft_step_m = 1.15;
+        let sun_step = sun * 1.15;
+        let sun_k = u.sky_ambient_ksun.w * 0.35;
+        let tap_scroll = vec3<f32>(0.0, -time_s * 0.07, -time_s * 0.05);
         for (var s_idx = 0; s_idx < 4; s_idx = s_idx + 1) {
-            let p_tap = world_pos + sun * ((f32(s_idx) + 0.5) * shaft_step_m);
+            let p_tap = world_pos + sun_step * (f32(s_idx) + 0.5);
             let tap_sun = u.sun_view_proj * vec4<f32>(p_tap, 1.0);
             let tap_suv = vec2<f32>(tap_sun.x * 0.5 + 0.5, 0.5 - tap_sun.y * 0.5);
             var tap_vis = 1.0;
             if (tap_suv.x > 0.0 && tap_suv.x < 1.0 && tap_suv.y > 0.0 && tap_suv.y < 1.0) {
                 let m_tap = textureSampleLevel(sun_tau_tex, lin_samp, tap_suv, 0.0);
-                tap_vis = exp(-max(m_tap.r, 0.0) * u.sky_ambient_ksun.w * 0.35);
+                tap_vis = exp(-max(m_tap.r, 0.0) * sun_k);
             }
             if (u.sun_dir_shadow.w > 0.5) {
                 let lc = u.light_view_proj * vec4<f32>(p_tap, 1.0);
@@ -904,7 +958,7 @@ fn eval_spray_composite(in: CompOut) -> SprayEval {
                 let curl_tap = textureSampleLevel(
                     curl_lut_tex,
                     curl_repeat_samp,
-                    p_tap * 0.14 + vec3<f32>(0.0, -time_s * 0.07, -time_s * 0.05),
+                    p_tap * 0.14 + tap_scroll,
                     0.0,
                 );
                 tap_vis = tap_vis * smoothstep(0.22, 0.80, 1.0 - curl_tap.w * 0.65);
@@ -912,21 +966,31 @@ fn eval_spray_composite(in: CompOut) -> SprayEval {
             shaft_acc = shaft_acc + tap_vis;
         }
     }
-    let shaft_boost = (shaft_acc * 0.25) * u.optics.z * (0.35 + 0.65 * pow(clamp(cos_t, 0.0, 1.0), 2.5));
+    let shaft_boost = (shaft_acc * 0.25) * u.optics.z * (0.35 + 0.65 * (cos_p2 * cos_sqrt));
 
-    // Anti-solar scattering angle theta in degrees: 42° Primary & 52° Secondary Rainbow + Mie Glory (<6°).
-    let theta_deg = acos(clamp(dot(-view_dir, sun), -1.0, 1.0)) * RAD_TO_DEG;
-    let d1 = (vec3<f32>(theta_deg) - vec3<f32>(42.4, 41.5, 40.6)) / vec3<f32>(1.15, 1.10, 1.05);
-    let primary_bow = exp(-0.5 * d1 * d1);
-    let d2 = (vec3<f32>(theta_deg) - vec3<f32>(50.5, 51.6, 52.8)) / vec3<f32>(1.55, 1.50, 1.45);
-    let secondary_bow = exp(-0.5 * d2 * d2) * 0.34;
-    let sun_vis_bow = shadow_vis * (0.25 + 0.75 * sun_trans);
-    let mist_optics_mask = smoothstep(0.01, 0.18, tau_soft) * (0.65 + 0.35 * exp(-0.35 * max(tau_soft - 0.4, 0.0)));
-    let rainbow_rgb = (primary_bow + secondary_bow) * u.sun_radiance_kext.rgb * sun_vis_bow * mist_optics_mask * u.optics.x * 1.45;
-
-    let glory_core = exp(-0.5 * (theta_deg / 2.6) * (theta_deg / 2.6));
-    let glory_ring = exp(-0.5 * ((theta_deg - 4.4) / 1.35) * ((theta_deg - 4.4) / 1.35)) * 0.42;
-    let mie_glory = (glory_core + glory_ring) * u.optics.y * sun_vis_bow * mist_optics_mask * u.sun_radiance_kext.rgb * 1.35;
+    // Anti-solar scattering angle theta in degrees: guard acos + 8 exp() outside >5.5 sigma.
+    let dot_anti = clamp(-cos_t, -1.0, 1.0);
+    let need_bow = u.optics.x > 0.001 && dot_anti > 0.45 && dot_anti < 0.85;
+    let need_glory = u.optics.y > 0.001 && dot_anti > 0.96;
+    var rainbow_rgb = vec3<f32>(0.0);
+    var mie_glory = vec3<f32>(0.0);
+    if (need_bow || need_glory) {
+        let theta_deg = acos(dot_anti) * RAD_TO_DEG;
+        let sun_vis_bow = shadow_vis * (0.25 + 0.75 * sun_trans);
+        let mist_optics_mask = smoothstep(0.01, 0.18, tau_soft) * (0.65 + 0.35 * exp(-0.35 * max(tau_soft - 0.4, 0.0)));
+        if (need_bow) {
+            let d1 = (vec3<f32>(theta_deg) - vec3<f32>(42.4, 41.5, 40.6)) / vec3<f32>(1.15, 1.10, 1.05);
+            let primary_bow = exp(-0.5 * d1 * d1);
+            let d2 = (vec3<f32>(theta_deg) - vec3<f32>(50.5, 51.6, 52.8)) / vec3<f32>(1.55, 1.50, 1.45);
+            let secondary_bow = exp(-0.5 * d2 * d2) * 0.34;
+            rainbow_rgb = (primary_bow + secondary_bow) * u.sun_radiance_kext.rgb * sun_vis_bow * mist_optics_mask * u.optics.x * 1.45;
+        }
+        if (need_glory) {
+            let glory_core = exp(-0.5 * (theta_deg / 2.6) * (theta_deg / 2.6));
+            let glory_ring = exp(-0.5 * ((theta_deg - 4.4) / 1.35) * ((theta_deg - 4.4) / 1.35)) * 0.42;
+            mie_glory = (glory_core + glory_ring) * u.optics.y * sun_vis_bow * mist_optics_mask * u.sun_radiance_kext.rgb * 1.35;
+        }
+    }
 
     let sun_lit = u.sun_radiance_kext.rgb * sun_vis * phase * mix(0.72, 1.06, powder) * (1.0 + shaft_boost);
     let sky_lit = u.sky_ambient_ksun.rgb * mix(0.72, 1.0, exp(-0.35 * tau_soft)) * mix(0.80, 1.0, sun_trans);
@@ -940,7 +1004,7 @@ fn eval_spray_composite(in: CompOut) -> SprayEval {
     let sun_max_c = max(max(u.sun_radiance_kext.r, max(u.sun_radiance_kext.g, u.sun_radiance_kext.b)), 1e-4);
     let sun_chroma = u.sun_radiance_kext.rgb / sun_max_c;
     let golden_tint = mix(sun_chroma, vec3<f32>(1.08, 0.88, 0.62), clamp(1.0 - sun.y * 1.4, 0.0, 0.65));
-    let fwd_rim_luma = pow(clamp(cos_t, 0.0, 1.0), 3.5) * 0.55 + pow(clamp(cos_t, 0.0, 1.0), 10.0) * 0.75;
+    let fwd_rim_luma = (cos_p2 * cos_pos * cos_sqrt) * 0.55 + cos_p10 * 0.75;
     let rim_glow = golden_tint * u.sun_radiance_kext.rgb * shadow_vis * (0.35 + 0.65 * sun_trans)
         * rim_thin * fwd_rim_luma * (0.55 + 0.65 * detail_contrast);
 
@@ -1162,6 +1226,7 @@ pub struct FluidSprayVolume {
     device: wgpu::Device,
     full_size: [u32; 2],
     half_size: [u32; 2],
+    thick_size: [u32; 2],
     uniform_buf: wgpu::Buffer,
     alive_indices_buffer: wgpu::Buffer,
     billboards_buf: wgpu::Buffer,
@@ -1672,6 +1737,10 @@ impl FluidSprayVolume {
         });
 
         let half_size = [full_width.div_ceil(2).max(1), full_height.div_ceil(2).max(1)];
+        let thick_size = [
+            full_width.div_ceil(SPRAY_THICK_DIVISOR).max(1),
+            full_height.div_ceil(SPRAY_THICK_DIVISOR).max(1),
+        ];
         let (sun_tex, sun_view) = make_target(
             device,
             "fluid_spray_sun_thickness",
@@ -1679,7 +1748,7 @@ impl FluidSprayVolume {
             SPRAY_SUN_TARGET_SIZE,
         );
         let (thick_tex, thick_view) =
-            make_target(device, "fluid_spray_cam_thickness", half_size[0], half_size[1]);
+            make_target(device, "fluid_spray_cam_thickness", thick_size[0], thick_size[1]);
 
         let splat_tex_bg = Self::build_splat_bg(
             device,
@@ -1708,6 +1777,7 @@ impl FluidSprayVolume {
             device: device.clone(),
             full_size: [full_width.max(1), full_height.max(1)],
             half_size,
+            thick_size,
             uniform_buf,
             alive_indices_buffer: alive_indices_buffer.clone(),
             billboards_buf,
@@ -1850,11 +1920,15 @@ impl FluidSprayVolume {
     ) {
         self.full_size = [full_width.max(1), full_height.max(1)];
         self.half_size = [full_width.div_ceil(2).max(1), full_height.div_ceil(2).max(1)];
+        self.thick_size = [
+            full_width.div_ceil(SPRAY_THICK_DIVISOR).max(1),
+            full_height.div_ceil(SPRAY_THICK_DIVISOR).max(1),
+        ];
         let (thick_tex, thick_view) = make_target(
             device,
             "fluid_spray_cam_thickness",
-            self.half_size[0],
-            self.half_size[1],
+            self.thick_size[0],
+            self.thick_size[1],
         );
         self._thick_tex = thick_tex;
         self.thick_view = thick_view;
@@ -1948,7 +2022,7 @@ impl FluidSprayVolume {
     #[must_use]
     pub fn allocated_vram_bytes(&self) -> usize {
         let sun_bytes = (SPRAY_SUN_TARGET_SIZE * SPRAY_SUN_TARGET_SIZE * 8) as usize;
-        let thick_bytes = (self.half_size[0] * self.half_size[1] * 8) as usize;
+        let thick_bytes = (self.thick_size[0] * self.thick_size[1] * 8) as usize;
         let curl_bytes = self.curl_lut_bytes();
         let fallback_shadow_bytes = 4usize;
         let buf_bytes = (self.uniform_buf.size()
@@ -2158,7 +2232,7 @@ impl FluidSprayVolume {
         let mut uniforms = Self::pack_uniforms(
             &self.params,
             frame,
-            self.half_size,
+            self.thick_size,
             self.full_size,
             self.light_view_proj,
             self.shadow_view.is_some(),
@@ -2802,7 +2876,9 @@ mod tests {
         );
         spray.set_time_s(1.25);
         assert_eq!(spray.curl_lut_bytes(), 131_072);
-        assert!(spray.allocated_vram_bytes() > 2_000_000);
+        // 256x256 Rgba16Float sun moment target cuts sun VRAM by 75% (-1.57 MB) vs 512x512;
+        // at 320x180 (half-res 160x90) total is ~0.8+ MB (1280x720 = 2,761,316 B vs 4,334,180 B).
+        assert!(spray.allocated_vram_bytes() > 500_000);
 
         // 1. Camera looking directly at plume -> non-zero mist + camera billboards prepared.
         let frame_front = build_mist_frame(
