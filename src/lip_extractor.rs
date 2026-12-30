@@ -344,7 +344,7 @@ pub fn extract_lip_segments_cpu(
         b0 + (b1 - b0) * tz
     };
 
-    let mut candidates: Vec<(u32, u32, GpuLipSegment)> = Vec::new();
+    let mut candidates: Vec<(u32, u32, u8, GpuLipSegment)> = Vec::new();
 
     for z in 1..(h - 1) {
         let row_off = (z as usize) * w_usize;
@@ -484,6 +484,7 @@ pub fn extract_lip_segments_cpu(
             candidates.push((
                 z,
                 x,
+                0,
                 GpuLipSegment {
                     pos_q: [wx, lip_y, wz, q_flux],
                     vel_tau: [vx0, vy0, vz0, impact_tau],
@@ -618,6 +619,7 @@ pub fn extract_lip_segments_cpu(
                             candidates.push((
                                 z,
                                 x,
+                                1,
                                 GpuLipSegment {
                                     pos_q: [launch_x, lip_y_1, launch_z, q1],
                                     vel_tau: [v1[0], v1[1], v1[2], tau1],
@@ -631,11 +633,12 @@ pub fn extract_lip_segments_cpu(
         }
     }
 
-    let cmp = |a: &(u32, u32, GpuLipSegment), b: &(u32, u32, GpuLipSegment)| {
-        b.2.pos_q[3]
-            .total_cmp(&a.2.pos_q[3])
+    let cmp = |a: &(u32, u32, u8, GpuLipSegment), b: &(u32, u32, u8, GpuLipSegment)| {
+        b.3.pos_q[3]
+            .total_cmp(&a.3.pos_q[3])
             .then_with(|| a.0.cmp(&b.0))
             .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
     };
     let cap = cfg.max_segments as usize;
     if candidates.len() > cap {
@@ -643,7 +646,7 @@ pub fn extract_lip_segments_cpu(
         candidates.truncate(cap);
     }
     candidates.sort_by(cmp);
-    candidates.into_iter().map(|(_, _, seg)| seg).collect()
+    candidates.into_iter().map(|(_, _, _, seg)| seg).collect()
 }
 
 /// 64-byte GPU uniform block for [`FluidLipExtractorGpu`].
@@ -2393,5 +2396,40 @@ mod tests {
         assert_eq!(lips.len(), 128);
         assert!((flux_sum - 131.0720).abs() < 1e-3, "flux drifted: {flux_sum}");
         assert!((tau_sum - 243.9779).abs() < 1e-3, "tau drifted: {tau_sum}");
+    }
+
+    #[test]
+    fn capped_extraction_preserves_primary_hop_over_secondary_ledge() {
+        let (w, h) = (64_u32, 48_u32);
+        let cell_size = 0.5_f32;
+        let cliff_y = 18.0_f32;
+        let cells = make_cliff_flux_grid(w, h, cell_size, cliff_y, 0.0, Some((24, 30, 9.0)));
+        let cfg = FluidLipExtractorConfig {
+            grid_w: w,
+            grid_h: h,
+            domain_origin_xz: [0.0, 0.0],
+            cell_size_m: cell_size,
+            water_level_y: 0.0,
+            max_segments: 1,
+            ..FluidLipExtractorConfig::default()
+        };
+        let uncapped_cfg = FluidLipExtractorConfig {
+            max_segments: 64,
+            ..cfg
+        };
+        let uncapped = extract_lip_segments_cpu(&cells, &uncapped_cfg);
+        assert!(
+            uncapped.iter().any(|s| s.pos_q[1] > 15.0)
+                && uncapped.iter().any(|s| s.pos_q[1] < 12.0),
+            "fixture must emit both upper primary brink and lower secondary ledge"
+        );
+        let capped = extract_lip_segments_cpu(&cells, &cfg);
+        assert_eq!(capped.len(), 1);
+        assert!(
+            capped[0].pos_q[1] > 15.0,
+            "max_segments=1 must retain upper primary brink (y>15), got y={}",
+            capped[0].pos_q[1]
+        );
+        assert_eq!(capped[0].pos_q, uncapped[0].pos_q);
     }
 }
