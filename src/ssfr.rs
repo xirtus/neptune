@@ -978,7 +978,7 @@ fn vs_ssfr_fullscreen(@builtin(vertex_index) vid: u32) -> FullscreenOut {
     );
     let pos = positions[vid];
     var fout: FullscreenOut;
-    fout.clip_pos = vec4<f32>(pos, 0.0, 1.0);
+    fout.clip_pos = vec4<f32>(pos, 1.0, 1.0);
     fout.uv = vec2<f32>(pos.x * 0.5 + 0.5, 0.5 - pos.y * 0.5);
     return fout;
 }
@@ -1658,7 +1658,13 @@ impl FluidSsfrGpu {
                 cull_mode: None,
                 ..Default::default()
             },
-            depth_stencil: None,
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: SSFR_HARDWARE_DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
@@ -2517,7 +2523,7 @@ impl FluidSsfrGpu {
                     view: &self.targets.hw_depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
+                        store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
                 }),
@@ -2590,6 +2596,8 @@ impl FluidSsfrGpu {
         }
 
         // Pass 3: Normal reconstruction + Fresnel + Beer-Lambert refractive HDR composite.
+        // Attach `hw_depth_view` with `CompareFunction::Greater` at z=1.0 so hardware Early-Z
+        // kills 100% of empty background pixels (hw_depth == 1.0) before running the fragment shader.
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("fluid_ssfr_pass3_composite"),
@@ -2602,7 +2610,14 @@ impl FluidSsfrGpu {
                         store: wgpu::StoreOp::Store,
                     },
                 })],
-                depth_stencil_attachment: None,
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.targets.hw_depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
                 ..Default::default()
             });
             rpass.set_pipeline(&self.composite_pipeline);

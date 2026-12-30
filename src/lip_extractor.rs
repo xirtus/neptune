@@ -298,15 +298,62 @@ pub fn extract_lip_segments_cpu(
     }
 
     let dx = cfg.cell_size_m.max(1e-4);
+    let inv_dx = 1.0 / dx;
+    let inv_2dx = 0.5 * inv_dx;
     let g = cfg.gravity.max(0.1);
     let min_bed_y = cfg.water_level_y + cfg.min_drop_m;
+    let min_depth = cfg.min_depth_m;
+    let min_slope_tan = cfg.min_slope_tan;
+    let min_slope_tan_sq = if min_slope_tan > 0.0 {
+        min_slope_tan * min_slope_tan
+    } else {
+        0.0
+    };
+    let min_down_tan = min_slope_tan * 0.75;
+    let w_usize = w as usize;
+    let origin_x = cfg.domain_origin_xz[0];
+    let origin_z = cfg.domain_origin_xz[1];
+    let hdist0_sq = (0.35 * dx) * (0.35 * dx);
+    let hdist1_sq = (0.45 * dx) * (0.45 * dx);
+
+    const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    const NEIGHBORS_8: [(i32, i32, f32, f32, f32); 8] = [
+        (-1, -1, -INV_SQRT2, -INV_SQRT2, INV_SQRT2),
+        (0, -1, 0.0, -1.0, 1.0),
+        (1, -1, INV_SQRT2, -INV_SQRT2, INV_SQRT2),
+        (-1, 0, -1.0, 0.0, 1.0),
+        (1, 0, 1.0, 0.0, 1.0),
+        (-1, 1, -INV_SQRT2, INV_SQRT2, INV_SQRT2),
+        (0, 1, 0.0, 1.0, 1.0),
+        (1, 1, INV_SQRT2, INV_SQRT2, INV_SQRT2),
+    ];
+
+    let sample_bed_inv = |wx: f32, wz: f32| -> f32 {
+        let fx = (wx - origin_x) * inv_dx - 0.5;
+        let fz = (wz - origin_z) * inv_dx - 0.5;
+        let x0 = fx.floor() as i32;
+        let z0 = fz.floor() as i32;
+        let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+        let tz = (fz - z0 as f32).clamp(0.0, 1.0);
+        let b00 = cells[cell_index_clamped(x0, z0, w, h)].terrain_height;
+        let b10 = cells[cell_index_clamped(x0 + 1, z0, w, h)].terrain_height;
+        let b01 = cells[cell_index_clamped(x0, z0 + 1, w, h)].terrain_height;
+        let b11 = cells[cell_index_clamped(x0 + 1, z0 + 1, w, h)].terrain_height;
+        let b0 = b00 + (b10 - b00) * tx;
+        let b1 = b01 + (b11 - b01) * tx;
+        b0 + (b1 - b0) * tz
+    };
+
     let mut candidates: Vec<(u32, u32, GpuLipSegment)> = Vec::new();
 
     for z in 1..(h - 1) {
+        let row_off = (z as usize) * w_usize;
         for x in 1..(w - 1) {
-            let idx = (z as usize) * (w as usize) + (x as usize);
-            let cell = cells[idx];
+            let idx = row_off + (x as usize);
+            let cell = &cells[idx];
             if cell.obstacle_mask >= 0.5
+                || cell.water_depth < min_depth
+                || cell.terrain_height < min_bed_y
                 || !cell.water_depth.is_finite()
                 || !cell.terrain_height.is_finite()
             {
@@ -314,40 +361,37 @@ pub fn extract_lip_segments_cpu(
             }
             let depth = cell.water_depth;
             let bed_y = cell.terrain_height;
-            if depth < cfg.min_depth_m || bed_y < min_bed_y {
+
+            // Interior cell: direct neighbor indexing without clamping.
+            let dh_dx = (cells[idx + 1].terrain_height - cells[idx - 1].terrain_height) * inv_2dx;
+            let dh_dz = (cells[idx + w_usize].terrain_height - cells[idx - w_usize].terrain_height)
+                * inv_2dx;
+            let grad_sq = dh_dx * dh_dx + dh_dz * dh_dz;
+            if grad_sq < min_slope_tan_sq || !grad_sq.is_finite() {
+                continue;
+            }
+            let grad_mag = grad_sq.sqrt();
+            if grad_mag < min_slope_tan {
                 continue;
             }
 
-            let (dh_dx, dh_dz) = bed_grad_cpu(cells, x as i32, z as i32, w, h, dx);
-            let grad_mag = dh_dx.hypot(dh_dz);
-            if grad_mag < cfg.min_slope_tan || !grad_mag.is_finite() {
-                continue;
-            }
+            let inv_grad = 1.0 / grad_mag;
+            let out_x = -dh_dx * inv_grad;
+            let out_z = -dh_dz * inv_grad;
 
-            let out_x = -dh_dx / grad_mag;
-            let out_z = -dh_dz / grad_mag;
-
-            // Verify immediate downhill drop in outward half-space.
+            // Verify immediate downhill drop in outward half-space using precomputed unit offsets.
             let mut max_down_tan = 0.0_f32;
-            for dz in -1_i32..=1 {
-                for dx_i in -1_i32..=1 {
-                    if dx_i == 0 && dz == 0 {
-                        continue;
-                    }
-                    let step_len = ((dx_i * dx_i + dz * dz) as f32).sqrt();
-                    let align = ((dx_i as f32) * out_x + (dz as f32) * out_z) / step_len;
-                    if align > 0.25 {
-                        let nb_bed = cells
-                            [cell_index_clamped(x as i32 + dx_i, z as i32 + dz, w, h)]
-                        .terrain_height;
-                        let drop_tan = (bed_y - nb_bed) / (dx * step_len);
-                        if drop_tan > max_down_tan {
-                            max_down_tan = drop_tan;
-                        }
+            for &(dx_i, dz_i, dir_x, dir_z, step_inv) in &NEIGHBORS_8 {
+                if dir_x * out_x + dir_z * out_z > 0.25 {
+                    let nb_idx =
+                        ((z as isize + dz_i as isize) as usize) * w_usize + (x as isize + dx_i as isize) as usize;
+                    let drop_tan = (bed_y - cells[nb_idx].terrain_height) * (inv_dx * step_inv);
+                    if drop_tan > max_down_tan {
+                        max_down_tan = drop_tan;
                     }
                 }
             }
-            if max_down_tan < cfg.min_slope_tan * 0.75 {
+            if max_down_tan < min_down_tan {
                 continue;
             }
 
@@ -356,23 +400,18 @@ pub fn extract_lip_segments_cpu(
             let ux = (x as i32) - out_x.round() as i32;
             let uz = (z as i32) - out_z.round() as i32;
             let (udh_dx, udh_dz) = bed_grad_cpu(cells, ux, uz, w, h, dx);
-            let uphill_grad_mag = udh_dx.hypot(udh_dz);
+            let uphill_grad_sq = udh_dx * udh_dx + udh_dz * udh_dz;
+            let grad_limit = 0.65 * grad_mag;
+            if uphill_grad_sq >= grad_limit * grad_limit {
+                continue;
+            }
 
-            let wx = cfg.domain_origin_xz[0] + (x as f32 + 0.5) * dx;
-            let wz = cfg.domain_origin_xz[1] + (z as f32 + 0.5) * dx;
-            let bed_up = sample_bed_bilinear_cpu(
-                cells,
-                wx - out_x * dx,
-                wz - out_z * dx,
-                cfg.domain_origin_xz,
-                w,
-                h,
-                dx,
-            );
-            let uphill_one_sided_tan = (bed_up - bed_y) / dx;
-            let is_convex_brink = uphill_grad_mag < 0.65 * grad_mag
-                && (uphill_grad_mag < cfg.min_slope_tan
-                    || uphill_one_sided_tan < 0.65 * max_down_tan);
+            let wx = origin_x + (x as f32 + 0.5) * dx;
+            let wz = origin_z + (z as f32 + 0.5) * dx;
+            let bed_up = sample_bed_inv(wx - out_x * dx, wz - out_z * dx);
+            let uphill_one_sided_tan = (bed_up - bed_y) * inv_dx;
+            let is_convex_brink = uphill_grad_sq < min_slope_tan_sq
+                || uphill_one_sided_tan < 0.65 * max_down_tan;
             if !is_convex_brink {
                 continue;
             }
@@ -395,7 +434,7 @@ pub fn extract_lip_segments_cpu(
             let vz_tan = vz_cell - v_swe_out * out_z;
             let vx0 = vx_tan * 0.85 + out_x * v_n;
             let vz0 = vz_tan * 0.85 + out_z * v_n;
-            let upstream_slope_y = ((bed_y - bed_up) / dx).clamp(-0.45, 0.0);
+            let upstream_slope_y = ((bed_y - bed_up) * inv_dx).clamp(-0.45, 0.0);
             let vy0 = (upstream_slope_y * v_n - 0.10 * v_crit).clamp(-4.5, -0.02);
 
             let speed_xz = vx0.hypot(vz0);
@@ -416,18 +455,10 @@ pub fn extract_lip_segments_cpu(
                 let px = wx + vx0 * t;
                 let pz = wz + vz0 * t;
                 let py = lip_y + vy0 * t - 0.5 * g * t * t;
-                let horiz_dist = (px - wx).hypot(pz - wz);
-                let surface_y = if t >= 0.08 || horiz_dist >= 0.35 * dx {
-                    sample_bed_bilinear_cpu(
-                        cells,
-                        px,
-                        pz,
-                        cfg.domain_origin_xz,
-                        w,
-                        h,
-                        dx,
-                    )
-                    .max(cfg.water_level_y)
+                let dpx = px - wx;
+                let dpz = pz - wz;
+                let surface_y = if t >= 0.08 || dpx * dpx + dpz * dpz >= hdist0_sq {
+                    sample_bed_inv(px, pz).max(cfg.water_level_y)
                 } else {
                     cfg.water_level_y
                 };
@@ -441,8 +472,7 @@ pub fn extract_lip_segments_cpu(
                     impact_tau = prev_t + frac * PARABOLA_DT_S;
                     let hx = wx + vx0 * impact_tau;
                     let hz = wz + vz0 * impact_tau;
-                    hit_bed =
-                        sample_bed_bilinear_cpu(cells, hx, hz, cfg.domain_origin_xz, w, h, dx);
+                    hit_bed = sample_bed_inv(hx, hz);
                     hit_rock = hit_bed > cfg.water_level_y + 0.15;
                     break;
                 }
@@ -564,18 +594,10 @@ pub fn extract_lip_segments_cpu(
                             let px1 = launch_x + v1[0] * t1;
                             let pz1 = launch_z + v1[2] * t1;
                             let py1 = lip_y_1 + v1[1] * t1 - 0.5 * g * t1 * t1;
-                            let hdist1 = (px1 - launch_x).hypot(pz1 - launch_z);
-                            let surf1 = if t1 >= 0.08 || hdist1 >= 0.45 * dx {
-                                sample_bed_bilinear_cpu(
-                                    cells,
-                                    px1,
-                                    pz1,
-                                    cfg.domain_origin_xz,
-                                    w,
-                                    h,
-                                    dx,
-                                )
-                                .max(cfg.water_level_y)
+                            let dpx1 = px1 - launch_x;
+                            let dpz1 = pz1 - launch_z;
+                            let surf1 = if t1 >= 0.08 || dpx1 * dpx1 + dpz1 * dpz1 >= hdist1_sq {
+                                sample_bed_inv(px1, pz1).max(cfg.water_level_y)
                             } else {
                                 cfg.water_level_y
                             };
@@ -609,13 +631,18 @@ pub fn extract_lip_segments_cpu(
         }
     }
 
-    candidates.sort_by(|a, b| {
+    let cmp = |a: &(u32, u32, GpuLipSegment), b: &(u32, u32, GpuLipSegment)| {
         b.2.pos_q[3]
             .total_cmp(&a.2.pos_q[3])
             .then_with(|| a.0.cmp(&b.0))
             .then_with(|| a.1.cmp(&b.1))
-    });
-    candidates.truncate(cfg.max_segments as usize);
+    };
+    let cap = cfg.max_segments as usize;
+    if candidates.len() > cap {
+        candidates.select_nth_unstable_by(cap, cmp);
+        candidates.truncate(cap);
+    }
+    candidates.sort_by(cmp);
     candidates.into_iter().map(|(_, _, seg)| seg).collect()
 }
 
@@ -2326,5 +2353,45 @@ mod tests {
             secondary_lips[0].vel_tau[3],
             extractor.allocated_vram_bytes() / 1024
         );
+    }
+
+    #[test]
+    fn lip_extractor_cpu_parity_and_perf() {
+        let w = 512_u32;
+        let h = 512_u32;
+        let cell_size = 0.5_f32;
+        let cliff_y = 18.0_f32;
+        let cfg = FluidLipExtractorConfig {
+            grid_w: w,
+            grid_h: h,
+            domain_origin_xz: [-64.0, -64.0],
+            cell_size_m: cell_size,
+            water_level_y: 0.0,
+            max_segments: 128,
+            ..FluidLipExtractorConfig::default()
+        };
+        // Full 512x512 stepped-cliff river plateau (upper shelf, brink, rock ledge, plunge pool).
+        let cells = make_cliff_flux_grid(w, h, cell_size, cliff_y, 0.0, Some((185, 220, 9.0)));
+
+        let mut times = Vec::with_capacity(5);
+        let mut lips = Vec::new();
+        for run in 0..6 {
+            let t0 = Instant::now();
+            lips = extract_lip_segments_cpu(&cells, &cfg);
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            if run > 0 {
+                times.push(ms);
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        let flux_sum: f64 = lips.iter().map(|s| f64::from(s.pos_q[3])).sum();
+        let tau_sum: f64 = lips.iter().map(|s| f64::from(s.vel_tau[3])).sum();
+        eprintln!(
+            "BENCH lip512={:.3}ms(min={:.3}) count={} flux={flux_sum:.4} tau={tau_sum:.4}",
+            times[2], times[0], lips.len()
+        );
+        assert_eq!(lips.len(), 128);
+        assert!((flux_sum - 131.0720).abs() < 1e-3, "flux drifted: {flux_sum}");
+        assert!((tau_sum - 243.9779).abs() < 1e-3, "tau drifted: {tau_sum}");
     }
 }
