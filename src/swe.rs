@@ -875,20 +875,82 @@ pub fn bake_mesh_heights_into_swe_bed(
     }
 
     let dx = f64::from(cell_size);
+    let inv_dx_f64 = 1.0 / dx;
     let x0_w = f64::from(dom_x0);
     let z0_w = f64::from(dom_z0);
+    let w_usize = width as usize;
+    let h_usize = height as usize;
     let w_i64 = i64::from(width);
     let h_i64 = i64::from(height);
+    let max_xw_dom = x0_w + (w_i64 as f64) * dx;
+    let max_zw_dom = z0_w + (h_i64 as f64) * dx;
+    const BARY_EPS: f64 = 1e-4;
+    const STEEP_COS_SQ_F64: f64 = 0.72 * 0.72;
+    const STEEP_TAN_SQ_F32: f32 = 0.72 * 0.72;
+    const SLOT_STEEP: u32 = 1 << 31;
+    const SLOT_MASK: u32 = !SLOT_STEEP;
 
-    let orig_terrain: Vec<f32> = cells[..cell_count]
-        .iter()
-        .map(|c| c.terrain_height)
-        .collect();
-    let orig_depth: Vec<f32> = cells[..cell_count]
-        .iter()
-        .map(|c| c.water_depth)
-        .collect();
-    let mut tri_steep_hit = vec![false; cell_count];
+    #[derive(Clone, Copy)]
+    struct TouchedCell {
+        idx: u32,
+        old_h: f32,
+        old_d: f32,
+    }
+
+    // 1-based slot index (0 = untouched; bit 31 = steep triangle hit) leverages zero-page lazy
+    // allocation (-69% peak heap vs orig_terrain + orig_depth + tri_steep_hit + baked_terrain)
+    // and lets reconciliation run in O(touched) instead of O(W * H).
+    let mut touched_slot = vec![0u32; cell_count];
+    let mut touched: Vec<TouchedCell> = Vec::with_capacity((triangles.len().saturating_mul(4)).min(cell_count));
+
+    #[inline(always)]
+    fn record_rise(
+        cells: &mut [GpuFluxCell],
+        touched_slot: &mut [u32],
+        touched: &mut Vec<TouchedCell>,
+        idx: usize,
+        tri_y: f32,
+        is_tri_steep: bool,
+    ) {
+        let cur_h = cells[idx].terrain_height;
+        if tri_y > cur_h {
+            let slot = touched_slot[idx];
+            if (slot & SLOT_MASK) == 0 {
+                touched.push(TouchedCell {
+                    idx: idx as u32,
+                    old_h: cur_h,
+                    old_d: cells[idx].water_depth,
+                });
+                touched_slot[idx] = (touched.len() as u32) | if is_tri_steep { SLOT_STEEP } else { 0 };
+            } else if is_tri_steep {
+                touched_slot[idx] = slot | SLOT_STEEP;
+            }
+            cells[idx].terrain_height = tri_y;
+        } else if is_tri_steep && (tri_y - cur_h).abs() < 1e-3 {
+            let slot = touched_slot[idx];
+            if (slot & SLOT_MASK) != 0 {
+                touched_slot[idx] = slot | SLOT_STEEP;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn clip_ge_inv(mut k_lo: i64, mut k_hi: i64, val0: f64, slope: f64, inv_slope: f64, bound: f64) -> (i64, i64) {
+        if slope > 1e-18 {
+            let lim = ((bound - val0) * inv_slope).ceil() as i64 - 1;
+            if lim > k_lo {
+                k_lo = lim;
+            }
+        } else if slope < -1e-18 {
+            let lim = ((bound - val0) * inv_slope).floor() as i64 + 1;
+            if lim < k_hi {
+                k_hi = lim;
+            }
+        } else if val0 < bound - 1e-12 {
+            return (1, 0);
+        }
+        (k_lo, k_hi)
+    }
 
     for &(a, b, c) in triangles {
         if !(a[0].is_finite()
@@ -914,143 +976,182 @@ pub fn bake_mesh_heights_into_swe_bed(
         let cy = f64::from(c[1]);
         let cz = f64::from(c[2]);
 
+        let min_xw = ax.min(bx).min(cx);
+        let max_xw = ax.max(bx).max(cx);
+        let min_zw = az.min(bz).min(cz);
+        let max_zw = az.max(bz).max(cz);
+        if max_xw < x0_w || min_xw > max_xw_dom || max_zw < z0_w || min_zw > max_zw_dom {
+            continue;
+        }
+
         let denom = (bx - ax) * (cz - az) - (cx - ax) * (bz - az);
         if denom.abs() < 1e-9 {
             continue;
         }
         let inv_denom = 1.0 / denom;
 
-        // 3D normal Y component magnitude measures triangle steepness (0 = vertical cliff, 1 = flat).
-        let e1 = [bx - ax, by - ay, bz - az];
-        let e2 = [cx - ax, cy - ay, cz - az];
-        let nx = e1[1] * e2[2] - e1[2] * e2[1];
-        let ny = e1[2] * e2[0] - e1[0] * e2[2];
-        let nz = e1[0] * e2[1] - e1[1] * e2[0];
-        let n_len = (nx * nx + ny * ny + nz * nz).sqrt();
-        let is_tri_steep = n_len > 1e-9 && (ny.abs() / n_len) < 0.72;
+        // Algebraic equivalent of |ny| / |n| < 0.72 without sqrt/div.
+        let e1x = bx - ax;
+        let e1y = by - ay;
+        let e1z = bz - az;
+        let e2x = cx - ax;
+        let e2y = cy - ay;
+        let e2z = cz - az;
+        let nx = e1y * e2z - e1z * e2y;
+        let ny = e1z * e2x - e1x * e2z;
+        let nz = e1x * e2y - e1y * e2x;
+        let n_len_sq = nx * nx + ny * ny + nz * nz;
+        let is_tri_steep = n_len_sq > 1e-18 && (ny * ny) < STEEP_COS_SQ_F64 * n_len_sq;
 
-        let min_xw = ax.min(bx).min(cx);
-        let max_xw = ax.max(bx).max(cx);
-        let min_zw = az.min(bz).min(cz);
-        let max_zw = az.max(bz).max(cz);
+        let ix_min = (((min_xw - x0_w) * inv_dx_f64 - 0.5).floor() as i64).clamp(0, w_i64 - 1);
+        let ix_max = (((max_xw - x0_w) * inv_dx_f64 - 0.5).ceil() as i64).clamp(0, w_i64 - 1);
+        let iz_min = (((min_zw - z0_w) * inv_dx_f64 - 0.5).floor() as i64).clamp(0, h_i64 - 1);
+        let iz_max = (((max_zw - z0_w) * inv_dx_f64 - 0.5).ceil() as i64).clamp(0, h_i64 - 1);
 
-        let ix_min = (((min_xw - x0_w) / dx - 0.5).floor() as i64).clamp(0, w_i64 - 1);
-        let ix_max = (((max_xw - x0_w) / dx - 0.5).ceil() as i64).clamp(0, w_i64 - 1);
-        let iz_min = (((min_zw - z0_w) / dx - 0.5).floor() as i64).clamp(0, h_i64 - 1);
-        let iz_max = (((max_zw - z0_w) / dx - 0.5).ceil() as i64).clamp(0, h_i64 - 1);
+        // Incremental barycentric and height stepping with analytic scanline clipping.
+        let dw0_dx = (bz - cz) * dx * inv_denom;
+        let dw0_dz = (cx - bx) * dx * inv_denom;
+        let dw1_dx = (cz - az) * dx * inv_denom;
+        let dw1_dz = (ax - cx) * dx * inv_denom;
+        let dw2_dx = -(dw0_dx + dw1_dx);
+        let inv_dw0_dx = if dw0_dx.abs() > 1e-18 { 1.0 / dw0_dx } else { 0.0 };
+        let inv_dw1_dx = if dw1_dx.abs() > 1e-18 { 1.0 / dw1_dx } else { 0.0 };
+        let inv_dw2_dx = if dw2_dx.abs() > 1e-18 { 1.0 / dw2_dx } else { 0.0 };
+        let ay_cy = ay - cy;
+        let by_cy = by - cy;
+        let dy_dx = dw0_dx * ay_cy + dw1_dx * by_cy;
+        let dy_dz = dw0_dz * ay_cy + dw1_dz * by_cy;
 
-        if max_xw < x0_w || min_xw > x0_w + (w_i64 as f64) * dx
-            || max_zw < z0_w || min_zw > z0_w + (h_i64 as f64) * dx
-        {
-            continue;
-        }
+        let px0 = x0_w + (ix_min as f64 + 0.5) * dx;
+        let pz0 = z0_w + (iz_min as f64 + 0.5) * dx;
+        let mut w0_row = ((bx - px0) * (cz - pz0) - (cx - px0) * (bz - pz0)) * inv_denom;
+        let mut w1_row = ((cx - px0) * (az - pz0) - (ax - px0) * (cz - pz0)) * inv_denom;
+        let mut ty_row = w0_row * ay_cy + w1_row * by_cy + cy;
+        let k_span = ix_max - ix_min;
 
         let mut hit_any = false;
         for iz in iz_min..=iz_max {
-            let pz = z0_w + (iz as f64 + 0.5) * dx;
-            for ix in ix_min..=ix_max {
-                let px = x0_w + (ix as f64 + 0.5) * dx;
-                let w0 = ((bx - px) * (cz - pz) - (cx - px) * (bz - pz)) * inv_denom;
-                let w1 = ((cx - px) * (az - pz) - (ax - px) * (cz - pz)) * inv_denom;
-                let w2 = 1.0 - w0 - w1;
-                if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
-                    hit_any = true;
-                    let tri_y = (w0 * ay + w1 * by + w2 * cy) as f32;
-                    let idx = (iz as usize) * (width as usize) + (ix as usize);
-                    if tri_y > cells[idx].terrain_height {
-                        cells[idx].terrain_height = tri_y;
-                        if is_tri_steep {
-                            tri_steep_hit[idx] = true;
-                        }
-                    } else if (tri_y - cells[idx].terrain_height).abs() < 1e-3 && is_tri_steep {
-                        tri_steep_hit[idx] = true;
+            let (mut k_lo, mut k_hi) = (0_i64, k_span);
+            (k_lo, k_hi) = clip_ge_inv(k_lo, k_hi, w0_row, dw0_dx, inv_dw0_dx, -BARY_EPS);
+            if k_lo <= k_hi {
+                (k_lo, k_hi) = clip_ge_inv(k_lo, k_hi, w1_row, dw1_dx, inv_dw1_dx, -BARY_EPS);
+            }
+            if k_lo <= k_hi {
+                let w2_row = 1.0 - w0_row - w1_row;
+                (k_lo, k_hi) = clip_ge_inv(k_lo, k_hi, w2_row, dw2_dx, inv_dw2_dx, -BARY_EPS);
+            }
+            if k_lo <= k_hi {
+                let kf = k_lo as f64;
+                let mut w0 = w0_row + kf * dw0_dx;
+                let mut w1 = w1_row + kf * dw1_dx;
+                let mut ty = ty_row + kf * dy_dx;
+                let row_off = (iz as usize) * w_usize;
+                for k in k_lo..=k_hi {
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 >= -BARY_EPS && w1 >= -BARY_EPS && w2 >= -BARY_EPS {
+                        hit_any = true;
+                        let idx = row_off + (ix_min + k) as usize;
+                        record_rise(
+                            cells,
+                            &mut touched_slot,
+                            &mut touched,
+                            idx,
+                            ty as f32,
+                            is_tri_steep,
+                        );
                     }
+                    w0 += dw0_dx;
+                    w1 += dw1_dx;
+                    ty += dy_dx;
                 }
             }
+            w0_row += dw0_dz;
+            w1_row += dw1_dz;
+            ty_row += dy_dz;
         }
 
         // Preserve sub-cell rock spires whose XZ footprint falls between cell centers.
         if !hit_any {
-            let cent_x = (ax + bx + cx) / 3.0;
-            let cent_z = (az + bz + cz) / 3.0;
-            let ix = ((cent_x - x0_w) / dx).floor() as i64;
-            let iz = ((cent_z - z0_w) / dx).floor() as i64;
+            let cent_x = (ax + bx + cx) * (1.0 / 3.0);
+            let cent_z = (az + bz + cz) * (1.0 / 3.0);
+            let ix = ((cent_x - x0_w) * inv_dx_f64).floor() as i64;
+            let iz = ((cent_z - z0_w) * inv_dx_f64).floor() as i64;
             if ix >= 0 && ix < w_i64 && iz >= 0 && iz < h_i64 {
-                let tri_y = ((ay + by + cy) / 3.0) as f32;
-                let idx = (iz as usize) * (width as usize) + (ix as usize);
+                let tri_y = ((ay + by + cy) * (1.0 / 3.0)) as f32;
+                let idx = (iz as usize) * w_usize + (ix as usize);
                 if tri_y > cells[idx].terrain_height {
-                    cells[idx].terrain_height = tri_y;
-                    if is_tri_steep {
-                        tri_steep_hit[idx] = true;
-                    }
+                    record_rise(
+                        cells,
+                        &mut touched_slot,
+                        &mut touched,
+                        idx,
+                        tri_y,
+                        is_tri_steep,
+                    );
                 }
             }
         }
     }
 
-    // Reconcile water depth and mark steep protruding boulders in obstacle_mask.
-    let w_usize = width as usize;
-    let h_usize = height as usize;
+    // Reconcile water depth and mark steep protruding boulders in obstacle_mask (O(touched)).
     let inv_two_dx = 1.0 / (2.0 * cell_size.max(0.05));
     let inv_dx = 1.0 / cell_size.max(0.05);
 
-    // Snapshot updated heights before neighbor slope check.
-    let baked_terrain: Vec<f32> = cells[..cell_count]
-        .iter()
-        .map(|c| c.terrain_height)
-        .collect();
+    for tc in touched {
+        let idx = tc.idx as usize;
+        let new_h = cells[idx].terrain_height;
+        let old_h = tc.old_h;
+        let old_d = tc.old_d;
+        let rise = new_h - old_h;
+        if rise <= 1e-5 {
+            continue;
+        }
 
-    for z in 0..h_usize {
-        for x in 0..w_usize {
-            let idx = z * w_usize + x;
-            let new_h = baked_terrain[idx];
-            let old_h = orig_terrain[idx];
-            let old_d = orig_depth[idx];
-            let rise = new_h - old_h;
-            if rise <= 1e-5 {
-                continue;
+        let orig_surf = old_h + old_d;
+        if old_d > 0.0 {
+            let new_d = (orig_surf - new_h).max(0.0);
+            cells[idx].water_depth = new_d;
+            if new_d <= 1e-4 {
+                cells[idx].vel_x = 0.0;
+                cells[idx].vel_z = 0.0;
             }
+        }
 
-            let orig_surf = old_h + old_d;
-            if old_d > 0.0 {
-                cells[idx].water_depth = (orig_surf - new_h).max(0.0);
-                if cells[idx].water_depth <= 1e-4 {
-                    cells[idx].vel_x = 0.0;
-                    cells[idx].vel_z = 0.0;
-                }
-            }
-
+        let is_steep = if (touched_slot[idx] & SLOT_STEEP) != 0 {
+            true
+        } else {
+            let x = idx % w_usize;
+            let z = idx / w_usize;
             let xl = x.saturating_sub(1);
             let xr = (x + 1).min(w_usize - 1);
             let zt = z.saturating_sub(1);
             let zb = (z + 1).min(h_usize - 1);
             let sx = if xr > xl {
-                (baked_terrain[z * w_usize + xr] - baked_terrain[z * w_usize + xl])
+                (cells[z * w_usize + xr].terrain_height - cells[z * w_usize + xl].terrain_height)
                     * if x == 0 || x + 1 == w_usize { inv_dx } else { inv_two_dx }
             } else {
                 0.0
             };
             let sz = if zb > zt {
-                (baked_terrain[zb * w_usize + x] - baked_terrain[zt * w_usize + x])
+                (cells[zb * w_usize + x].terrain_height - cells[zt * w_usize + x].terrain_height)
                     * if z == 0 || z + 1 == h_usize { inv_dx } else { inv_two_dx }
             } else {
                 0.0
             };
-            let local_slope = (sx * sx + sz * sz).sqrt();
-            let is_steep = tri_steep_hit[idx] || local_slope > 0.72;
+            sx * sx + sz * sz > STEEP_TAN_SQ_F32
+        };
 
-            let protrudes_water = old_d > 0.0
-                && new_h >= orig_surf - 0.02
-                && rise > 0.20
-                && (is_steep || rise > 0.45);
-            let protrudes_dry_boulder = old_d <= 0.0 && rise > 0.35 && is_steep;
+        let protrudes_water = old_d > 0.0
+            && new_h >= orig_surf - 0.02
+            && rise > 0.20
+            && (is_steep || rise > 0.45);
+        let protrudes_dry_boulder = old_d <= 0.0 && rise > 0.35 && is_steep;
 
-            if protrudes_water || protrudes_dry_boulder {
-                cells[idx].obstacle_mask = 1.0;
-                cells[idx].water_depth = 0.0;
-                cells[idx].vel_x = 0.0;
-                cells[idx].vel_z = 0.0;
-            }
+        if protrudes_water || protrudes_dry_boulder {
+            cells[idx].obstacle_mask = 1.0;
+            cells[idx].water_depth = 0.0;
+            cells[idx].vel_x = 0.0;
+            cells[idx].vel_z = 0.0;
         }
     }
 }
@@ -6232,5 +6333,102 @@ mod tests {
             ms_per_couple < 0.25,
             "FluidFluxGpu lip plunge couple must run in < 0.25 ms (typical 0.028 ms), got {ms_per_couple:.4} ms"
         );
+    }
+
+    #[test]
+    fn bake_mesh_heights_parity_and_perf() {
+        let w = 512u32;
+        let h = 512u32;
+        let cell_size = 0.25_f32;
+        let dom_x0 = -64.0_f32;
+        let dom_z0 = -64.0_f32;
+        let n = (w as usize) * (h as usize);
+
+        // Deterministic rock triangle soup: steep diagonal boulder facets, submerged sills,
+        // sub-cell spires, and out-of-domain triangles.
+        let mut tris = Vec::with_capacity(4096);
+        let mut rng: u64 = 0x5EED_CAFE_1234_5678;
+        let mut next_f = || -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng >> 40) as f32) / ((1u64 << 24) as f32)
+        };
+        for i in 0..4096usize {
+            let spread = if i % 16 == 0 { 160.0 } else { 80.0 };
+            let cx = -0.5 * spread + next_f() * spread;
+            let cz = -0.5 * spread + next_f() * spread;
+            let r = if i % 32 == 0 { 0.08 + next_f() * 0.12 } else { 0.8 + next_f() * 4.5 };
+            let a0 = next_f() * std::f32::consts::TAU;
+            let a1 = a0 + 1.4 + next_f() * 1.2;
+            let a2 = a1 + 1.4 + next_f() * 1.2;
+            let y_base = -0.8 + next_f() * 2.4;
+            let y_amp = if i % 3 == 0 { 0.3 } else { 1.6 };
+            let p0 = [cx + r * a0.cos(), y_base + next_f() * y_amp, cz + r * a0.sin()];
+            let p1 = [cx + r * a1.cos(), y_base + next_f() * y_amp, cz + r * a1.sin()];
+            let p2 = [cx + r * a2.cos(), y_base + next_f() * y_amp, cz + r * a2.sin()];
+            tris.push((p0, p1, p2));
+        }
+
+        let make_cells = || -> Vec<GpuFluxCell> {
+            (0..n)
+                .map(|idx| {
+                    let x = idx % (w as usize);
+                    let z = idx / (w as usize);
+                    let bed = -0.6 + 0.002 * (x as f32) - 0.001 * (z as f32);
+                    let depth = (0.4 - bed).max(0.0);
+                    GpuFluxCell {
+                        terrain_height: bed,
+                        water_depth: depth,
+                        vel_x: 0.5,
+                        vel_z: -0.2,
+                        wetness_mask: 1.0,
+                        foam_density: 0.0,
+                        obstacle_mask: 0.0,
+                        breaking_crest: 0.0,
+                    }
+                })
+                .collect()
+        };
+
+        let base = make_cells();
+        let mut times = Vec::with_capacity(5);
+        let mut sparse_times = Vec::with_capacity(5);
+        let mut sum_h = 0.0_f64;
+        let mut sum_d = 0.0_f64;
+        let mut obs_count = 0usize;
+        let mut vel_sum = 0.0_f64;
+        for run in 0..6 {
+            let mut cells = base.clone();
+            let t0 = Instant::now();
+            bake_mesh_heights_into_swe_bed(&mut cells, w, h, dom_x0, dom_z0, cell_size, &tris);
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+
+            let mut sparse = base.clone();
+            let t1 = Instant::now();
+            bake_mesh_heights_into_swe_bed(&mut sparse, w, h, dom_x0, dom_z0, cell_size, &tris[..64]);
+            let sms = t1.elapsed().as_secs_f64() * 1e3;
+
+            if run == 5 {
+                sum_h = cells.iter().map(|c| f64::from(c.terrain_height)).sum();
+                sum_d = cells.iter().map(|c| f64::from(c.water_depth)).sum();
+                obs_count = cells.iter().filter(|c| c.obstacle_mask > 0.5).count();
+                vel_sum = cells.iter().map(|c| f64::from(c.vel_x + c.vel_z)).sum();
+            }
+            if run > 0 {
+                times.push(ms);
+                sparse_times.push(sms);
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        sparse_times.sort_by(f64::total_cmp);
+        eprintln!(
+            "BENCH bake4k={:.3}ms(min={:.3}) bake64={:.3}ms(min={:.3}) | h={sum_h:.4} d={sum_d:.4} obs={obs_count} v={vel_sum:.4}",
+            times[2], times[0], sparse_times[2], sparse_times[0]
+        );
+        assert!((sum_h - 187376.2863).abs() < 1e-2, "terrain sum drifted: {sum_h}");
+        assert!((sum_d - 105889.0718).abs() < 1e-2, "depth sum drifted: {sum_d}");
+        assert_eq!(obs_count, 117043, "obstacle count drifted: {obs_count}");
+        assert!((vel_sum - 43455.0017).abs() < 1e-2, "velocity sum drifted: {vel_sum}");
     }
 }
