@@ -775,35 +775,32 @@ fn eval_nappe_hdr(fin: NappeVertexOut) -> vec4<f32> {
     let lens_travel_m = clamp(behind_gap_m * 0.55, 0.16, 1.65) * clamp(u.sky_zenith_refract.w * 28.0, 0.45, 2.2);
 
     let r_refr_g = refract(-v_world, n_world, 0.7501875); // 1.0 / 1.333
-    let r_refr_r = refract(-v_world, n_world, 0.7524454); // 1.0 / 1.329
-    let r_refr_b = refract(-v_world, n_world, 0.7473842); // 1.0 / 1.338
-
     let c_rg = u.view_proj * vec4<f32>(fin.world_pos + r_refr_g * lens_travel_m, 1.0);
-    let c_rr = u.view_proj * vec4<f32>(fin.world_pos + r_refr_r * lens_travel_m, 1.0);
-    let c_rb = u.view_proj * vec4<f32>(fin.world_pos + r_refr_b * lens_travel_m, 1.0);
-
     let uv_g_raw = vec2<f32>(c_rg.x / max(c_rg.w, 0.05) * 0.5 + 0.5, 0.5 - c_rg.y / max(c_rg.w, 0.05) * 0.5);
-    let uv_r_raw = vec2<f32>(c_rr.x / max(c_rr.w, 0.05) * 0.5 + 0.5, 0.5 - c_rr.y / max(c_rr.w, 0.05) * 0.5);
-    let uv_b_raw = vec2<f32>(c_rb.x / max(c_rb.w, 0.05) * 0.5 + 0.5, 0.5 - c_rb.y / max(c_rb.w, 0.05) * 0.5);
+    let uv_g = clamp(screen_uv + clamp(uv_g_raw - screen_uv, vec2<f32>(-0.075), vec2<f32>(0.075)), vec2<f32>(0.002), vec2<f32>(0.998));
 
-    var uv_g = clamp(screen_uv + clamp(uv_g_raw - screen_uv, vec2<f32>(-0.075), vec2<f32>(0.075)), vec2<f32>(0.002), vec2<f32>(0.998));
-    var uv_r = clamp(screen_uv + clamp(uv_r_raw - screen_uv, vec2<f32>(-0.078), vec2<f32>(0.078)), vec2<f32>(0.002), vec2<f32>(0.998));
-    var uv_b = clamp(screen_uv + clamp(uv_b_raw - screen_uv, vec2<f32>(-0.078), vec2<f32>(0.078)), vec2<f32>(0.002), vec2<f32>(0.998));
-
-    // Depth-validate refracted texel: reject foreground rocks closer than the water sheet!
+    // Depth-validate refracted texel before evaluating R/B dispersion taps: reject foreground rocks
+    // and fall back to a single un-dispersed scene_color sample when occluded.
     let px_g = clamp(vec2<i32>(uv_g * u.viewport.xy), vec2<i32>(0), depth_dims - vec2<i32>(1));
     let refr_lin_z = linearize_ndc_z(textureLoad(scene_depth_tex, px_g, 0));
+    var behind_rgb: vec3<f32>;
     if (refr_lin_z <= frag_lin_z || c_rg.w <= 0.05) {
-        uv_g = screen_uv;
-        uv_r = screen_uv;
-        uv_b = screen_uv;
+        behind_rgb = textureSampleLevel(scene_color_tex, linear_sampler, screen_uv, 0.0).rgb;
+    } else {
+        let r_refr_r = refract(-v_world, n_world, 0.7524454); // 1.0 / 1.329
+        let r_refr_b = refract(-v_world, n_world, 0.7473842); // 1.0 / 1.338
+        let c_rr = u.view_proj * vec4<f32>(fin.world_pos + r_refr_r * lens_travel_m, 1.0);
+        let c_rb = u.view_proj * vec4<f32>(fin.world_pos + r_refr_b * lens_travel_m, 1.0);
+        let uv_r_raw = vec2<f32>(c_rr.x / max(c_rr.w, 0.05) * 0.5 + 0.5, 0.5 - c_rr.y / max(c_rr.w, 0.05) * 0.5);
+        let uv_b_raw = vec2<f32>(c_rb.x / max(c_rb.w, 0.05) * 0.5 + 0.5, 0.5 - c_rb.y / max(c_rb.w, 0.05) * 0.5);
+        let uv_r = clamp(screen_uv + clamp(uv_r_raw - screen_uv, vec2<f32>(-0.078), vec2<f32>(0.078)), vec2<f32>(0.002), vec2<f32>(0.998));
+        let uv_b = clamp(screen_uv + clamp(uv_b_raw - screen_uv, vec2<f32>(-0.078), vec2<f32>(0.078)), vec2<f32>(0.002), vec2<f32>(0.998));
+        behind_rgb = vec3<f32>(
+            textureSampleLevel(scene_color_tex, linear_sampler, uv_r, 0.0).r,
+            textureSampleLevel(scene_color_tex, linear_sampler, uv_g, 0.0).g,
+            textureSampleLevel(scene_color_tex, linear_sampler, uv_b, 0.0).b,
+        );
     }
-
-    let behind_rgb = vec3<f32>(
-        textureSampleLevel(scene_color_tex, linear_sampler, uv_r, 0.0).r,
-        textureSampleLevel(scene_color_tex, linear_sampler, uv_g, 0.0).g,
-        textureSampleLevel(scene_color_tex, linear_sampler, uv_b, 0.0).b,
-    );
 
     // Crystal-clear glass Beer-Lambert transmission + subtle turquoise volume tint (like UE5.1 690s poured glass).
     let optical_path = h_tau * (1.10 + 0.55 * zone2_t);
@@ -847,8 +844,18 @@ fn eval_nappe_hdr(fin: NappeVertexOut) -> vec4<f32> {
     let glass_rgb = mix(refracted_glass, env_sky, clamp(fresnel * 0.92 + meniscus_rim * 0.42, 0.0, 0.94));
     let base_surface = mix(glass_rgb, aerated_head_rgb, aeration);
 
-    // Dual-lobe poured-glass mirror sun highlight: tight pinpoint crystal glint + soft sheen.
-    let spec_pin = pow(ndh, 720.0) * 32.0 + pow(ndh, 64.0) * 0.65;
+    // Dual-lobe poured-glass mirror sun highlight via exact mul chains (0 exp2/log2 pow() calls).
+    let n2 = ndh * ndh;
+    let n4 = n2 * n2;
+    let n8 = n4 * n4;
+    let n16 = n8 * n8;
+    let n32 = n16 * n16;
+    let n64 = n32 * n32;
+    let n128 = n64 * n64;
+    let n256 = n128 * n128;
+    let n512 = n256 * n256;
+    let n720 = n512 * n128 * n64 * n16;
+    let spec_pin = n720 * 32.0 + n64 * 0.65;
     let ggx_rough = mix(0.032, 0.11, aeration);
     let spec_d = ggx_ndf(ndh, ggx_rough);
     let spec_glint = u.sun_fresnel.xyz
@@ -1005,11 +1012,15 @@ fn eval_streak_core(vid: u32, iid: u32) -> StreakCore {
     let h3 = pcg_hash(h2 ^ 0xC2B2AE35u);
 
     // Division-free Lemire fast-range selection across visible compacted GpuLipSegments.
-    let seg_a = min(visible_lips[4u + (((iid & 0xFFFu) * vis_count) >> 12u)], lip_cap - 1u);
-    let seg_b = min(visible_lips[4u + (((h0 & 0xFFFu) * vis_count) >> 12u)], lip_cap - 1u);
-    let seg_c = min(visible_lips[4u + (((h1 & 0xFFFu) * vis_count) >> 12u)], lip_cap - 1u);
-    let pick_weighted = select(seg_b, seg_c, lips[seg_c].pos_q.w > lips[seg_b].pos_q.w);
-    let seg_idx = select(seg_a, pick_weighted, rand_bits(h0, 20u) >= 0.30);
+    // Guard weighted flux fetches so 30% uniform picks skip two random global buffer loads.
+    var seg_idx: u32;
+    if (rand_bits(h0, 20u) < 0.30) {
+        seg_idx = min(visible_lips[4u + (((iid & 0xFFFu) * vis_count) >> 12u)], lip_cap - 1u);
+    } else {
+        let seg_b = min(visible_lips[4u + (((h0 & 0xFFFu) * vis_count) >> 12u)], lip_cap - 1u);
+        let seg_c = min(visible_lips[4u + (((h1 & 0xFFFu) * vis_count) >> 12u)], lip_cap - 1u);
+        seg_idx = select(seg_b, seg_c, lips[seg_c].pos_q.w > lips[seg_b].pos_q.w);
+    }
     let seg = lips[seg_idx];
 
     let p_lip = seg.pos_q.xyz;
